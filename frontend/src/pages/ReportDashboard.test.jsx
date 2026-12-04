@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 
 import ReportDashboard from "./ReportDashboard";
@@ -8,6 +8,7 @@ import {
   exportReportMarkdown,
   getReportOverview,
   getReportStatus,
+  listReports,
 } from "@/lib/api";
 
 vi.mock("@/lib/api", () => ({
@@ -15,6 +16,7 @@ vi.mock("@/lib/api", () => ({
   exportReportMarkdown: vi.fn(),
   getReportOverview: vi.fn(),
   getReportStatus: vi.fn(),
+  listReports: vi.fn(),
 }));
 
 vi.mock("@/components/ClusterOverview", () => ({ default: () => <div>Overview content</div> }));
@@ -129,15 +131,69 @@ describe("ReportDashboard", () => {
 
     const router = renderDashboard("/report/report-1/overview");
 
-    await waitFor(() => expect(screen.getByText("Report Alpha")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText("Report Alpha").length).toBeGreaterThan(0));
 
     await router.navigate("/report/report-2/overview");
 
     // Prior overview must not remain painted under the new report URL.
     await waitFor(() => {
-      expect(screen.queryByText("Report Alpha")).not.toBeInTheDocument();
+      expect(screen.queryAllByText("Report Alpha")).toHaveLength(0);
     });
     await waitFor(() => expect(getReportOverview).toHaveBeenCalledWith("report-2"));
-    await waitFor(() => expect(screen.getByText("Report Beta")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText("Report Beta").length).toBeGreaterThan(0));
+  });
+
+  test("marks the active section with aria-current and groups navigation", async () => {
+    renderDashboard("/report/report-1/storage");
+    expect(await screen.findByText("Storage content")).toBeInTheDocument();
+    expect(screen.getByTestId("tab-storage")).toHaveAttribute("aria-current", "page");
+    expect(screen.getByTestId("tab-overview")).not.toHaveAttribute("aria-current");
+    const nav = screen.getByTestId("dashboard-tabs");
+    for (const group of ["Triage", "Cluster", "Workload", "Tools"]) {
+      expect(within(nav).getByText(group)).toBeInTheDocument();
+    }
+    const breadcrumb = screen.getByRole("navigation", { name: "Breadcrumb" });
+    expect(within(breadcrumb).getByText("Storage")).toHaveAttribute("aria-current", "page");
+  });
+
+  test("g-chord keyboard shortcut jumps to a section", async () => {
+    const router = renderDashboard("/report/report-1/overview");
+    expect(await screen.findByText("Overview content")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "g" });
+    fireEvent.keyDown(window, { key: "i" });
+    expect(await screen.findByText("Issues content")).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe("/report/report-1/recommendations");
+  });
+
+  test("Cmd+K opens the command palette with sections and other ready reports", async () => {
+    listReports.mockResolvedValue({
+      data: [
+        { id: "report-1", report_name: "Anonymized Report", status: "ready" },
+        { id: "report-2", report_name: "Other Cluster", status: "ready", version: "8.9.1", node_count: 3 },
+        { id: "report-3", report_name: "Still Parsing", status: "processing" },
+      ],
+    });
+    renderDashboard("/report/report-1/overview");
+    expect(await screen.findByText("Overview content")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "k", metaKey: true });
+    const palette = await screen.findByTestId("command-palette");
+    expect(within(palette).getByTestId("palette-section-logs")).toBeInTheDocument();
+    expect(await within(palette).findByText("Other Cluster")).toBeInTheDocument();
+    expect(within(palette).queryByText("Still Parsing")).not.toBeInTheDocument();
+  });
+
+  test("summary strip shows unknown severity and dashes instead of invented values", async () => {
+    getReportOverview.mockResolvedValueOnce({
+      data: {
+        report_name: "Sparse Report",
+        health_score: null,
+        privacy: {},
+        cluster_overview: {},
+      },
+    });
+    renderDashboard("/report/report-1/overview");
+    const strip = await screen.findByTestId("report-summary-strip");
+    expect(within(strip).getByTestId("summary-severity")).toHaveTextContent("unknown");
+    expect(within(strip).getAllByText("—")).toHaveLength(3);
   });
 });

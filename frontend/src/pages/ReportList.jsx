@@ -4,7 +4,7 @@ import {
   Upload, FileArchive, Trash2, ChevronRight, Loader2,
   AlertTriangle, CheckCircle2, CircleHelp, XCircle,
   RefreshCw, Search, X, ArrowUpDown, ArrowUp, ArrowDown,
-  ShieldCheck, GitCompareArrows, BarChart3, Database,
+  ShieldCheck, GitCompareArrows, BarChart3,
 } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -46,6 +46,9 @@ import {
 import { buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { publicAsset } from "@/lib/hostContext";
+import { isTypingTarget } from "@/hooks/useDashboardShortcuts";
+import SectionHeader from "@/components/shell/SectionHeader";
+import StatePanel from "@/components/shell/StatePanel";
 
 const SS_LOGO_BLACK = publicAsset("singlestore-logo-white.svg");
 const S2RS_LOGO = publicAsset("assets/s2rs-logo.svg");
@@ -136,12 +139,22 @@ function replacementNotice(data) {
 function SortHeader({ label, columnKey, sortKey, sortDir, onChange, align = "left" }) {
   const active = sortKey === columnKey;
   const Icon = !active ? ArrowUpDown : sortDir === "asc" ? ArrowUp : ArrowDown;
+  const ariaSort = !active ? "none" : sortDir === "asc" ? "ascending" : "descending";
   return (
-    <TableHead className={cn("cursor-pointer select-none", align === "right" && "text-right")} onClick={() => onChange(columnKey)}>
-      <span className="inline-flex items-center gap-1">
+    <TableHead className={cn(align === "right" && "text-right")} aria-sort={ariaSort}>
+      <button
+        type="button"
+        onClick={() => onChange(columnKey)}
+        className={cn(
+          "inline-flex items-center gap-1 rounded-sm font-medium hover:text-foreground focus-visible:outline-2",
+          active && "text-foreground",
+        )}
+        data-testid={`sort-${columnKey}`}
+      >
         {label}
-        <Icon className={cn(!active && "opacity-50")} />
-      </span>
+        <Icon aria-hidden="true" className={cn("size-3.5", !active && "opacity-50")} />
+        <span className="sr-only">{active ? `, sorted ${ariaSort}` : ", sortable"}</span>
+      </button>
     </TableHead>
   );
 }
@@ -167,6 +180,7 @@ function healthDisplay(report) {
 export default function ReportList() {
   const [reports, setReports] = useState([]);
   const [loadingList, setLoadingList] = useState(true);
+  const [listError, setListError] = useState(false);
   const [lastUpdated, setLastUpdated] = useState(null);
   const [, setNowTick] = useState(0);
 
@@ -186,6 +200,7 @@ export default function ReportList() {
   const [compareResult, setCompareResult] = useState(null);
   const [comparing, setComparing] = useState(false);
   const fileRef = useRef(null);
+  const searchRef = useRef(null);
   const uploadStartRef = useRef(null);
   const navigate = useNavigate();
 
@@ -205,7 +220,9 @@ export default function ReportList() {
       const rows = await listAllReports();
       setReports(Array.isArray(rows) ? rows : []);
       setLastUpdated(Date.now());
+      setListError(false);
     } catch {
+      setListError(true);
       // keep last known reports; toast only on user-triggered refresh
       if (!silent) toast.error("Could not load Cluster Reports");
     } finally {
@@ -228,6 +245,17 @@ export default function ReportList() {
     const id = setInterval(() => fetchReports(true), 3000);
     return () => clearInterval(id);
   }, [reports, fetchReports]);
+
+  // "/" focuses the Cluster Report search, matching common list-page conventions.
+  useEffect(() => {
+    const onKeyDown = (e) => {
+      if (e.key !== "/" || e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return;
+      e.preventDefault();
+      searchRef.current?.focus();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   // Re-render every 30s so "Last updated" stays fresh
   useEffect(() => {
@@ -412,11 +440,14 @@ export default function ReportList() {
   const isFiltering = statusFilter !== "all" || timeFilter != null || search.trim().length > 0;
   const activeKpi = timeFilter || statusFilter;
 
+  const clearFilters = () => { setSearch(""); setStatusFilter("all"); setTimeFilter(null); };
+  const openReport = (r) => { if (r.status === "ready") navigate(`/report/${r.id}`); };
+
   return (
     <div className="min-h-screen bg-background text-foreground">
       {/* ─── Top Bar ─────────────────────────────────────── */}
       <header className="sticky top-0 z-30 border-b bg-card/85 backdrop-blur supports-[backdrop-filter]:bg-card/70">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex items-center gap-3 sm:gap-4">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex items-center gap-3 sm:gap-4">
           <img src={SS_LOGO_BLACK} alt="SingleStore" className="h-auto w-[120px] shrink-0 invert sm:w-[150px] dark:invert-0" data-testid="app-logo" />
           <Separator orientation="vertical" className="hidden sm:block h-6" />
           <div className="flex items-center gap-2 min-w-0">
@@ -425,6 +456,10 @@ export default function ReportList() {
               style={{ background: "var(--ss-purple-light)", color: "var(--ss-purple)" }}>v1</Badge>
           </div>
           <div className="ml-auto flex items-center gap-2">
+            <span className="hidden md:inline-flex items-center gap-1.5 text-[11px] text-muted-foreground" title="No Cluster Report data leaves this machine">
+              <span className="size-1.5 rounded-full bg-[var(--ss-green)]" aria-hidden="true" />
+              Local-first · offline
+            </span>
             <span className="hidden sm:inline text-[11px] tabular-nums text-muted-foreground" data-testid="last-updated">
               Updated {lastUpdatedLabel(lastUpdated)}
             </span>
@@ -446,252 +481,276 @@ export default function ReportList() {
         </div>
       </header>
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8 flex flex-col gap-6">
-        {/* ─── Title ───────────────────────────────────────── */}
+      <main id="main-content" tabIndex={-1} className="max-w-7xl mx-auto px-4 sm:px-6 py-6 flex flex-col gap-6 outline-none">
         <ExplainPagePanel />
-        <section>
-          <div className="flex items-center gap-4 sm:gap-6">
+
+        {/* ─── Analyze: upload / import / privacy ───────────── */}
+        <section aria-labelledby="analyze-heading" className="flex flex-col gap-3">
+          <div className="flex items-center gap-3">
             <img
               src={S2RS_LOGO}
               alt=""
               aria-hidden="true"
-              className="size-14 shrink-0 rounded-[22%] shadow-lg shadow-black/20 sm:size-20 lg:size-24"
+              className="size-10 shrink-0 rounded-[22%] shadow-md shadow-black/20"
               data-testid="hero-logo"
             />
-            <div className="min-w-0">
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-foreground">
-                Diagnostic dashboard
-              </h1>
-              <p className="text-sm mt-1 text-muted-foreground">
-                Instant cluster insight for SingleStore Support Engineers
-              </p>
-            </div>
+            <SectionHeader
+              as="h1"
+              title={<span id="analyze-heading">Analyze a SingleStore Cluster Report</span>}
+              description="Instant cluster insight for SingleStore Support Engineers. Parsing runs locally on this machine."
+            />
           </div>
           {reports.some((r) => r.status === "ready") && !hasDiagnosticsReady && (
-            <p className="text-xs mt-2 p-3 border rounded" style={{ borderColor: "var(--ss-warning)", color: "var(--ss-warning)" }} data-testid="no-diagnostics-banner">
+            <p className="text-xs p-3 border rounded-md" style={{ borderColor: "var(--ss-warning)", color: "var(--ss-warning)" }} data-testid="no-diagnostics-banner">
               No Cluster Report in this workspace has complete diagnostics panels yet. Use Import with an extracted sdb-report directory (not the Query Tracer test fixture).
             </p>
           )}
-        </section>
-
-        {/* ─── KPI Strip ───────────────────────────────────── */}
-        <section data-testid="kpi-strip" data-guide-id="reports.kpis">
-          <KpiStrip
-            totals={totalCount}
-            periods={periods}
-            status={statusBreakdown}
-            activeFilter={activeKpi}
-            onSelect={handleKpiSelect}
-          />
-        </section>
-
-        {/* ─── Upload + Import row ─────────────────────────── */}
-        <section className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-          <Card
-            className={cn(
-              "lg:col-span-2 cursor-pointer border-dashed transition-colors hover:border-primary/50 hover:bg-accent/30",
-              dragOver && "border-primary bg-accent/40"
-            )}
-            data-testid="upload-dropzone"
-            data-guide-id="reports.upload"
-            onClick={() => !uploading && fileRef.current?.click()}
-            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-            onDragLeave={() => setDragOver(false)}
-            onDrop={(e) => { e.preventDefault(); setDragOver(false); handleUpload(e.dataTransfer.files[0]); }}
-          >
-            <CardContent className="p-6 sm:p-8 text-center">
-            <input
-              ref={fileRef}
-              type="file"
-              accept={ACCEPT_ATTR}
-              className="hidden"
-              onChange={(e) => handleUpload(e.target.files[0])}
-              data-testid="file-input"
-            />
-            {uploading ? (
-              <div className="flex flex-col items-center gap-3">
-                <Loader2 className="animate-spin text-primary" />
-                <p className="text-sm font-semibold tabular-nums text-foreground">
-                  Uploading {formatFileSize(uploadedBytes)} of {formatFileSize(totalBytes)} ({uploadProgress}%)
-                </p>
-                {etaStr && (
-                  <p className="text-xs tabular-nums text-muted-foreground">
-                    {formatFileSize(uploadSpeed)}/s · {etaStr} remaining
-                  </p>
-                )}
-                <Progress value={uploadProgress} className="w-full max-w-sm h-2" />
-              </div>
-            ) : (
-              <div className="flex flex-col items-center gap-3">
-                <Upload className="text-primary" />
-                <p className="text-sm font-semibold text-foreground">
-                  Drop a diagnostic report here or click to browse
-                </p>
-                <div className="flex gap-2 text-xs flex-wrap justify-center">
-                  <Badge variant="outline">.tar.gz / .tgz</Badge>
-                  <Badge variant="outline">.tar / .gz</Badge>
-                  <Badge variant="outline">.zip</Badge>
-                  <Badge variant="outline">single log / config</Badge>
-                </div>
-                <p className="text-[11px] text-muted-foreground">
-                  Complete Cluster Reports up to 10 GB; sparse files up to 25 MB
-                </p>
-              </div>
-            )}
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader className="pb-2">
-              <CardTitle className="text-sm">Import from path</CardTitle>
-              <CardDescription>Local folder or archive on this machine</CardDescription>
-            </CardHeader>
-            <CardContent className="flex flex-col gap-3">
-            <Input
-              value={importPath}
-              onChange={(e) => setImportPath(e.target.value)}
-              placeholder="/absolute/path/to/cluster-report"
-              disabled={uploading || importing}
-              data-testid="import-path-input"
-              onKeyDown={(e) => { if (e.key === "Enter") handleImport(); }}
-            />
-            <Button
-              onClick={handleImport}
-              className="mt-auto"
-              disabled={uploading || importing}
-              data-testid="import-path-button"
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            <Card
+              role="button"
+              tabIndex={uploading ? -1 : 0}
+              aria-label="Upload a Cluster Report: drop a file here or press Enter to browse"
+              aria-disabled={uploading || undefined}
+              className={cn(
+                "lg:col-span-2 cursor-pointer border-dashed transition-colors hover:border-primary/50 hover:bg-accent/30 focus-visible:outline-2 focus-visible:outline-offset-2",
+                dragOver && "border-primary bg-accent/40"
+              )}
+              data-testid="upload-dropzone"
+              data-guide-id="reports.upload"
+              onClick={() => !uploading && fileRef.current?.click()}
+              onKeyDown={(e) => {
+                if (uploading || (e.key !== "Enter" && e.key !== " ")) return;
+                e.preventDefault();
+                fileRef.current?.click();
+              }}
+              onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => { e.preventDefault(); setDragOver(false); handleUpload(e.dataTransfer.files[0]); }}
             >
-              {importing ? "Importing…" : "Import Cluster Report"}
-            </Button>
-            </CardContent>
-          </Card>
+              <CardContent className="p-6 h-full flex items-center">
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept={ACCEPT_ATTR}
+                  className="hidden"
+                  onChange={(e) => handleUpload(e.target.files[0])}
+                  data-testid="file-input"
+                />
+                {uploading ? (
+                  <div className="flex w-full flex-col items-center gap-3" role="status" aria-live="polite">
+                    <Loader2 className="animate-spin text-primary" aria-hidden="true" />
+                    <p className="text-sm font-semibold tabular-nums text-foreground">
+                      Uploading {formatFileSize(uploadedBytes)} of {formatFileSize(totalBytes)} ({uploadProgress}%)
+                    </p>
+                    {etaStr && (
+                      <p className="text-xs tabular-nums text-muted-foreground">
+                        {formatFileSize(uploadSpeed)}/s · {etaStr} remaining
+                      </p>
+                    )}
+                    <Progress value={uploadProgress} className="w-full max-w-sm h-2" aria-label="Upload progress" />
+                  </div>
+                ) : (
+                  <div className="flex w-full flex-col items-center gap-3 text-center sm:flex-row sm:text-left">
+                    <span className="flex size-11 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                      <Upload aria-hidden="true" />
+                    </span>
+                    <div className="flex flex-col gap-2">
+                      <p className="text-sm font-semibold text-foreground">
+                        Drop a diagnostic report here or click to browse
+                      </p>
+                      <div className="flex gap-1.5 text-xs flex-wrap justify-center sm:justify-start">
+                        <Badge variant="outline">.tar.gz / .tgz</Badge>
+                        <Badge variant="outline">.tar / .gz</Badge>
+                        <Badge variant="outline">.zip</Badge>
+                        <Badge variant="outline">single log / config</Badge>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        Complete Cluster Reports up to 10 GB; sparse files up to 25 MB
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="p-5 pb-2">
+                <CardTitle className="text-sm">Import from path</CardTitle>
+                <CardDescription>Local folder or archive on this machine</CardDescription>
+              </CardHeader>
+              <CardContent className="p-5 pt-0 flex flex-col gap-3">
+                <label htmlFor="import-path" className="sr-only">Cluster Report path</label>
+                <Input
+                  id="import-path"
+                  value={importPath}
+                  onChange={(e) => setImportPath(e.target.value)}
+                  placeholder="/absolute/path/to/cluster-report"
+                  disabled={uploading || importing}
+                  className="font-mono text-xs"
+                  data-testid="import-path-input"
+                  onKeyDown={(e) => { if (e.key === "Enter") handleImport(); }}
+                />
+                <Button
+                  onClick={handleImport}
+                  disabled={uploading || importing}
+                  data-testid="import-path-button"
+                >
+                  {importing ? "Importing…" : "Import Cluster Report"}
+                </Button>
+              </CardContent>
+            </Card>
+          </div>
+
+          <div className="flex flex-col gap-3 rounded-lg border border-primary/20 bg-primary/[0.03] px-4 py-3 md:flex-row md:items-start md:gap-8">
+            <label className="flex items-start gap-3 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={anonymize}
+                onChange={(e) => setAnonymize(e.target.checked)}
+                className="mt-0.5 size-4 accent-[var(--ss-purple)]"
+                data-testid="anonymize-toggle"
+              />
+              <span>
+                <span className="flex items-center gap-2 text-sm font-semibold"><ShieldCheck className="size-4 text-primary" aria-hidden="true" /> Anonymize customer data</span>
+                <span className="block text-xs text-muted-foreground mt-0.5">Masks hosts, IP addresses, database names, and credentials before persistent storage. Recommended.</span>
+              </span>
+            </label>
+            <label className="flex items-start gap-3 cursor-pointer md:max-w-md">
+              <input
+                type="checkbox"
+                checked={telemetryEnabled}
+                disabled={telemetrySaving}
+                onChange={(e) => toggleTelemetry(e.target.checked)}
+                className="mt-0.5 size-4 accent-[var(--ss-purple)]"
+                data-testid="telemetry-toggle"
+              />
+              <span>
+                <span className="flex items-center gap-2 text-sm font-semibold"><BarChart3 className="size-4 text-primary" aria-hidden="true" /> Local usage analytics</span>
+                <span className="block text-xs text-muted-foreground mt-0.5">Optional allowlisted metrics stored locally only. No report data leaves this machine.</span>
+              </span>
+            </label>
+          </div>
         </section>
 
-        <section>
-          <Card className="border-primary/20 bg-primary/[0.03]">
-            <CardContent className="p-4 flex flex-col md:flex-row md:items-center gap-4 md:justify-between">
-              <label className="flex items-start gap-3 cursor-pointer" onClick={(e) => e.stopPropagation()}>
-                <input
-                  type="checkbox"
-                  checked={anonymize}
-                  onChange={(e) => setAnonymize(e.target.checked)}
-                  className="mt-1 size-4 accent-[var(--ss-purple)]"
-                  data-testid="anonymize-toggle"
-                />
-                <span>
-                  <span className="flex items-center gap-2 text-sm font-semibold"><ShieldCheck className="size-4 text-primary" /> Anonymize customer data</span>
-                  <span className="block text-xs text-muted-foreground mt-0.5">Masks hosts, IP addresses, database names, and credentials before persistent storage. Recommended.</span>
-                </span>
-              </label>
-              <label className="flex items-start gap-3 cursor-pointer md:max-w-md">
-                <input
-                  type="checkbox"
-                  checked={telemetryEnabled}
-                  disabled={telemetrySaving}
-                  onChange={(e) => toggleTelemetry(e.target.checked)}
-                  className="mt-1 size-4 accent-[var(--ss-purple)]"
-                  data-testid="telemetry-toggle"
-                />
-                <span>
-                  <span className="flex items-center gap-2 text-sm font-semibold"><BarChart3 className="size-4 text-primary" /> Local usage analytics</span>
-                  <span className="block text-xs text-muted-foreground mt-0.5">Optional allowlisted metrics stored locally only. No report data leaves this machine.</span>
-                </span>
-              </label>
-            </CardContent>
-          </Card>
-        </section>
-
-        {/* ─── Reports table ───────────────────────────────── */}
-        <section>
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-3">
-            <div>
-              <h2 className="text-lg font-semibold text-foreground" data-testid="reports-heading">
-                Reports
-              </h2>
-              <p className="text-xs mt-0.5 text-muted-foreground">
+        {/* ─── Cluster Reports ─────────────────────────────── */}
+        <section aria-labelledby="reports-heading" className="flex flex-col gap-3">
+          <SectionHeader
+            title={<span id="reports-heading">Cluster Reports</span>}
+            titleTestId="reports-heading"
+            description={
+              <>
                 {visibleReports.length} of {reportTableCount} {reportTableCount === 1 ? "Cluster Report" : "Cluster Reports"}
                 {isFiltering ? " · filtered" : ""}
-              </p>
-            </div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <div className="relative">
-                <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Search…"
-                  className="pl-8 pr-7 h-8 text-xs w-44 sm:w-56"
-                  data-testid="search-input"
-                />
-                {search && (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    onClick={() => setSearch("")}
-                    className="absolute right-0 top-1/2 -translate-y-1/2 size-7"
-                    aria-label="Clear search"
-                  >
-                    <X />
+                {isFiltering && (
+                  <Button type="button" variant="link" onClick={clearFilters} className="ml-1 h-auto p-0 text-xs">
+                    Clear filters
                   </Button>
                 )}
-              </div>
-              <ToggleGroup
-                type="single"
-                value={statusFilter}
-                onValueChange={(v) => {
-                  if (!v) return;
-                  setTimeFilter(null);
-                  setStatusFilter(v);
-                }}
-                className="flex-wrap justify-start"
-              >
-                {[
-                  { id: "all", label: "All" },
-                  { id: "critical", label: "Critical" },
-                  { id: "warning", label: "Warning" },
-                  { id: "healthy", label: "Healthy" },
-                  { id: "processing", label: "Processing" },
-                  { id: "error", label: "Error" },
-                ].map((c) => (
-                  <ToggleGroupItem
-                    key={c.id}
-                    value={c.id}
-                    size="sm"
-                    className="text-xs data-[state=on]:bg-primary data-[state=on]:text-primary-foreground"
-                    data-testid={`status-chip-${c.id}`}
-                  >
-                    {c.label}
-                  </ToggleGroupItem>
-                ))}
-              </ToggleGroup>
+              </>
+            }
+          />
+
+          <div data-testid="kpi-strip" data-guide-id="reports.kpis">
+            <KpiStrip
+              totals={totalCount}
+              periods={periods}
+              status={statusBreakdown}
+              activeFilter={activeKpi}
+              onSelect={handleKpiSelect}
+            />
+          </div>
+
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
+              <label htmlFor="report-search" className="sr-only">Search Cluster Reports</label>
+              <Input
+                id="report-search"
+                ref={searchRef}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Escape") setSearch(""); }}
+                placeholder="Search name, version, deployment…"
+                className="pl-8 pr-12 h-9 text-xs w-full sm:w-72"
+                aria-keyshortcuts="/"
+                data-testid="search-input"
+              />
+              {search ? (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => setSearch("")}
+                  className="absolute right-0 top-1/2 -translate-y-1/2 size-8"
+                  aria-label="Clear search"
+                >
+                  <X />
+                </Button>
+              ) : (
+                <kbd className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 rounded bg-muted px-1.5 font-mono text-[10px] text-muted-foreground" aria-hidden="true">/</kbd>
+              )}
             </div>
+            <ToggleGroup
+              type="single"
+              value={statusFilter}
+              onValueChange={(v) => {
+                if (!v) return;
+                setTimeFilter(null);
+                setStatusFilter(v);
+              }}
+              className="flex-wrap justify-start"
+              aria-label="Filter by status"
+            >
+              {[
+                { id: "all", label: "All" },
+                { id: "critical", label: "Critical" },
+                { id: "warning", label: "Warning" },
+                { id: "healthy", label: "Healthy" },
+                { id: "processing", label: "Processing" },
+                { id: "error", label: "Error" },
+              ].map((c) => (
+                <ToggleGroupItem
+                  key={c.id}
+                  value={c.id}
+                  size="sm"
+                  className="text-xs data-[state=on]:bg-[var(--ss-purple-fill)] data-[state=on]:text-white"
+                  data-testid={`status-chip-${c.id}`}
+                >
+                  {c.label}
+                </ToggleGroupItem>
+              ))}
+            </ToggleGroup>
           </div>
 
           {compareIds.length > 0 && (
-            <Card className="mb-3 border-primary/20" data-guide-id="reports.compare">
+            <Card className="border-primary/20" data-guide-id="reports.compare">
               <CardContent className="p-3 flex flex-col gap-3">
                 <div className="flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
                   <div>
-                    <p className="text-sm font-semibold flex items-center gap-2"><GitCompareArrows className="size-4 text-primary" /> Compare diagnostic snapshots</p>
+                    <p className="text-sm font-semibold flex items-center gap-2"><GitCompareArrows className="size-4 text-primary" aria-hidden="true" /> Compare diagnostic snapshots</p>
                     <p className="text-xs text-muted-foreground">Select two ready reports in chronological order, then compare findings, topology, and engine variables.</p>
                   </div>
-                  <Button onClick={runComparison} disabled={compareIds.length !== 2 || comparing} data-testid="compare-reports-button">
-                    {comparing ? <Loader2 className="animate-spin" /> : <GitCompareArrows />}
-                    Compare {compareIds.length}/2
-                  </Button>
+                  <div className="flex items-center gap-2">
+                    <Button variant="ghost" size="sm" onClick={() => { setCompareIds([]); setCompareResult(null); }}>
+                      Clear
+                    </Button>
+                    <Button onClick={runComparison} disabled={compareIds.length !== 2 || comparing} data-testid="compare-reports-button">
+                      {comparing ? <Loader2 className="animate-spin" /> : <GitCompareArrows />}
+                      Compare {compareIds.length}/2
+                    </Button>
+                  </div>
                 </div>
                 {compareResult && (
                   <div className="grid grid-cols-2 lg:grid-cols-5 gap-2" data-testid="comparison-summary">
                     {[
-                      ["New", compareResult.summary?.new_findings || 0],
-                      ["Resolved", compareResult.summary?.resolved_findings || 0],
-                      ["Worsened", compareResult.summary?.worsened_findings || 0],
-                      ["Config changes", compareResult.summary?.configuration_changes || 0],
-                      ["Metric changes", compareResult.summary?.metric_changes || 0],
+                      ["New", compareResult.summary?.new_findings],
+                      ["Resolved", compareResult.summary?.resolved_findings],
+                      ["Worsened", compareResult.summary?.worsened_findings],
+                      ["Config changes", compareResult.summary?.configuration_changes],
+                      ["Metric changes", compareResult.summary?.metric_changes],
                     ].map(([label, value]) => (
                       <div key={label} className="rounded-md border bg-muted/30 p-2">
-                        <p className="text-lg font-bold tabular-nums">{value}</p>
+                        <p className="text-lg font-bold tabular-nums">{value ?? "—"}</p>
                         <p className="text-[11px] text-muted-foreground">{label}</p>
                       </div>
                     ))}
@@ -702,76 +761,80 @@ export default function ReportList() {
           )}
 
           {loadingList && reportTableCount === 0 ? (
-            <Card>
+            <Card aria-busy="true" aria-label="Loading Cluster Reports">
               <CardContent className="p-4 flex flex-col gap-2">
                 {[1, 2, 3, 4].map((i) => (
                   <Skeleton key={i} className="h-8 w-full" />
                 ))}
               </CardContent>
             </Card>
+          ) : listError && reportTableCount === 0 ? (
+            <StatePanel
+              tone="error"
+              title="Could not load Cluster Reports"
+              description="The local backend did not respond. Check that S2 Report Sniffer is running, then retry."
+              actions={<Button variant="outline" onClick={() => fetchReports()}>Retry</Button>}
+              testId="reports-error"
+            />
           ) : reportTableCount === 0 ? (
-            <Card className="text-center py-16">
-              <CardContent>
-                <FileArchive className="mx-auto mb-3 text-primary opacity-30" />
-                <p className="text-sm font-medium text-muted-foreground">
-                  No reports uploaded yet
-                </p>
-                <p className="text-xs mt-1 text-muted-foreground">
-                  Drop an sdb-report archive above or import from a local path
-                </p>
-              </CardContent>
-            </Card>
+            <StatePanel
+              tone="empty"
+              title="No reports uploaded yet"
+              description="Drop an sdb-report archive above or import from a local path"
+              actions={<Button onClick={() => fileRef.current?.click()}><Upload /> Upload a Cluster Report</Button>}
+              testId="reports-empty"
+            />
           ) : visibleReports.length === 0 ? (
-            <Card className="text-center py-12">
-              <CardContent>
-                <p className="text-sm font-medium text-muted-foreground">
-                  No reports match the current filters
-                </p>
-                <Button
-                  type="button"
-                  variant="link"
-                  onClick={() => { setSearch(""); setStatusFilter("all"); setTimeFilter(null); }}
-                  className="text-xs mt-2"
-                >
-                  Clear filters
-                </Button>
-              </CardContent>
-            </Card>
+            <StatePanel
+              tone="info"
+              icon={Search}
+              title="No reports match the current filters"
+              actions={<Button type="button" variant="outline" size="sm" onClick={clearFilters}>Clear filters</Button>}
+              testId="reports-filtered-empty"
+            />
           ) : (
             <Card className="overflow-hidden" data-guide-id="reports.table">
               <div className="overflow-x-auto">
                 <Table className="min-w-[1000px]" data-testid="reports-table">
+                  <caption className="sr-only">Cluster Reports. Select a ready row and press Enter to open its dashboard.</caption>
                   <TableHeader>
                     <TableRow className="hover:bg-transparent">
-                      <TableHead className="w-12">Diff</TableHead>
+                      <TableHead className="w-12"><span className="sr-only">Select for comparison</span><span aria-hidden="true">Diff</span></TableHead>
                       <SortHeader label="Finding severity" columnKey="health_score" sortKey={sortKey} sortDir={sortDir} onChange={handleSort} />
                       <SortHeader label="Cluster Report" columnKey="report_name" sortKey={sortKey} sortDir={sortDir} onChange={handleSort} />
                       <SortHeader label="Uploaded" columnKey="uploaded_at" sortKey={sortKey} sortDir={sortDir} onChange={handleSort} />
+                      <TableHead>Version</TableHead>
+                      <SortHeader label="Nodes" columnKey="node_count" sortKey={sortKey} sortDir={sortDir} onChange={handleSort} />
+                      <SortHeader label="Issues" columnKey="recommendation_count" sortKey={sortKey} sortDir={sortDir} onChange={handleSort} />
                       <SortHeader label="Package" columnKey="detected_format" sortKey={sortKey} sortDir={sortDir} onChange={handleSort} />
                       <SortHeader label="Deployment" columnKey="deployment_method" sortKey={sortKey} sortDir={sortDir} onChange={handleSort} />
                       <SortHeader label="Size" columnKey="file_size" sortKey={sortKey} sortDir={sortDir} onChange={handleSort} align="right" />
-                      <SortHeader label="Nodes" columnKey="node_count" sortKey={sortKey} sortDir={sortDir} onChange={handleSort} />
-                      <TableHead>Version</TableHead>
                       <TableHead>Diagnostics</TableHead>
-                      <SortHeader label="Issues" columnKey="recommendation_count" sortKey={sortKey} sortDir={sortDir} onChange={handleSort} />
-                      <TableHead className="text-right" />
+                      <TableHead className="text-right"><span className="sr-only">Actions</span></TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {reportPager.pageItems.map((r) => {
                       const health = healthDisplay(r);
+                      const ready = r.status === "ready";
                       return (
                       <TableRow
                         key={r.id}
-                        className="cursor-pointer"
-                        onClick={() => r.status === "ready" && navigate(`/report/${r.id}`)}
+                        className={cn(ready ? "cursor-pointer" : "cursor-default", "focus-visible:outline-2 focus-visible:-outline-offset-2")}
+                        tabIndex={ready ? 0 : undefined}
+                        aria-label={ready ? `Open ${r.report_name || "Cluster Report"}` : undefined}
+                        onClick={() => openReport(r)}
+                        onKeyDown={(e) => {
+                          if (e.target !== e.currentTarget) return;
+                          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openReport(r); }
+                        }}
                         data-testid={`report-row-${r.id}`}
                       >
                         <TableCell>
                           <input
                             type="checkbox"
                             checked={compareIds.includes(r.id)}
-                            disabled={r.status !== "ready"}
+                            disabled={!ready}
                             onClick={(e) => e.stopPropagation()}
                             onChange={() => handleCompareSelect(r.id)}
                             aria-label={`Select ${r.report_name} for comparison`}
@@ -781,23 +844,23 @@ export default function ReportList() {
                         <TableCell>
                           <div className="flex items-center gap-2">
                             {r.status === "processing" ? (
-                              <Loader2 className="animate-spin text-primary" />
+                              <Loader2 className="animate-spin text-primary" aria-hidden="true" />
                             ) : r.status === "error" ? (
-                              <XCircle className="status-critical" />
+                              <XCircle className="status-critical" aria-hidden="true" />
                             ) : health.bucket === "critical" ? (
-                              <XCircle className="status-critical" />
+                              <XCircle className="status-critical" aria-hidden="true" />
                             ) : health.bucket === "warning" ? (
-                              <AlertTriangle className="status-warning" />
+                              <AlertTriangle className="status-warning" aria-hidden="true" />
                             ) : health.bucket === "unknown" ? (
-                              <CircleHelp className="text-muted-foreground" />
+                              <CircleHelp className="text-muted-foreground" aria-hidden="true" />
                             ) : (
-                              <CheckCircle2 className="status-success" />
+                              <CheckCircle2 className="status-success" aria-hidden="true" />
                             )}
                             <span className="text-[11px] uppercase tracking-wider font-bold" style={{
                               color: r.status === "processing" ? "var(--ss-purple)" :
                                      r.status === "error" ? "var(--ss-critical)" : health.color
                             }}>
-                              {r.status === "ready" ? health.label : r.status}
+                              {ready ? health.label : r.status}
                             </span>
                           </div>
                         </TableCell>
@@ -808,6 +871,15 @@ export default function ReportList() {
                           </div>
                         </TableCell>
                         <TableCell className="text-[12px] tabular-nums text-muted-foreground">{r.uploaded_at ? new Date(r.uploaded_at).toLocaleString() : "—"}</TableCell>
+                        <TableCell className="font-mono text-[12px]">{r.version || "—"}</TableCell>
+                        <TableCell className="tabular-nums">{r.node_count || "—"}</TableCell>
+                        <TableCell>
+                          {r.recommendation_count > 0 ? (
+                            <Badge variant="warning" className="text-[11px] tabular-nums">
+                              {r.recommendation_count}
+                            </Badge>
+                          ) : "—"}
+                        </TableCell>
                         <TableCell>
                           {(() => {
                             const p = formatPackageType(r.detected_format);
@@ -829,34 +901,25 @@ export default function ReportList() {
                           })()}
                         </TableCell>
                         <TableCell className="text-right text-[12px] tabular-nums">{formatFileSize(r.file_size)}</TableCell>
-                        <TableCell className="tabular-nums">{r.node_count || "—"}</TableCell>
-                        <TableCell>{r.version || "—"}</TableCell>
                         <TableCell>
-                          {r.status === "ready" && r.diagnostics_ready ? (
+                          {ready && r.diagnostics_ready ? (
                             <Badge variant="healthy" className="text-[10px]">Diagnostics</Badge>
-                          ) : r.status === "ready" ? (
+                          ) : ready ? (
                             <Badge variant="outline" className="text-[10px] text-muted-foreground" title="Re-import the Cluster Report directory for MV_EVENTS, CPU, and network panels">
                               Dx pending
                             </Badge>
                           ) : "—"}
                         </TableCell>
-                        <TableCell>
-                          {r.recommendation_count > 0 ? (
-                            <Badge variant="warning" className="text-[11px] tabular-nums">
-                              {r.recommendation_count}
-                            </Badge>
-                          ) : "—"}
-                        </TableCell>
                         <TableCell className="text-right">
                           <div className="flex items-center justify-end gap-1">
-                            {r.status === "ready" && (
+                            {ready && (
                               <Button
                                 variant="ghost"
                                 size="icon"
                                 className="size-7"
                                 onClick={(e) => { e.stopPropagation(); navigate(`/report/${r.id}`); }}
                                 data-testid={`view-report-${r.id}`}
-                                aria-label="Open Cluster Report"
+                                aria-label={`Open ${r.report_name || "Cluster Report"}`}
                               >
                                 <ChevronRight />
                               </Button>
@@ -867,7 +930,7 @@ export default function ReportList() {
                               className="size-7 text-muted-foreground hover:text-destructive"
                               onClick={(e) => handleDelete(e, r.id)}
                               data-testid={`delete-report-${r.id}`}
-                              aria-label="Delete Cluster Report"
+                              aria-label={`Delete ${r.report_name || "Cluster Report"}`}
                             >
                               <Trash2 />
                             </Button>

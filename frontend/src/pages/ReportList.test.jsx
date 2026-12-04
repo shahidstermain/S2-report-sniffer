@@ -1,7 +1,7 @@
 import React from "react";
 import { describe, test, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor, fireEvent, within } from "@testing-library/react";
-import { BrowserRouter } from "react-router-dom";
+import { BrowserRouter, MemoryRouter, Route, Routes } from "react-router-dom";
 import ReportList from "./ReportList";
 import { importReport } from "@/lib/api";
 
@@ -227,5 +227,91 @@ describe('ReportList Component', () => {
     fireEvent.click(screen.getByTestId("reports-next-page"));
     expect(screen.getByTestId(`report-row-${id(55)}`)).toBeInTheDocument();
     expect(screen.getByTestId("reports-range")).toHaveTextContent("Showing 51–60 of 60 Cluster Reports");
+  });
+
+  const twoReports = [
+    {
+      id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      report_name: "alpha-cluster",
+      status: "ready",
+      health_score: 90,
+      health_grade: "A",
+      uploaded_at: "2026-07-14T08:00:00Z",
+      detected_format: "zip",
+      file_size: 1024,
+    },
+    {
+      id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      report_name: "zulu-cluster",
+      status: "ready",
+      health_score: 40,
+      health_grade: "F",
+      uploaded_at: "2026-07-15T08:00:00Z",
+      detected_format: "zip",
+      file_size: 2048,
+    },
+  ];
+
+  test("sort headers are buttons that expose aria-sort", async () => {
+    listReports.mockResolvedValueOnce({ data: twoReports });
+    render(
+      <BrowserRouter>
+        <ReportList />
+      </BrowserRouter>
+    );
+    await screen.findByTestId("report-row-cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+    const sortButton = screen.getByTestId("sort-report_name");
+    expect(sortButton.tagName).toBe("BUTTON");
+    fireEvent.click(sortButton);
+    const header = sortButton.closest("th");
+    expect(header).toHaveAttribute("aria-sort");
+    expect(header.getAttribute("aria-sort")).not.toBe("none");
+  });
+
+  test("ready rows open with the keyboard", async () => {
+    listReports.mockResolvedValueOnce({ data: twoReports });
+    render(
+      <MemoryRouter initialEntries={["/"]}>
+        <Routes>
+          <Route path="/" element={<ReportList />} />
+          <Route path="/report/:reportId" element={<div>Dashboard opened</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+    const row = await screen.findByTestId("report-row-dddddddd-dddd-4ddd-8ddd-dddddddddddd");
+    expect(row).toHaveAttribute("tabindex", "0");
+    fireEvent.keyDown(row, { key: "Enter" });
+    expect(await screen.findByText("Dashboard opened")).toBeInTheDocument();
+  });
+
+  test("slash focuses search and a non-matching query shows the filtered empty state", async () => {
+    listReports.mockResolvedValueOnce({ data: twoReports });
+    render(
+      <BrowserRouter>
+        <ReportList />
+      </BrowserRouter>
+    );
+    await screen.findByTestId("report-row-cccccccc-cccc-4ccc-8ccc-cccccccccccc");
+    fireEvent.keyDown(window, { key: "/" });
+    const search = screen.getByTestId("search-input");
+    expect(search).toHaveFocus();
+    fireEvent.change(search, { target: { value: "no-such-cluster" } });
+    expect(await screen.findByTestId("reports-filtered-empty")).toBeInTheDocument();
+  });
+
+  test("shows a retryable error state when the report list fails to load", async () => {
+    listReports.mockRejectedValueOnce(new Error("boom"));
+    render(
+      <BrowserRouter>
+        <ReportList />
+      </BrowserRouter>
+    );
+    const panel = await screen.findByTestId("reports-error");
+    expect(panel).toHaveAttribute("role", "alert");
+    listReports.mockResolvedValueOnce({ data: twoReports });
+    fireEvent.click(within(panel).getByRole("button", { name: /retry/i }));
+    expect(
+      await screen.findByTestId("report-row-cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+    ).toBeInTheDocument();
   });
 });
