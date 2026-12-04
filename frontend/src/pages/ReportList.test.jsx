@@ -10,6 +10,7 @@ const listReports = vi.fn().mockResolvedValue({ data: [] });
 
 vi.mock("@/lib/api", () => ({
   listReports: (...args) => listReports(...args),
+  listAllReports: (...args) => listReports(...args).then((res) => res.data),
   uploadReport: vi.fn(),
   importReport: vi.fn(),
   deleteReport: vi.fn(),
@@ -197,4 +198,34 @@ describe('ReportList Component', () => {
     expect(screen.getByTestId("report-row-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa")).toBeInTheDocument();
   expect(screen.queryByTestId("report-row-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")).not.toBeInTheDocument();
 });
+
+  test("paginates the report table so reports beyond the first page are reachable", async () => {
+    const id = (n) => `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+    listReports.mockResolvedValueOnce({
+      data: Array.from({ length: 60 }, (_, i) => ({
+        id: id(i + 1),
+        report_name: `report-${i + 1}`,
+        status: "ready",
+        health_score: 90,
+        health_grade: "A",
+        uploaded_at: new Date(Date.UTC(2026, 0, 1, 0, 60 - i)).toISOString(),
+        detected_format: "zip",
+        file_size: 1024,
+      })),
+    });
+
+    render(
+      <BrowserRouter>
+        <ReportList />
+      </BrowserRouter>
+    );
+
+    await screen.findByTestId(`report-row-${id(1)}`);
+    expect(screen.queryByTestId(`report-row-${id(55)}`)).not.toBeInTheDocument();
+    expect(screen.getByTestId("reports-range")).toHaveTextContent("Showing 1–50 of 60 Cluster Reports");
+
+    fireEvent.click(screen.getByTestId("reports-next-page"));
+    expect(screen.getByTestId(`report-row-${id(55)}`)).toBeInTheDocument();
+    expect(screen.getByTestId("reports-range")).toHaveTextContent("Showing 51–60 of 60 Cluster Reports");
+  });
 });

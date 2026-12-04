@@ -49,6 +49,12 @@ export interface LogSearchResponse {
   total: number;
   nodes_searched: number;
   truncated: boolean;
+  /** 0-based index of the first returned match within all matches. */
+  offset?: number;
+  /** Page size requested (`max_results`). */
+  limit?: number;
+  /** Highest `offset + limit` the server will scan; matches beyond it need a narrower search. */
+  max_window?: number;
   search_mode: "raw" | "parsed";
   search_params: {
     keyword: string;

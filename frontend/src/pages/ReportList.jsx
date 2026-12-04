@@ -8,7 +8,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import {
-  uploadReport, importReport, listReports, deleteReport, compareReports,
+  uploadReport, importReport, listAllReports, deleteReport, compareReports,
   getTelemetrySettings, updateTelemetrySettings,
 } from "@/lib/api";
 import { getHealthBucket, getHealthGrade, getHealthScore, healthColor } from "@/lib/utils-sdb";
@@ -17,6 +17,8 @@ import {
   buildUploadsTimeline, deltaFrom, filterReports, sortReports,
 } from "@/lib/dashboard-utils";
 import KpiStrip from "@/components/dashboard/KpiStrip";
+import DataPagination from "@/components/DataPagination";
+import { usePagination } from "@/hooks/usePagination";
 import ThemeToggle from "@/components/dashboard/ThemeToggle";
 import HelpMenu from "@/guided-mode/HelpMenu";
 import ExplainPagePanel from "@/guided-mode/ExplainPagePanel";
@@ -200,8 +202,8 @@ export default function ReportList() {
   const fetchReports = useCallback(async (silent = false) => {
     if (!silent) setLoadingList(true);
     try {
-      const res = await listReports();
-      setReports(Array.isArray(res.data) ? res.data : []);
+      const rows = await listAllReports();
+      setReports(Array.isArray(rows) ? rows : []);
       setLastUpdated(Date.now());
     } catch {
       // keep last known reports; toast only on user-triggered refresh
@@ -257,6 +259,10 @@ export default function ReportList() {
     const sorted = sortReports(filtered, { key: sortKey, dir: sortDir });
     return sorted;
   }, [reports, search, statusFilter, timeFilter, sortKey, sortDir]);
+  const reportPager = usePagination(visibleReports, {
+    initialPageSize: 50,
+    resetKey: `${search}|${statusFilter}|${timeFilter}|${sortKey}|${sortDir}`,
+  });
 
   const hasDiagnosticsReady = useMemo(
     () => reports.some((r) => r.status === "ready" && r.diagnostics_ready),
@@ -752,7 +758,7 @@ export default function ReportList() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {visibleReports.map((r) => {
+                    {reportPager.pageItems.map((r) => {
                       const health = healthDisplay(r);
                       return (
                       <TableRow
@@ -798,7 +804,7 @@ export default function ReportList() {
                         <TableCell className="font-medium text-[13px]">
                           <div className="flex flex-col gap-0.5">
                             <span className="inline-flex items-center gap-2">{r.report_name}</span>
-                            <span className="text-[10px] font-mono text-muted-foreground">{r.id.slice(0, 8)}</span>
+                            <span className="text-[10px] font-mono text-muted-foreground" title={r.id}>{r.id.slice(0, 8)}</span>
                           </div>
                         </TableCell>
                         <TableCell className="text-[12px] tabular-nums text-muted-foreground">{r.uploaded_at ? new Date(r.uploaded_at).toLocaleString() : "—"}</TableCell>
@@ -873,6 +879,17 @@ export default function ReportList() {
                   </TableBody>
                 </Table>
               </div>
+              <DataPagination
+                page={reportPager.page}
+                pageSize={reportPager.pageSize}
+                total={reportPager.total}
+                onPageChange={reportPager.setPage}
+                onPageSizeChange={reportPager.setPageSize}
+                pageSizeOptions={[25, 50, 100, 250]}
+                itemLabel="Cluster Reports"
+                label="Cluster Report pages"
+                testIdPrefix="reports"
+              />
             </Card>
           )}
         </section>
