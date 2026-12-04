@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 from functools import partial
 import time
+from typing import Any
 import uuid
 
 # ── Third-party ──
@@ -320,6 +321,67 @@ def _sha256_file(path: Path) -> str:
 def _directory_fingerprint(path: Path) -> str:
     # Directory imports are read in place, so the resolved path identifies them.
     return "dir:" + hashlib.sha256(str(path).encode("utf-8")).hexdigest()
+
+
+async def _duplicate_report_notice(
+    lookup_fingerprint: str | None,
+    *,
+    exclude_id: str,
+    replace_duplicates: bool,
+) -> dict[str, Any]:
+    """Describe earlier analyses of the same Cluster Report for the submitter.
+
+    Detection happens at submission time (fingerprint match), so the caller can be
+    told immediately; the actual replacement still only happens once the new
+    analysis is ``ready``. When ``replace_duplicates`` is false the earlier
+    analyses are kept, but the submitter is still told they exist.
+
+    ``replaces_report_ids`` keeps its original meaning: ids that WILL be replaced
+    (always empty when the submitter opted out).
+    """
+    existing_ids = (
+        await store.find_reports_by_fingerprint(lookup_fingerprint, exclude_id=exclude_id)
+        if lookup_fingerprint
+        else []
+    )
+    duplicate_of: list[dict[str, Any]] = []
+    for existing_id in existing_ids:
+        fields = await store.get_report_fields(
+            existing_id, fields=["report_name", "status", "uploaded_at"]
+        )
+        if not fields:
+            continue
+        duplicate_of.append(
+            {
+                "id": existing_id,
+                "report_name": fields.get("report_name"),
+                "status": fields.get("status"),
+                "uploaded_at": fields.get("uploaded_at"),
+            }
+        )
+    matched_ids = [item["id"] for item in duplicate_of]
+    will_replace = bool(matched_ids) and replace_duplicates
+    return {
+        "duplicate_detected": bool(matched_ids),
+        "duplicate_of": duplicate_of,
+        "replace_duplicates": replace_duplicates,
+        "will_replace_duplicates": will_replace,
+        "replaces_report_ids": matched_ids if will_replace else [],
+    }
+
+
+def _duplicate_message(base: str, notice: dict[str, Any]) -> str:
+    if not notice["duplicate_detected"]:
+        return base
+    if notice["will_replace_duplicates"]:
+        return (
+            f"{base}; this Cluster Report was already analyzed and the earlier "
+            "analysis will be replaced when this one is ready"
+        )
+    return (
+        f"{base}; this Cluster Report was already analyzed and the earlier "
+        "analysis is kept (replace_duplicates=false)"
+    )
 
 
 async def _supersede_duplicate_reports(report_id: str) -> None:
@@ -985,14 +1047,12 @@ async def upload_report(
             },
         }
         stored_report_name = "Anonymized Report" if anonymize else sanitized_name
-        content_fingerprint = (
-            f"sha256:{content_digest.hexdigest()}" if replace_duplicates else None
+        upload_fingerprint = f"sha256:{content_digest.hexdigest()}"
+        content_fingerprint = upload_fingerprint if replace_duplicates else None
+        duplicate_notice = await _duplicate_report_notice(
+            upload_fingerprint, exclude_id=report_id, replace_duplicates=replace_duplicates
         )
-        replaces_report_ids = (
-            await store.find_reports_by_fingerprint(content_fingerprint, exclude_id=report_id)
-            if content_fingerprint
-            else []
-        )
+        replaces_report_ids = duplicate_notice["replaces_report_ids"]
         await store.create_report_stub(
             report_id,
             stored_report_name,
@@ -1047,13 +1107,8 @@ async def upload_report(
             "file_size": file_size,
             "detected_format": detected_format,
             "anonymized": anonymize,
-            "replaces_report_ids": replaces_report_ids,
-            "message": (
-                "Report uploaded and queued for processing; it will replace the "
-                "earlier analysis of this Cluster Report when complete"
-                if replaces_report_ids
-                else "Report uploaded and queued for processing"
-            ),
+            **duplicate_notice,
+            "message": _duplicate_message("Report uploaded and queued for processing", duplicate_notice),
         }
 
     except HTTPException:
@@ -1187,20 +1242,21 @@ async def import_report(request: Request):
     report_id = str(uuid.uuid4())
     client_ip = request.client.host if request and request.client else "unknown"
 
-    content_fingerprint: str | None = None
-    if replace_duplicates:
-        if detected_format == "directory":
-            content_fingerprint = _directory_fingerprint(resolved)
-        else:
-            try:
-                content_fingerprint = await asyncio.to_thread(_sha256_file, resolved)
-            except OSError:
-                logger.warning("Could not fingerprint import source; duplicates will be kept")
-    replaces_report_ids = (
-        await store.find_reports_by_fingerprint(content_fingerprint, exclude_id=report_id)
-        if content_fingerprint
-        else []
+    # Always fingerprint so a duplicate can be reported even when the caller opts
+    # out of replacement; only persist it when replacement is enabled.
+    lookup_fingerprint: str | None = None
+    if detected_format == "directory":
+        lookup_fingerprint = _directory_fingerprint(resolved)
+    else:
+        try:
+            lookup_fingerprint = await asyncio.to_thread(_sha256_file, resolved)
+        except OSError:
+            logger.warning("Could not fingerprint import source; duplicates will be kept")
+    content_fingerprint = lookup_fingerprint if replace_duplicates else None
+    duplicate_notice = await _duplicate_report_notice(
+        lookup_fingerprint, exclude_id=report_id, replace_duplicates=replace_duplicates
     )
+    replaces_report_ids = duplicate_notice["replaces_report_ids"]
 
     stored_report_name = "Anonymized Report" if anonymize else report_name
     await store.create_report_stub(
@@ -1261,13 +1317,8 @@ async def import_report(request: Request):
         "file_size": file_size,
         "detected_format": detected_format,
         "anonymized": anonymize,
-        "replaces_report_ids": replaces_report_ids,
-        "message": (
-            "Report import queued for processing; it will replace the earlier "
-            "analysis of this Cluster Report when complete"
-            if replaces_report_ids
-            else "Report import queued for processing"
-        ),
+        **duplicate_notice,
+        "message": _duplicate_message("Report import queued for processing", duplicate_notice),
     }
 
 

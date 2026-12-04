@@ -185,6 +185,98 @@ def test_directory_reimport_is_a_duplicate(tmp_path):
         assert second.json()["replaces_report_ids"] == [first.json()["id"]]
 
 
+def test_upload_response_names_matched_existing_analyses(tmp_path):
+    store = LocalReportStore(tmp_path / "data")
+    payload = _zip_bytes()
+    with patch.object(srv, "store", store), patch.object(srv, "UPLOAD_DIR", tmp_path):
+        client = _client(store)
+        first = client.post(
+            "/api/reports/upload?anonymize=false",
+            files={"file": ("prod-report.zip", payload, "application/zip")},
+        ).json()
+        assert first["duplicate_detected"] is False
+        assert first["duplicate_of"] == []
+        assert first["will_replace_duplicates"] is False
+        assert first["replace_duplicates"] is True
+        assert "already analyzed" not in first["message"]
+
+        second = client.post(
+            "/api/reports/upload?anonymize=false",
+            files={"file": ("prod-report-again.zip", payload, "application/zip")},
+        ).json()
+        assert second["duplicate_detected"] is True
+        assert second["will_replace_duplicates"] is True
+        assert second["replaces_report_ids"] == [first["id"]]
+        assert [d["id"] for d in second["duplicate_of"]] == [first["id"]]
+        assert second["duplicate_of"][0]["report_name"] == "prod-report.zip"
+        assert second["duplicate_of"][0]["status"] in {"processing", "ready", "error"}
+        assert second["duplicate_of"][0]["uploaded_at"]
+        assert "replaced" in second["message"]
+
+
+def test_upload_opt_out_still_reports_existing_analysis_without_replacing(tmp_path):
+    store = LocalReportStore(tmp_path / "data")
+    payload = _zip_bytes()
+    with patch.object(srv, "store", store), patch.object(srv, "UPLOAD_DIR", tmp_path):
+        client = _client(store)
+        first = client.post(
+            "/api/reports/upload", files={"file": ("r.zip", payload, "application/zip")}
+        ).json()
+        kept = client.post(
+            "/api/reports/upload?replace_duplicates=false",
+            files={"file": ("r.zip", payload, "application/zip")},
+        ).json()
+        assert kept["duplicate_detected"] is True
+        assert kept["replace_duplicates"] is False
+        assert kept["will_replace_duplicates"] is False
+        assert kept["replaces_report_ids"] == []
+        assert [d["id"] for d in kept["duplicate_of"]] == [first["id"]]
+        assert "kept" in kept["message"]
+
+        # Opting out must not persist a fingerprint, so replacement semantics
+        # are unchanged for later submissions.
+        row = _run(store.get_report_fields(kept["id"], fields=["content_fingerprint"]))
+        assert row == {"content_fingerprint": None}
+
+
+def test_import_response_reports_duplicate_for_file_and_directory(tmp_path):
+    store = LocalReportStore(tmp_path / "data")
+    root = tmp_path / "imports"
+    root.mkdir()
+    archive = root / "r.zip"
+    archive.write_bytes(_zip_bytes())
+    report_dir = root / "bundle"
+    report_dir.mkdir()
+    (report_dir / "memsql.log").write_text("line\n")
+    env = {"S2RS_IMPORT_ALLOWED_PATHS": str(root)}
+    with patch.object(srv, "store", store), patch.dict("os.environ", env):
+        client = _client(store)
+        for target in (archive, report_dir):
+            first = client.post(
+                "/api/reports/import", json={"path": str(target), "anonymize": False}
+            ).json()
+            assert first["duplicate_detected"] is False
+
+            second = client.post(
+                "/api/reports/import", json={"path": str(target), "anonymize": False}
+            ).json()
+            assert second["duplicate_detected"] is True
+            assert second["will_replace_duplicates"] is True
+            assert second["replaces_report_ids"] == [first["id"]]
+            assert second["duplicate_of"][0]["id"] == first["id"]
+            assert second["duplicate_of"][0]["report_name"] == target.name
+
+            kept = client.post(
+                "/api/reports/import",
+                json={"path": str(target), "anonymize": False, "replace_duplicates": False},
+            ).json()
+            assert kept["duplicate_detected"] is True
+            assert kept["will_replace_duplicates"] is False
+            assert kept["replaces_report_ids"] == []
+            assert second["id"] in [d["id"] for d in kept["duplicate_of"]]
+            assert "kept" in kept["message"]
+
+
 def test_run_analysis_job_supersedes_after_success(tmp_path):
     store = LocalReportStore(tmp_path)
     _stub(store, "old", FP, "2026-01-01T00:00:00+00:00")

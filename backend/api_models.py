@@ -32,6 +32,15 @@ class Progress(CompatibleModel):
     log_lines_indexed: int = 0
 
 
+class DuplicateReportRef(CompatibleModel):
+    """An earlier analysis whose content matches a newly submitted Cluster Report."""
+
+    id: UUID
+    report_name: str | None = None
+    status: str | None = None
+    uploaded_at: str | None = None
+
+
 class UploadResponse(CompatibleModel):
     id: UUID
     status: Literal["processing"]
@@ -39,6 +48,10 @@ class UploadResponse(CompatibleModel):
     detected_format: str
     anonymized: bool
     replaces_report_ids: list[UUID] = Field(default_factory=list)
+    duplicate_detected: bool = False
+    duplicate_of: list[DuplicateReportRef] = Field(default_factory=list)
+    replace_duplicates: bool = True
+    will_replace_duplicates: bool = False
     message: str
 
 
