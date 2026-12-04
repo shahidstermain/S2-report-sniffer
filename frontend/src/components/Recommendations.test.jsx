@@ -290,3 +290,57 @@ describe("Recommendations fetch failure", () => {
     expect(screen.queryByText("Swap is enabled on report A")).not.toBeInTheDocument();
   });
 });
+
+describe("Findings table completeness", () => {
+  beforeEach(() => {
+    getReportRecommendations.mockReset();
+    getReportTriage.mockReset();
+  });
+
+  it("paginates every finding instead of hiding rows and resets on filter change", async () => {
+    const recommendations = Array.from({ length: 60 }, (_, i) => ({
+      id: i + 1,
+      checker_id: "swapEnabled",
+      severity: i % 2 ? "warning" : "critical",
+      title: `Finding number ${i + 1}`,
+      risk_score: 50,
+      category: "Memory",
+      nodes: [],
+    }));
+    getReportRecommendations.mockResolvedValue({ data: { recommendations } });
+    getReportTriage.mockResolvedValue({ data: {} });
+
+    render(<Recommendations reportId="00000000-0000-0000-0000-000000000001" />);
+
+    expect(await screen.findByText("Finding number 1")).toBeInTheDocument();
+    expect(screen.queryByText("Finding number 26")).not.toBeInTheDocument();
+    expect(screen.getByTestId("findings-range")).toHaveTextContent("Showing 1–25 of 60 findings");
+
+    fireEvent.click(screen.getByTestId("findings-last-page"));
+    expect(await screen.findByText("Finding number 60")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "warning" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("findings-range")).toHaveTextContent("Showing 1–25 of 30 findings");
+    });
+  });
+
+  it("makes every affected node reachable in the table", async () => {
+    const nodes = Array.from({ length: 12 }, (_, i) => `leaf-node-${i + 1}.example.internal:3307`);
+    getReportRecommendations.mockResolvedValue({
+      data: {
+        recommendations: [
+          { id: 7, checker_id: "swapEnabled", severity: "warning", title: "Many nodes", risk_score: 50, category: "Memory", nodes },
+        ],
+      },
+    });
+    getReportTriage.mockResolvedValue({ data: {} });
+
+    render(<Recommendations reportId="00000000-0000-0000-0000-000000000001" />);
+
+    const cell = await screen.findByTestId("finding-nodes-cell-7");
+    expect(cell).not.toHaveTextContent("leaf-node-12.example.internal:3307");
+    fireEvent.click(screen.getByTestId("finding-nodes-cell-7-toggle"));
+    expect(cell).toHaveTextContent("leaf-node-12.example.internal:3307");
+  });
+});

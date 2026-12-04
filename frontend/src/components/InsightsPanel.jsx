@@ -1,8 +1,16 @@
 import { AlertTriangle } from "lucide-react";
 import { buildSuggestedNextSteps, severityStyle } from "@/lib/nextSteps";
+import { usePagination } from "@/hooks/usePagination";
+import DataPagination from "./DataPagination";
+
+const NEXT_STEPS_PAGE_SIZE = 8;
+const NEXT_STEPS_PAGE_SIZE_OPTIONS = [8, 25, 50, 100];
 
 export default function InsightsPanel({ findings = [] }) {
   const nextSteps = buildSuggestedNextSteps(findings);
+  const { page, pageSize, total, pageItems, setPage, setPageSize } = usePagination(nextSteps, {
+    initialPageSize: NEXT_STEPS_PAGE_SIZE,
+  });
 
   return (
     <div className="space-y-4" data-testid="insights-panel">
@@ -13,7 +21,7 @@ export default function InsightsPanel({ findings = [] }) {
             Priority order derived from report findings
           </p>
           <ol className="space-y-2">
-            {nextSteps.map((step) => {
+            {pageItems.map((step) => {
               const style = severityStyle(step.severity);
               return (
                 <li key={`${step.findingId}-${step.priority}`} className="border border-[var(--ss-divider)] p-3">
@@ -32,6 +40,18 @@ export default function InsightsPanel({ findings = [] }) {
               );
             })}
           </ol>
+          <DataPagination
+            page={page}
+            pageSize={pageSize}
+            total={total}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+            pageSizeOptions={NEXT_STEPS_PAGE_SIZE_OPTIONS}
+            itemLabel="next steps"
+            label="Suggested next steps pages"
+            testIdPrefix="insights-next-steps"
+            className="px-0"
+          />
         </section>
       )}
 

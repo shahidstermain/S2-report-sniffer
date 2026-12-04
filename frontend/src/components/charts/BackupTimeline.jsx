@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell,
-  CartesianGrid, ReferenceLine,
+  CartesianGrid, ReferenceLine, Brush,
 } from "recharts";
 import InfoHint from "../InfoHint";
 import { asRowList } from "@/lib/utils";
@@ -12,6 +12,9 @@ const COLORS = {
   grid: "var(--border-default)",
   axis: "var(--text-muted)",
 };
+
+/** Backups visible in the default Brush window; the rest stay reachable by dragging it. */
+const DEFAULT_VISIBLE_BACKUPS = 50;
 
 function formatDuration(sec) {
   if (!sec && sec !== 0) return "—";
@@ -133,7 +136,6 @@ export default function BackupTimeline({ backupHistory, backupSummary }) {
     const chartRows = mapped
       .filter((d) => d.ts && Number.isFinite(d.duration))
       .sort((a, b) => new Date(a.ts) - new Date(b.ts))
-      .slice(-50) // last 50 backups
       .map((d, i, arr) => {
         let sinceLast = null;
         if (i > 0) {
@@ -229,7 +231,12 @@ export default function BackupTimeline({ backupHistory, backupSummary }) {
         </div>
       )}
 
-      <div style={{ height: 220, width: "100%" }}>
+      {chartData.length > DEFAULT_VISIBLE_BACKUPS && (
+        <p className="mb-1 text-[11px]" style={{ color: "var(--text-muted)" }} data-testid="backup-timeline-brush-hint">
+          Chart opens on the latest {DEFAULT_VISIBLE_BACKUPS} of {chartData.length} backups — drag the slider below it to see earlier backups.
+        </p>
+      )}
+      <div style={{ height: 240, width: "100%" }}>
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={chartData} margin={{ top: 5, right: 10, left: 0, bottom: 5 }}>
             <CartesianGrid strokeDasharray="3 3" stroke={COLORS.grid} />
@@ -264,6 +271,17 @@ export default function BackupTimeline({ backupHistory, backupSummary }) {
                 <Cell key={i} fill={entry.success ? COLORS.success : COLORS.failure} />
               ))}
             </Bar>
+            {chartData.length > DEFAULT_VISIBLE_BACKUPS && (
+              <Brush
+                dataKey="ts"
+                height={20}
+                stroke="#820DDF"
+                travellerWidth={8}
+                startIndex={chartData.length - DEFAULT_VISIBLE_BACKUPS}
+                endIndex={chartData.length - 1}
+                tickFormatter={(v) => formatTs(v).split(" ")[0]}
+              />
+            )}
           </BarChart>
         </ResponsiveContainer>
       </div>

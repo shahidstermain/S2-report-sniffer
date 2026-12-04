@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { render, screen } from "@testing-library/react";
-import PressureEventsChart, { buildPressureChartData } from "./PressureEventsChart";
+import PressureEventsChart, { buildPressureChartData, PRESSURE_BRUSH_THRESHOLD } from "./PressureEventsChart";
 
 describe("PressureEventsChart edge cases", () => {
   it("shows empty state when there are no pressure events", () => {
@@ -75,5 +75,19 @@ describe("PressureEventsChart edge cases", () => {
     expect(screen.queryByText(/No write stalls or network timeouts detected/)).not.toBeInTheDocument();
     expect(screen.getByText(/could not be parsed for charting/)).toBeInTheDocument();
     expect(screen.getByText(/5 stress event/)).toBeInTheDocument();
+  });
+});
+
+describe("PressureEventsChart long series", () => {
+  it("keeps every hour bucket for multi-day series (slider instead of a cap)", () => {
+    const hours = {};
+    for (let i = 0; i < 72; i += 1) {
+      const day = String(1 + Math.floor(i / 24)).padStart(2, "0");
+      hours[`2024-01-${day} ${String(i % 24).padStart(2, "0")}`] = 1;
+    }
+    const data = buildPressureChartData({ etimedout: hours });
+    expect(data).toHaveLength(72);
+    expect(data.length).toBeGreaterThan(PRESSURE_BRUSH_THRESHOLD);
+    expect(data[71]._raw).toBe("2024-01-03 23");
   });
 });

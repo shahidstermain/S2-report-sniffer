@@ -6,8 +6,12 @@ import { toast } from "sonner";
 import { searchReportLogs } from "@/lib/api";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import InfoHint from "./InfoHint";
+import DataPagination from "./DataPagination";
 
 const SEVERITIES = ["ALL", "ERROR", "FATAL", "WARN", "INFO", "DEBUG"];
+const PAGE_SIZE_OPTIONS = [50, 100, 200, 500];
+const DEFAULT_PAGE_SIZE = 100;
+const LEGACY_MAX_RESULTS = 2000;
 
 function matchText(match) {
   return match?.line || match?.message || "";
@@ -50,8 +54,14 @@ export default function LogSearch({ reportId, initialKeyword = "", initialNode =
   const [expandedMatches, setExpandedMatches] = useState(new Set());
   const [copiedMatchIdx, setCopiedMatchIdx] = useState(null);
   const [searched, setSearched] = useState(false);
+  const [query, setQuery] = useState(null);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
+  const [serverPaged, setServerPaged] = useState(true);
+  const [maxWindow, setMaxWindow] = useState(null);
   const inputRef = useRef(null);
   const copyResetRef = useRef(null);
+  const requestRef = useRef(0);
 
   // Drop prior report matches as soon as reportId changes so Log Search never
   // paints report A's hits under report B's URL.
@@ -65,39 +75,42 @@ export default function LogSearch({ reportId, initialKeyword = "", initialNode =
     setError(null);
     setSearched(false);
     setCopiedMatchIdx(null);
+    setQuery(null);
+    setPage(1);
+    setServerPaged(true);
+    setMaxWindow(null);
+    requestRef.current += 1;
   }, [reportId]);
 
-  const doSearch = useCallback(async (e) => {
-    if (e) e.preventDefault();
-    if (!keyword.trim()) return;
-
+  const fetchPage = useCallback(async (params, targetPage, size) => {
+    const requestId = ++requestRef.current;
     setLoading(true);
-    setSearched(true);
     setExpandedMatches(new Set());
     setError(null);
 
     try {
-      const params = {
-        keyword: keyword.trim(),
-        regex,
-        case_sensitive: caseSensitive,
-        max_results: 500,
-      };
-      if (severity !== "ALL") params.severity = severity;
-      if (nodeFilter.trim()) params.node = nodeFilter.trim();
-      if (startTime) params.start = new Date(startTime).toISOString();
-      if (endTime) params.end = new Date(endTime).toISOString();
-      params.context_lines = contextLines;
-
-      const res = await searchReportLogs(reportId, params);
-      const data = res.data || {};
+      let res = await searchReportLogs(reportId, { ...params, max_results: size, offset: (targetPage - 1) * size });
+      let data = res.data || {};
+      const paged = data.offset !== undefined && data.offset !== null;
+      // Backends that ignore `offset` only return the first window; fetch as
+      // many as they allow and page through them client-side instead.
+      if (!paged && data.truncated && size < LEGACY_MAX_RESULTS) {
+        res = await searchReportLogs(reportId, { ...params, max_results: LEGACY_MAX_RESULTS });
+        data = res.data || {};
+      }
+      if (requestId !== requestRef.current) return;
 
       setResults(data.matches || []);
       setTotal(data.total || 0);
       setNodesSearched(data.nodes_searched || 0);
       setTruncated(data.truncated || false);
       setSearchMode(data.search_mode || null);
+      setServerPaged(paged);
+      setMaxWindow(typeof data.max_window === "number" ? data.max_window : null);
+      setPage(paged ? targetPage : 1);
+      setPageSize(size);
     } catch (err) {
+      if (requestId !== requestRef.current) return;
       const message =
         err?.response?.data?.message ||
         err?.response?.data?.detail?.message ||
@@ -109,8 +122,48 @@ export default function LogSearch({ reportId, initialKeyword = "", initialNode =
       setTotal(0);
       setSearchMode(null);
     }
-    setLoading(false);
-  }, [reportId, keyword, regex, severity, caseSensitive, nodeFilter, startTime, endTime, contextLines]);
+    if (requestId === requestRef.current) setLoading(false);
+  }, [reportId]);
+
+  const doSearch = useCallback(async (e) => {
+    if (e) e.preventDefault();
+    if (!keyword.trim()) return;
+
+    setSearched(true);
+    const params = {
+      keyword: keyword.trim(),
+      regex,
+      case_sensitive: caseSensitive,
+    };
+    if (severity !== "ALL") params.severity = severity;
+    if (nodeFilter.trim()) params.node = nodeFilter.trim();
+    if (startTime) params.start = new Date(startTime).toISOString();
+    if (endTime) params.end = new Date(endTime).toISOString();
+    params.context_lines = contextLines;
+
+    setQuery(params);
+    await fetchPage(params, 1, pageSize);
+  }, [fetchPage, pageSize, keyword, regex, severity, caseSensitive, nodeFilter, startTime, endTime, contextLines]);
+
+  const changePage = (nextPage) => {
+    if (serverPaged && query) fetchPage(query, nextPage, pageSize);
+    else setPage(nextPage);
+  };
+
+  const changePageSize = (size) => {
+    if (serverPaged && query) {
+      fetchPage(query, 1, size);
+    } else {
+      setPageSize(size);
+      setPage(1);
+    }
+  };
+
+  const browsableTotal = serverPaged ? Math.min(total, maxWindow ?? total) : results.length;
+  const pageStart = (page - 1) * pageSize;
+  const visibleResults = serverPaged ? results : results.slice(pageStart, pageStart + pageSize);
+  const windowExceeded = serverPaged && maxWindow != null && total > maxWindow;
+  const legacyTruncated = !serverPaged && truncated && total > results.length;
 
   useEffect(() => {
     if (!initialKeyword.trim()) return;
@@ -318,8 +371,12 @@ export default function LogSearch({ reportId, initialKeyword = "", initialNode =
         <div className="mt-4">
           <div className="flex items-center justify-between mb-3 text-xs flex-wrap gap-2">
             <span style={{ color: "var(--ss-mid-gray)" }}>
-              Found <strong className="text-gray-900">{total}</strong> matches across <strong className="text-gray-900">{nodesSearched}</strong> nodes
-              {truncated && " (showing first 500)"}
+              Found <strong className="text-gray-900">{total.toLocaleString()}</strong> matches across <strong className="text-gray-900">{nodesSearched}</strong> nodes
+              {legacyTruncated && (
+                <span data-testid="log-search-truncated-notice">
+                  {" "}· Showing first {results.length.toLocaleString()} of {total.toLocaleString()} matches
+                </span>
+              )}
             </span>
             {searchMode && (
               <span
@@ -334,8 +391,15 @@ export default function LogSearch({ reportId, initialKeyword = "", initialNode =
             )}
           </div>
 
+          {windowExceeded && (
+            <p role="status" className="mb-3 text-xs font-medium" style={{ color: "var(--ss-warning)" }} data-testid="log-search-window-notice">
+              {total.toLocaleString()} matches; the first {maxWindow.toLocaleString()} are browsable — narrow the search to see the rest.
+            </p>
+          )}
+
           <div className="space-y-1" data-testid="log-search-results">
-            {results.map((match, idx) => {
+            {visibleResults.map((match, localIdx) => {
+              const idx = serverPaged ? localIdx : pageStart + localIdx;
               const isExpanded = expandedMatches.has(idx);
               const isCopied = copiedMatchIdx === idx;
               const blockText = formatMatchBlock(match);
@@ -352,7 +416,7 @@ export default function LogSearch({ reportId, initialKeyword = "", initialNode =
                   <button
                     type="button"
                     onClick={() => toggleExpand(idx)}
-                    className="flex flex-1 min-w-0 items-center gap-3 text-left text-xs"
+                    className="flex flex-1 min-w-0 items-start gap-3 text-left text-xs"
                     data-testid={`log-search-toggle-${idx}`}
                   >
                     <span
@@ -364,10 +428,10 @@ export default function LogSearch({ reportId, initialKeyword = "", initialNode =
                     <span className="font-mono text-gray-500 shrink-0" title={match.timestamp}>
                       {match.timestamp?.slice(0, 19) || ""}
                     </span>
-                    <span className="font-mono text-gray-400 text-[10px] shrink-0 max-w-[120px] truncate" title={match.hostname}>
+                    <span className="font-mono text-gray-400 text-[10px] shrink-0 max-w-[160px] break-all">
                       {match.hostname || ""}
                     </span>
-                    <span className="flex-1 truncate font-mono min-w-0">
+                    <span className="flex-1 min-w-0 whitespace-pre-wrap break-all font-mono" data-testid={`log-search-line-${idx}`}>
                       {highlightText(matchText(match))}
                     </span>
                     {isExpanded ? <ChevronUp size={14} className="shrink-0" /> : <ChevronDown size={14} className="shrink-0" />}
@@ -412,6 +476,19 @@ export default function LogSearch({ reportId, initialKeyword = "", initialNode =
             );
             })}
           </div>
+
+          <DataPagination
+            page={page}
+            pageSize={pageSize}
+            total={browsableTotal}
+            onPageChange={changePage}
+            onPageSizeChange={changePageSize}
+            pageSizeOptions={PAGE_SIZE_OPTIONS}
+            itemLabel="matches"
+            label="Search result pages"
+            testIdPrefix="log-search"
+            className="mt-2"
+          />
         </div>
       )}
     </div>

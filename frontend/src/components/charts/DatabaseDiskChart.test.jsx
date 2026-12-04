@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, fireEvent } from "@testing-library/react";
 import DatabaseDiskChart, { buildDatabaseDiskChartData } from "./DatabaseDiskChart";
 
 describe("DatabaseDiskChart edge cases", () => {
@@ -39,7 +39,8 @@ describe("DatabaseDiskChart edge cases", () => {
 
     const { chartData, totalBytes } = buildDatabaseDiskChartData(usageRows);
 
-    expect(chartData).toHaveLength(15);
+    expect(chartData).toHaveLength(16);
+    expect(chartData[15].Database).toBe("db-16");
     expect(chartData[0].Database).toBe("db-1");
     expect(chartData[0]._pct).toBeCloseTo(100 / 15.9, 3);
     expect(totalBytes).toBeCloseTo(15.9 * 1024 ** 3, 3);
@@ -59,5 +60,16 @@ describe("DatabaseDiskChart edge cases", () => {
       />
     );
     expect(screen.getByText(/1\.0 GB/)).toBeInTheDocument();
+  });
+
+  it("pages through every database instead of hiding those past the top 15", () => {
+    const usageRows = Array.from({ length: 40 }, (_, index) => ({
+      DATABASE_NAME: `db-${index + 1}`,
+      TOTAL_DISK_USAGE_GB: String(100 - index),
+    }));
+    render(<DatabaseDiskChart databaseDiskUsage={usageRows} />);
+    expect(screen.getByTestId("database-disk-range")).toHaveTextContent("Showing 1–15 of 40 databases");
+    fireEvent.click(screen.getByTestId("database-disk-last-page"));
+    expect(screen.getByTestId("database-disk-range")).toHaveTextContent("Showing 31–40 of 40 databases");
   });
 });

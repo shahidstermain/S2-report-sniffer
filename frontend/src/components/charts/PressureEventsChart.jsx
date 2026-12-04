@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import {
-  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend,
+  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend, Brush,
 } from "recharts";
 import InfoHint from "../InfoHint";
 
@@ -12,6 +12,9 @@ const COLORS = {
   grid: "var(--border-default)",
   axis: "var(--text-muted)",
 };
+
+/** Hour buckets beyond this get a range slider so every hour stays reachable. */
+export const PRESSURE_BRUSH_THRESHOLD = 48;
 
 const MEANING_MAP = {
   etimedout: "Connection timeout to a remote node or storage — often signals disk I/O saturation or network loss",
@@ -203,7 +206,7 @@ export default function PressureEventsChart({ pressureEvents }) {
         </span>
       </div>
 
-      <div style={{ height: 200, width: "100%" }}>
+      <div style={{ height: chartData.length > PRESSURE_BRUSH_THRESHOLD ? 230 : 200, width: "100%" }} data-testid="pressure-events-chart">
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={chartData} margin={{ top: 5, right: 10, left: 0, bottom: 5 }}>
             <CartesianGrid strokeDasharray="3 3" stroke={COLORS.grid} />
@@ -235,6 +238,9 @@ export default function PressureEventsChart({ pressureEvents }) {
                   name={LABEL_MAP[key] || key}
                 />
               ))}
+            {chartData.length > PRESSURE_BRUSH_THRESHOLD && (
+              <Brush dataKey="hour" height={20} stroke="#820DDF" travellerWidth={8} />
+            )}
           </BarChart>
         </ResponsiveContainer>
       </div>
