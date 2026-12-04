@@ -256,6 +256,44 @@ describe('ReportList Component', () => {
     expect(screen.getByTestId("reports-range")).toHaveTextContent("Showing 51–60 of 60 Cluster Reports");
   });
 
+  test("filters and sorts the whole list before paging and returns to page 1 when they change", async () => {
+    const id = (n) => `00000000-0000-0000-0000-${String(n).padStart(12, "0")}`;
+    listReports.mockResolvedValueOnce({
+      data: Array.from({ length: 60 }, (_, i) => ({
+        id: id(i + 1),
+        report_name: `report-${i + 1}`,
+        status: "ready",
+        health_score: 90,
+        health_grade: "A",
+        uploaded_at: new Date(Date.UTC(2026, 0, 1, 0, 60 - i)).toISOString(),
+        detected_format: "zip",
+        file_size: 1024,
+      })),
+    });
+
+    render(
+      <BrowserRouter>
+        <ReportList />
+      </BrowserRouter>
+    );
+
+    await screen.findByTestId(`report-row-${id(1)}`);
+    fireEvent.click(screen.getByTestId("reports-next-page"));
+    expect(screen.getByTestId("reports-range")).toHaveTextContent("Showing 51–60 of 60 Cluster Reports");
+
+    // Sorting by name ascending puts report-1 first; the table returns to page 1.
+    fireEvent.click(screen.getByTestId("sort-report_name"));
+    expect(screen.getByTestId("reports-range")).toHaveTextContent("Showing 1–50 of 60 Cluster Reports");
+    expect(screen.getByTestId(`report-row-${id(1)}`)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("reports-next-page"));
+    fireEvent.change(screen.getByTestId("search-input"), { target: { value: "report-5" } });
+    // report-5 and report-50..59 match across both former pages.
+    expect(screen.getByTestId("reports-range")).toHaveTextContent("Showing 1–11 of 11 Cluster Reports");
+    expect(screen.getByTestId(`report-row-${id(5)}`)).toBeInTheDocument();
+    expect(screen.getByTestId(`report-row-${id(59)}`)).toBeInTheDocument();
+  });
+
   const twoReports = [
     {
       id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
