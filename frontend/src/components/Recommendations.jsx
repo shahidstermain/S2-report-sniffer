@@ -520,7 +520,8 @@ export default function Recommendations({ reportId, onNavigateTab }) {
         <div className="w-full xl:w-1/4 flex flex-col gap-4 overflow-y-auto pr-0 xl:pr-2">
           <h3 className="text-sm font-bold uppercase tracking-wider text-[var(--ss-mid-gray)] mb-2">Finding categories</h3>
           {Object.entries(byCategory).map(([category, items]) => {
-            const maxRisk = Math.max(...items.map((i) => i.risk_score || 0));
+            const scores = items.map((i) => i.risk_score).filter((s) => typeof s === "number");
+            const maxRisk = scores.length ? Math.max(...scores) : "—";
             return (
               <div
                 key={category}
@@ -588,9 +589,9 @@ export default function Recommendations({ reportId, onNavigateTab }) {
               </thead>
               <tbody>
                 {tableRecs.map((rec) => {
-                  const riskScore = rec.risk_score || 0;
-                  const riskPct = Math.min(100, riskScore);
-                  const riskColor = riskScore >= 80 ? "var(--ss-critical)" : riskScore >= 50 ? "var(--ss-warning)" : riskScore > 0 ? "var(--ss-success)" : "var(--ss-divider)";
+                  const riskScore = typeof rec.risk_score === "number" ? rec.risk_score : null;
+                  const riskPct = Math.min(100, riskScore ?? 0);
+                  const riskColor = riskScore == null ? "var(--ss-divider)" : riskScore >= 80 ? "var(--ss-critical)" : riskScore >= 50 ? "var(--ss-warning)" : "var(--ss-success)";
                   return (
                     <tr
                       key={rec.id}
@@ -613,7 +614,7 @@ export default function Recommendations({ reportId, onNavigateTab }) {
                           <div style={{ width: "60px", height: "6px", background: "var(--ss-light-gray)", borderRadius: "3px", overflow: "hidden" }}>
                             <div className="risk-bar-fill" style={{ "--risk-width": `${riskPct}%`, height: "100%", background: riskColor, borderRadius: "3px" }} />
                           </div>
-                          <span className="text-xs font-mono font-bold" style={{ color: riskColor }}>{riskScore || "-"}</span>
+                          <span className="text-xs font-mono font-bold" style={{ color: riskColor }}>{riskScore ?? "—"}</span>
                         </div>
                       </td>
                       <td className="p-3 text-[10px] font-mono text-[var(--ss-mid-gray)] truncate max-w-[100px]">{rec.nodes?.join(", ") || "Global"}</td>
@@ -764,7 +765,7 @@ export default function Recommendations({ reportId, onNavigateTab }) {
                     <svg width="48" height="48" viewBox="0 0 48 48">
                       <circle cx="24" cy="24" r="20" fill="none" stroke="var(--ss-light-gray)" strokeWidth="4" />
                       <circle cx="24" cy="24" r="20" fill="none"
-                        stroke={selectedFinding.risk_score >= 80 ? "var(--ss-critical)" : selectedFinding.risk_score >= 50 ? "var(--ss-warning)" : "var(--ss-success)"}
+                        stroke={typeof selectedFinding.risk_score !== "number" ? "var(--ss-divider)" : selectedFinding.risk_score >= 80 ? "var(--ss-critical)" : selectedFinding.risk_score >= 50 ? "var(--ss-warning)" : "var(--ss-success)"}
                         strokeWidth="4" strokeLinecap="round"
                         strokeDasharray="125.6"
                         strokeDashoffset={125.6 - (125.6 * (selectedFinding.risk_score || 0) / 100)}
@@ -773,7 +774,7 @@ export default function Recommendations({ reportId, onNavigateTab }) {
                         style={{ "--gauge-offset": `${125.6 - (125.6 * (selectedFinding.risk_score || 0) / 100)}` }}
                       />
                     </svg>
-                    <span className="absolute inset-0 flex items-center justify-center text-sm font-mono font-bold">{selectedFinding.risk_score || "N/A"}</span>
+                    <span className="absolute inset-0 flex items-center justify-center text-sm font-mono font-bold">{typeof selectedFinding.risk_score === "number" ? selectedFinding.risk_score : "—"}</span>
                   </div>
                 </div>
               </div>

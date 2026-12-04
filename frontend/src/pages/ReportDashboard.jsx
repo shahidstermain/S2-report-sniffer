@@ -204,9 +204,9 @@ export default function ReportDashboard() {
             <Skeleton className="h-2 w-full" />
             {prog.stage && prog.stage !== "queued" && (
               <>
-                <Progress value={prog.pct || 5} className="h-2" />
+                {typeof prog.pct === "number" && <Progress value={prog.pct} className="h-2" />}
                 <div className="flex justify-between text-[11px] text-muted-foreground">
-                  <span>{prog.pct || 0}% complete</span>
+                  <span>{typeof prog.pct === "number" ? `${prog.pct}% complete` : "Progress not reported yet"}</span>
                   {prog.nodes_discovered > 0 && (
                     <span>
                       {prog.nodes_discovered} nodes · {prog.files_processed || 0} files
@@ -347,7 +347,7 @@ export default function ReportDashboard() {
             <span className="text-[10px] font-mono text-white/40">v{co.version || "?"}</span>
           </div>
           <p className="text-[10px] font-mono text-white/40 mt-1">
-            {co.total_nodes || 0} nodes &middot; {co.leaves || 0}L / {co.aggregators || 0}A
+            {co.total_nodes ?? "—"} nodes &middot; {co.leaves ?? "—"}L / {co.aggregators ?? "—"}A
           </p>
           <p className="text-[10px] font-mono text-white/40 mt-1">
             Package: {pkgLabel}

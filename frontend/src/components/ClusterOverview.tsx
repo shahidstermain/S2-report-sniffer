@@ -54,8 +54,8 @@ export default function ClusterOverview({ reportId, overview }: ClusterOverviewP
   const processlistAvailable = processHealth.snapshot_available === true;
   const onlineNodes = co.online_nodes ?? 0;
   const offlineNodes = co.offline_nodes ?? 0;
-  const totalNodes = co.total_nodes || 0;
-  const unknownStateNodes = Math.max(0, totalNodes - onlineNodes - offlineNodes);
+  const totalNodes: number | null = typeof co.total_nodes === "number" ? co.total_nodes : null;
+  const unknownStateNodes = totalNodes == null ? 0 : Math.max(0, totalNodes - onlineNodes - offlineNodes);
   const nodeStateSub =
     unknownStateNodes > 0 && onlineNodes + offlineNodes === 0
       ? "node state unknown"
@@ -73,8 +73,8 @@ export default function ClusterOverview({ reportId, overview }: ClusterOverviewP
       {/* Top Metric Cards */}
       <Card className="overflow-hidden shadow-sm">
         <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-6 divide-x divide-y divide-border">
-          <MetricCard label="Nodes" hint="Total nodes found in the report snapshot, split by online and offline state when STATE is present." value={totalNodes} sub={nodeStateSub} icon={Server} testId="metric-nodes" />
-          <MetricCard label="Topology" hint="Leaf and aggregator counts plus availability groups parsed from cluster layout metadata." value={`${co.leaves || 0}L / ${co.aggregators || 0}A`} sub={`AG: ${(co.availability_groups || []).join(", ") || "—"}`} icon={Server} testId="metric-topology" />
+          <MetricCard label="Nodes" hint="Total nodes found in the report snapshot, split by online and offline state when STATE is present." value={totalNodes ?? "—"} sub={totalNodes == null ? "node count unavailable" : nodeStateSub} icon={Server} testId="metric-nodes" />
+          <MetricCard label="Topology" hint="Leaf and aggregator counts plus availability groups parsed from cluster layout metadata." value={`${co.leaves ?? "—"}L / ${co.aggregators ?? "—"}A`} sub={`AG: ${(co.availability_groups || []).join(", ") || "—"}`} icon={Server} testId="metric-topology" />
           <MetricCard label="Memory" value={co.memory_used_pct == null ? "—" : `${co.memory_used_pct}%`} sub={`${formatMegabytes(co.used_memory_mb)} of ${formatMegabytes(co.total_memory_mb)}`} icon={MemoryStick} testId="metric-memory"
             hint="Cluster-wide engine memory utilization captured when the report was collected. Values above 80% are highlighted." alert={co.memory_used_pct != null && co.memory_used_pct > 80} />
           <MetricCard label="Disk Used" value={co.disk_used_pct == null ? "—" : `${co.disk_used_pct}%`} sub={`${formatMegabytes(usedDiskMb)} of ${formatMegabytes(co.total_disk_mb)}`} icon={HardDrive} testId="metric-disk"
