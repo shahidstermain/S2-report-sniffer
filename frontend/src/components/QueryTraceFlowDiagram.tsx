@@ -40,6 +40,14 @@ const ROLE_COLORS: Record<string, string> = {
   LEAF: "#4ECDC4",
 };
 
+/** Characters of the host that fit inside a stage box; the full value is listed below the diagram. */
+const HOST_LABEL_CHARS = 16;
+
+function abbreviateHost(host: string | null | undefined): string {
+  if (!host) return "—";
+  return host.length > HOST_LABEL_CHARS ? `${host.slice(0, HOST_LABEL_CHARS - 1)}…` : host;
+}
+
 const STAGE_WIDTH = 130;
 const STAGE_HEIGHT = 56;
 const STAGE_GAP = 48;
@@ -147,12 +155,13 @@ export default function QueryTraceFlowDiagram({
                   strokeWidth={selected ? 2.5 : 1.5}
                   strokeDasharray={stage.observed ? undefined : "5 3"}
                 />
+                <title>{`${stage.label} · ${stage.node_role} · ${stage.node_host || "—"}`}</title>
                 <rect x={0} y={0} width={6} height={STAGE_HEIGHT} rx={2} fill={roleColor} />
                 <text x={12} y={18} fill="#f3f4f6" fontSize={10} fontWeight={700}>
                   {stage.label}
                 </text>
                 <text x={12} y={34} fill="#9ca3af" fontSize={9}>
-                  {stage.node_role} · {stage.node_host?.slice(0, 16) || "—"}
+                  {stage.node_role} · {abbreviateHost(stage.node_host)}
                 </text>
                 <text x={12} y={48} fill={statusColor} fontSize={8}>
                   {stage.observed ? "observed" : "inferred"}
@@ -162,6 +171,19 @@ export default function QueryTraceFlowDiagram({
           })}
         </g>
       </svg>
+      {layout.some((stage) => (stage.node_host || "").length > HOST_LABEL_CHARS) && (
+        <ul
+          className="px-3 py-2 border-t border-border bg-[#0d0f14] text-[10px] text-muted-foreground space-y-0.5"
+          data-testid="trace-stage-hosts"
+          aria-label="Stage hosts"
+        >
+          {layout.map((stage) => (
+            <li key={`host-${stage.id}`} className="font-mono break-all">
+              <span className="text-foreground">{stage.label}</span> · {stage.node_role} · {stage.node_host || "—"}
+            </li>
+          ))}
+        </ul>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3 px-3 py-2 text-[10px] text-muted-foreground border-t border-border bg-[#0d0f14]">
         <div className="flex gap-4">
           <span className="flex items-center gap-1.5">

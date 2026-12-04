@@ -8,6 +8,7 @@ import { cn } from "@/lib/utils";
 import QueryTraceFlowDiagram, { TraceStage } from "./QueryTraceFlowDiagram";
 import QueryTraceTimeline, { TraceTimeline } from "./QueryTraceTimeline";
 import InfoHint from "./InfoHint";
+import ExpandableText from "./ExpandableText";
 import { humanizeTraceType } from "@/lib/nextSteps";
 
 export interface TraceSelector {
@@ -160,12 +161,18 @@ export default function QueryTracerPanel({ reportId, selector, onClose }: QueryT
               {trace?.trace_type && <Badge variant="outline">{humanizeTraceType(trace.trace_type)}</Badge>}
               {trace?.routing?.label && <Badge variant="info">{trace.routing.label}</Badge>}
             </div>
-            <p
-              className="text-xs text-muted-foreground truncate mt-1"
-              title={trace?.query_text || selector.query_text}
-              data-raw-value="true"
-            >
-              {trace?.query_text || selector.query_text || "Loading trace…"}
+            <p className="text-xs text-muted-foreground mt-1 max-h-[30vh] overflow-y-auto" data-raw-value="true">
+              {trace?.query_text || selector.query_text ? (
+                <ExpandableText
+                  text={trace?.query_text || selector.query_text}
+                  maxChars={200}
+                  mono
+                  label="query text"
+                  testId="query-tracer-query-text"
+                />
+              ) : (
+                "Loading trace…"
+              )}
             </p>
             {trace?.routing?.reason && (
               <p className="text-[10px] text-muted-foreground mt-1">{trace.routing.reason}</p>

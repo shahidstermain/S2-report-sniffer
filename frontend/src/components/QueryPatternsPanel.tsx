@@ -1,8 +1,11 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { formatNumber } from "@/lib/utils-sdb";
+import DataPagination from "@/components/DataPagination";
+import ExpandableText from "@/components/ExpandableText";
+import { usePagination } from "@/hooks/usePagination";
 import InfoHint from "./InfoHint";
 import QueryTracerPanel, { TraceSelector } from "./QueryTracerPanel";
 
@@ -107,16 +110,19 @@ export default function QueryPatternsPanel({ reportId, queryPatterns, onTrace }:
             <div className="px-4 py-2 bg-red-50 dark:bg-red-950/20">
               <span className="text-xs font-bold text-red-700 dark:text-red-400">⚠ Long-Running Queries ({" > "}5 min)</span>
             </div>
-            <div className="divide-y divide-border">
-              {longRunningQueries.slice(0, 5).map((q, i) => (
+            <PagedList
+              items={longRunningQueries}
+              testIdPrefix="long-running-queries"
+              itemLabel="queries"
+              renderItem={(q, i) => (
                 <QueryRow
                   key={`long-running-${i}`}
                   entry={q}
                   variant="critical"
                   onTrace={reportId ? () => openTrace({ query_text: q.query_text, normalized_sql: q.normalized }) : undefined}
                 />
-              ))}
-            </div>
+              )}
+            />
           </div>
         )}
 
@@ -126,16 +132,19 @@ export default function QueryPatternsPanel({ reportId, queryPatterns, onTrace }:
             <div className="px-4 py-2 bg-amber-50 dark:bg-amber-950/20">
               <span className="text-xs font-bold text-amber-700 dark:text-amber-400">⏱ Queries Above the Sniffer Elapsed-Time Threshold (30s–5 min)</span>
             </div>
-            <div className="divide-y divide-border">
-              {thresholdQueries.slice(0, 5).map((q, i) => (
+            <PagedList
+              items={thresholdQueries}
+              testIdPrefix="threshold-queries"
+              itemLabel="queries"
+              renderItem={(q, i) => (
                 <QueryRow
                   key={`threshold-${i}`}
                   entry={q}
                   variant="warning"
                   onTrace={reportId ? () => openTrace({ query_text: q.query_text, normalized_sql: q.normalized }) : undefined}
                 />
-              ))}
-            </div>
+              )}
+            />
           </div>
         )}
 
@@ -144,15 +153,18 @@ export default function QueryPatternsPanel({ reportId, queryPatterns, onTrace }:
             <div className="px-4 py-2 bg-blue-50 dark:bg-blue-950/20">
               <span className="text-xs font-bold text-blue-700 dark:text-blue-400">🔄 Repeated Query Patterns (≥3 occurrences)</span>
             </div>
-            <div className="divide-y divide-border">
-              {repeated.slice(0, 5).map((pat, i) => (
-                <div key={`repeated-${i}`} className="px-4 py-3">
+            <PagedList
+              items={repeated}
+              testIdPrefix="repeated-patterns"
+              itemLabel="patterns"
+              renderItem={(pat, i) => (
+                <div key={`repeated-${i}`} className="px-4 py-3" data-testid="repeated-pattern-row">
                   <div className="flex items-center justify-between mb-1">
                     <Badge variant="info">{pat.count}x</Badge>
                     <span className="text-xs font-mono text-muted-foreground">max {pat.max_elapsed_sec}s</span>
                   </div>
-                  <p className="text-xs font-mono text-muted-foreground truncate" title={pat.sample_query}>
-                    {pat.sample_query}
+                  <p className="text-xs text-muted-foreground">
+                    <ExpandableText text={pat.sample_query} maxChars={200} mono label="sample query" />
                   </p>
                   {reportId && (
                     <button
@@ -164,8 +176,8 @@ export default function QueryPatternsPanel({ reportId, queryPatterns, onTrace }:
                     </button>
                   )}
                 </div>
-              ))}
-            </div>
+              )}
+            />
           </div>
         )}
 
@@ -174,20 +186,59 @@ export default function QueryPatternsPanel({ reportId, queryPatterns, onTrace }:
             <div className="px-4 py-2 bg-purple-50 dark:bg-purple-950/20">
               <span className="text-xs font-bold text-purple-700 dark:text-purple-400">💾 Queries with Highest Memory Use</span>
             </div>
-            <div className="divide-y divide-border">
-              {topMem.slice(0, 5).map((q, i) => (
+            <PagedList
+              items={topMem}
+              testIdPrefix="top-memory-queries"
+              itemLabel="queries"
+              renderItem={(q, i) => (
                 <QueryRow
                   key={`mem-${i}`}
                   entry={q}
                   variant="memory"
                   onTrace={reportId ? () => openTrace({ query_text: q.query_text, normalized_sql: q.normalized }) : undefined}
                 />
-              ))}
-            </div>
+              )}
+            />
           </div>
         )}
       </CardContent>
     </Card>
+  );
+}
+
+const SMALL_LIST_PAGE_SIZES = [5, 25, 50, 100] as const;
+
+function PagedList<T>({
+  items,
+  renderItem,
+  testIdPrefix,
+  itemLabel,
+}: {
+  items: readonly T[];
+  renderItem: (item: T, index: number) => ReactNode;
+  testIdPrefix: string;
+  itemLabel: string;
+}) {
+  const pager = usePagination(items, { initialPageSize: SMALL_LIST_PAGE_SIZES[0] });
+  return (
+    <>
+      <div className="divide-y divide-border">
+        {pager.pageItems.map((item, i) => renderItem(item, pager.startIndex + i))}
+      </div>
+      {pager.total > SMALL_LIST_PAGE_SIZES[0] && (
+        <DataPagination
+          page={pager.page}
+          pageSize={pager.pageSize}
+          total={pager.total}
+          onPageChange={pager.setPage}
+          onPageSizeChange={pager.setPageSize}
+          pageSizeOptions={SMALL_LIST_PAGE_SIZES}
+          itemLabel={itemLabel}
+          label={`${itemLabel} pagination`}
+          testIdPrefix={testIdPrefix}
+        />
+      )}
+    </>
   );
 }
 
@@ -221,8 +272,8 @@ function QueryRow({
           {entry.node_id && <span className="font-mono">node:{entry.node_id}</span>}
         </div>
       </div>
-      <p className="text-xs font-mono text-muted-foreground truncate" title={entry.query_text}>
-        {entry.query_text}
+      <p className="text-xs text-muted-foreground">
+        <ExpandableText text={entry.query_text} maxChars={200} mono label="query text" />
       </p>
       {onTrace && (
         <button

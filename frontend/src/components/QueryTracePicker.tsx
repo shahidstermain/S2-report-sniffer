@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { listQueryTraces } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
-import { cn } from "@/lib/utils";
 import { humanizeTraceType } from "@/lib/nextSteps";
+import DataPagination from "@/components/DataPagination";
+import { usePagination } from "@/hooks/usePagination";
 
 export interface TraceCandidate {
   trace_id: string;
@@ -76,8 +77,23 @@ export default function QueryTracePicker({ reportId, onSelectTrace }: QueryTrace
       <div className="px-3 py-2 border-b text-[10px] uppercase tracking-wider font-bold text-muted-foreground" style={{ borderColor: "var(--ss-divider)" }}>
         Traceable queries ({traces.length})
       </div>
-      <div className="max-h-[220px] overflow-y-auto divide-y" style={{ borderColor: "var(--ss-divider)" }}>
-        {traces.slice(0, 25).map((trace) => (
+      <TraceCandidateList traces={traces} onSelectTrace={onSelectTrace} />
+    </div>
+  );
+}
+
+function TraceCandidateList({
+  traces,
+  onSelectTrace,
+}: {
+  traces: TraceCandidate[];
+  onSelectTrace: (traceId: string) => void;
+}) {
+  const pager = usePagination(traces, { initialPageSize: 25 });
+  return (
+    <>
+      <div className="max-h-[320px] overflow-y-auto divide-y" style={{ borderColor: "var(--ss-divider)" }}>
+        {pager.pageItems.map((trace) => (
           <button
             key={trace.trace_id}
             type="button"
@@ -95,12 +111,22 @@ export default function QueryTracePicker({ reportId, onSelectTrace }: QueryTrace
                 <span className="text-[10px] font-mono text-muted-foreground">{trace.elapsed_sec}s</span>
               )}
             </div>
-            <p className={cn("text-[11px] font-mono truncate")} title={trace.summary}>
-              {trace.summary}
+            <p className="text-[11px] font-mono whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
+              {trace.summary || "—"}
             </p>
           </button>
         ))}
       </div>
-    </div>
+      <DataPagination
+        page={pager.page}
+        pageSize={pager.pageSize}
+        total={pager.total}
+        onPageChange={pager.setPage}
+        onPageSizeChange={pager.setPageSize}
+        itemLabel="traces"
+        label="Traceable queries pagination"
+        testIdPrefix="trace-picker"
+      />
+    </>
   );
 }

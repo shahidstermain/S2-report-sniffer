@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import DataPagination from "@/components/DataPagination";
+import ExpandableText from "@/components/ExpandableText";
+import { usePagination } from "@/hooks/usePagination";
 import InfoHint from "./InfoHint";
 import QueryTracerPanel, { TraceSelector } from "./QueryTracerPanel";
 import { listQueryTraces } from "@/lib/api";
@@ -39,6 +42,7 @@ export default function LongRunningTransactionsPanel({
   longRunningTransactions,
 }: LongRunningTransactionsPanelProps) {
   const [traceSelector, setTraceSelector] = useState<TraceSelector | null>(null);
+  const txPager = usePagination(longRunningTransactions?.long_running_tx, { initialPageSize: 5 });
 
   if (!longRunningTransactions) return null;
 
@@ -135,8 +139,8 @@ export default function LongRunningTransactionsPanel({
               </span>
             </div>
             <div className="divide-y divide-border">
-              {longTx.slice(0, 5).map((tx, i) => (
-                <div key={i} className="px-4 py-3 border-l-4 border-l-amber-500">
+              {txPager.pageItems.map((tx, i) => (
+                <div key={txPager.startIndex + i} className="px-4 py-3 border-l-4 border-l-amber-500" data-testid="long-tx-row">
                   <div className="flex items-center justify-between mb-1">
                     <div className="flex items-center gap-2">
                       <span className="text-xs font-mono font-bold">{tx.duration_sec}s</span>
@@ -144,8 +148,8 @@ export default function LongRunningTransactionsPanel({
                     </div>
                     <span className="text-xs text-muted-foreground">{tx.user}@{tx.database}</span>
                   </div>
-                  <p className="text-xs font-mono text-muted-foreground truncate" title={tx.query_text}>
-                    {tx.query_text}
+                  <p className="text-xs text-muted-foreground">
+                    <ExpandableText text={tx.query_text} maxChars={200} mono label="query text" />
                   </p>
                   {reportId && tx.query_text && (
                     <button
@@ -159,6 +163,20 @@ export default function LongRunningTransactionsPanel({
                 </div>
               ))}
             </div>
+            {longTx.length > 5 && (
+              <DataPagination
+                page={txPager.page}
+                pageSize={txPager.pageSize}
+                total={txPager.total}
+                onPageChange={txPager.setPage}
+                onPageSizeChange={txPager.setPageSize}
+                pageSizeOptions={[5, 25, 50, 100]}
+                itemLabel="transactions"
+                label="Long-running transactions pagination"
+                testIdPrefix="long-tx"
+                note={longTxCount > longTx.length ? `${longTxCount.toLocaleString()} detected; ${longTx.length.toLocaleString()} included in the report payload` : undefined}
+              />
+            )}
           </div>
         )}
 

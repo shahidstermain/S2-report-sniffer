@@ -1,8 +1,10 @@
-import { useState, useEffect, Fragment } from "react";
+import { useState, useEffect, useMemo, Fragment } from "react";
 import { Loader2, Database, ChevronDown, ChevronRight, Info } from "lucide-react";
 import { getReportStorage } from "@/lib/api";
 import { asRowList } from "@/lib/utils";
 import { formatNumber } from "@/lib/utils-sdb";
+import DataPagination from "@/components/DataPagination";
+import { usePagination } from "@/hooks/usePagination";
 import InfoHint from "./InfoHint";
 import DiskIntelligence from "./DiskIntelligence";
 import {
@@ -26,7 +28,7 @@ function diskGb(row) {
 
 function ExpandableCell({ value, label, className = "" }) {
   const [open, setOpen] = useState(false);
-  const text = value == null || value === "" ? "—" : String(value);
+  const text = value == null || value === "" ? "—" : typeof value === "object" ? JSON.stringify(value) : String(value);
   const canExpand = text !== "—";
 
   return (
@@ -362,21 +364,21 @@ function DiskUsageView({ dbDisk, derived, clusterOverhead = {}, blobsDelta = {},
                     background: isOverhead ? "rgba(255,152,0,0.08)" : (i === 0 ? "rgba(0,47,167,0.05)" : "var(--ss-light-gray)"),
                     minWidth: `${minWidth}px`,
                     flex: `${Math.max(pct, 5)} 1 0`,
-                    height: `${Math.max(80, pct * 2)}px`,
+                    minHeight: `${Math.max(80, pct * 2)}px`,
                     cursor: isOverhead ? "pointer" : "default",
                   }}
                   onClick={() => isOverhead && setExpandedOverheadRow((prev) => (prev === "parent" ? null : "parent"))}
                   title={isOverhead ? `${item.label}: ${item.gb.toFixed(2)} GB (${pct.toFixed(1)}%) — click to view overhead details` : `${item.label}: ${item.gb.toFixed(2)} GB (${pct.toFixed(1)}%)`}
                   data-testid={isOverhead ? "treemap-cluster-overhead" : undefined}
                 >
-                  <span className="text-[10px] font-mono font-bold truncate">{item.label}</span>
+                  <span className="text-[10px] font-mono font-bold break-all" title={item.label}>{item.label}</span>
                   <span className="text-[10px] font-mono" style={{ color: "#525252" }}>{item.gb.toFixed(1)} GB</span>
                   {isOverhead && item.children?.length > 0 && (
-                    <div className="mt-1 space-y-0.5">
-                      {item.children.slice(0, 6).map((child) => (
+                    <div className="mt-1 space-y-0.5" data-testid="treemap-overhead-children">
+                      {item.children.map((child) => (
                         <div
                           key={child.key}
-                          className="text-[9px] font-mono truncate hover:text-amber-800 transition-colors"
+                          className="text-[9px] font-mono break-words hover:text-amber-800 transition-colors"
                           title={`${child.label}: ${child.gb.toFixed(2)} GB — click to inspect`}
                           onClick={(e) => {
                             e.stopPropagation();
@@ -560,12 +562,12 @@ function DiskUsageView({ dbDisk, derived, clusterOverhead = {}, blobsDelta = {},
 export function PartitionsView({ partitions }) {
   const dbNames = Object.keys(partitions);
   const [selectedDb, setSelectedDb] = useState(dbNames[0] || "");
-  const [page, setPage] = useState(0);
   const db = dbNames.includes(selectedDb) ? selectedDb : dbNames[0];
+  const dbData = (db && partitions[db]) || {};
+  const parts = asRowList(dbData.partitions);
+  const pager = usePagination(parts, { initialPageSize: 100, resetKey: db });
   if (!dbNames.length) return <EmptyState text="No partition data" />;
 
-  const dbData = partitions[db] || {};
-  const parts = asRowList(dbData.partitions);
   const expected = dbData.count ?? parts.length;
   const incomplete = !!dbData.truncated || expected > parts.length;
   const nodes = new Map();
@@ -583,9 +585,6 @@ export function PartitionsView({ partitions }) {
     else counts.other++;
   });
   const nodeCounts = Array.from(nodes.values());
-  const pageSize = 100;
-  const lastPage = Math.max(0, Math.ceil(parts.length / pageSize) - 1);
-  const currentPage = Math.min(page, lastPage);
   const columns = Array.from(new Set(parts.flatMap(row => Object.keys(row))));
   const label = ({ host, port }) => port == null || port === "" ? host : `${host.includes(":") ? `[${host}]` : host}:${port}`;
   const avgPerNode = parts.length / Math.max(nodeCounts.length, 1);
@@ -595,7 +594,7 @@ export function PartitionsView({ partitions }) {
     <div className="space-y-4">
       <div className="flex items-center gap-2 flex-wrap">
         {dbNames.map(name => (
-          <button key={name} onClick={() => { setSelectedDb(name); setPage(0); }}
+          <button key={name} onClick={() => setSelectedDb(name)}
             className={`text-[10px] uppercase tracking-widest font-bold px-2 py-1 border ${
               db === name ? "bg-[#820DDF] text-white border-[#820DDF]" : "bg-white border-zinc-200"
             }`}>{name} ({partitions[name]?.count ?? asRowList(partitions[name]?.partitions).length})</button>
@@ -635,21 +634,23 @@ export function PartitionsView({ partitions }) {
           ))}
         </div>
       </div>
-      <div className="border">
-        <div className="p-3 flex items-center justify-between gap-3 flex-wrap">
-          <p className="text-xs">Records {parts.length ? currentPage * pageSize + 1 : 0}–{Math.min((currentPage + 1) * pageSize, parts.length)} of {parts.length.toLocaleString()}</p>
-          <div className="flex gap-2 text-xs">
-            <button type="button" onClick={() => setPage(0)} disabled={currentPage === 0}>First</button>
-            <button type="button" onClick={() => setPage(currentPage - 1)} disabled={currentPage === 0}>Previous</button>
-            <button type="button" onClick={() => setPage(currentPage + 1)} disabled={currentPage === lastPage}>Next</button>
-            <button type="button" onClick={() => setPage(lastPage)} disabled={currentPage === lastPage}>Last</button>
-          </div>
-        </div>
+      <div className="border" style={{ borderColor: "var(--ss-divider)" }}>
+        <DataPagination
+          page={pager.page}
+          pageSize={pager.pageSize}
+          total={pager.total}
+          onPageChange={pager.setPage}
+          onPageSizeChange={pager.setPageSize}
+          itemLabel="partition records"
+          label="Partition records pagination"
+          testIdPrefix="partition-records"
+          className="border-t-0 border-b"
+        />
         <div className="overflow-auto max-h-[500px]">
           <table className="w-full dense-table" data-testid="partition-records">
             <thead><tr>{columns.map(col => <th key={col} className="text-left">{col}</th>)}</tr></thead>
-            <tbody>{parts.slice(currentPage * pageSize, (currentPage + 1) * pageSize).map((row, index) => (
-              <tr key={currentPage * pageSize + index}>{columns.map(col => (
+            <tbody>{pager.pageItems.map((row, index) => (
+              <tr key={pager.startIndex + index}>{columns.map(col => (
                 <td key={col} className="whitespace-pre-wrap break-words">{row[col] == null ? "—" : typeof row[col] === "object" ? JSON.stringify(row[col]) : String(row[col])}</td>
               ))}</tr>
             ))}</tbody>
@@ -664,13 +665,29 @@ function TablesView({ storage, tableStorage }) {
   const [storageFilter, setStorageFilter] = useState("all");
   const inventory = tableStorage?.tables || [];
   const summary = tableStorage?.summary || {};
-  const filteredInventory = storageFilter === "all"
-    ? inventory
-    : inventory.filter((table) => table.storage_type === storageFilter);
+  const filteredInventory = useMemo(
+    () => (storageFilter === "all" ? inventory : inventory.filter((table) => table.storage_type === storageFilter)),
+    [inventory, storageFilter],
+  );
+  const cols = useMemo(() => {
+    const keys = [];
+    const seen = new Set();
+    for (const row of storage) {
+      if (!row || typeof row !== "object") continue;
+      for (const key of Object.keys(row)) {
+        if (!seen.has(key)) {
+          seen.add(key);
+          keys.push(key);
+        }
+      }
+    }
+    return keys;
+  }, [storage]);
+  const inventoryPager = usePagination(filteredInventory, { initialPageSize: 100, resetKey: storageFilter });
+  const statsPager = usePagination(storage, { initialPageSize: 100 });
   if (!storage.length && !inventory.length) {
     return <EmptyState text="No information_schema.TABLES storage metadata available" />;
   }
-  const cols = Object.keys(storage[0] || {}).slice(0, 10);
   return (
     <div className="space-y-4">
       {inventory.length > 0 && (
@@ -721,8 +738,8 @@ function TablesView({ storage, tableStorage }) {
                 </tr>
               </thead>
               <tbody>
-                {filteredInventory.slice(0, 250).map((table) => (
-                  <tr key={`${table.database}.${table.table}.${table.table_type || "unknown"}`}>
+                {inventoryPager.pageItems.map((table, i) => (
+                  <tr key={`${table.database}.${table.table}.${table.table_type || "unknown"}.${inventoryPager.startIndex + i}`}>
                     <td>{table.database}</td>
                     <td>{table.table}</td>
                     <td>
@@ -742,11 +759,16 @@ function TablesView({ storage, tableStorage }) {
               </tbody>
             </table>
           </div>
-          {filteredInventory.length > 250 && (
-            <p className="text-xs px-4 py-2" style={{ color: "var(--ss-mid-gray)" }}>
-              Showing 250 of {filteredInventory.length} matching tables
-            </p>
-          )}
+          <DataPagination
+            page={inventoryPager.page}
+            pageSize={inventoryPager.pageSize}
+            total={inventoryPager.total}
+            onPageChange={inventoryPager.setPage}
+            onPageSizeChange={inventoryPager.setPageSize}
+            itemLabel="matching tables"
+            label="Table storage types pagination"
+            testIdPrefix="table-storage"
+          />
         </div>
       )}
       {storage.length > 0 && <div className="border" style={{ borderColor: "var(--ss-divider)", background: "var(--ss-white)" }}>
@@ -761,14 +783,14 @@ function TablesView({ storage, tableStorage }) {
       <div className="overflow-x-auto max-h-[500px] overflow-y-auto">
         <table className="w-full dense-table" data-testid="storage-table">
           <thead className="sticky top-0">
-            <tr>{cols.map(col => <th key={col} className="text-left">{col}</th>)}</tr>
+            <tr>{cols.map(col => <th key={col} className="text-left whitespace-nowrap">{col}</th>)}</tr>
           </thead>
           <tbody>
-            {storage.slice(0, 100).map((row, i) => (
-              <tr key={i}>
+            {statsPager.pageItems.map((row, i) => (
+              <tr key={statsPager.startIndex + i}>
                 {cols.map(c => (
                   <td key={c} className="text-[11px]">
-                    <ExpandableCell value={row[c]} label={c} />
+                    <ExpandableCell value={row?.[c]} label={c} />
                   </td>
                 ))}
               </tr>
@@ -776,9 +798,16 @@ function TablesView({ storage, tableStorage }) {
           </tbody>
         </table>
       </div>
-        {storage.length > 100 && (
-        <p className="text-xs px-4 py-2" style={{ color: "var(--ss-mid-gray)" }}>Showing 100 of {storage.length}</p>
-        )}
+        <DataPagination
+          page={statsPager.page}
+          pageSize={statsPager.pageSize}
+          total={statsPager.total}
+          onPageChange={statsPager.setPage}
+          onPageSizeChange={statsPager.setPageSize}
+          itemLabel="tables"
+          label="Table statistics pagination"
+          testIdPrefix="storage-table"
+        />
       </div>}
     </div>
   );

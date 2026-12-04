@@ -125,6 +125,66 @@ describe("WorkloadQueries deep-link", () => {
     expect(screen.getByText("select 1")).toBeInTheDocument();
   });
 
+  it("shows the full QUERY_TEXT after expanding and paginates every query", async () => {
+    const longSql = `SELECT ${Array.from({ length: 40 }, (_, i) => `col_${i}`).join(", ")} FROM wide_table WHERE tail_marker = 1`;
+    const queries = Array.from({ length: 60 }, (_, i) => ({
+      ACTIVITY_NAME: `activity_${i + 1}`,
+      QUERY_TEXT: i === 0 ? longSql : `select ${i + 1}`,
+    }));
+    vi.mocked(api.getReportQueries).mockResolvedValue({
+      data: {
+        queries,
+        workload_management: [],
+        cluster_overview: { blocked_queries: [], processlist: [] },
+        resource_pools: [],
+        alloc_memory: { per_node: [], totals: [] },
+        query_analysis: { summary: {}, long_running: [], runaway_patterns: [], lock_holders: [] },
+      },
+    });
+
+    render(<WorkloadQueries reportId="d0000000-0000-0000-0000-000000000004" />);
+    await screen.findByTestId("queries-table");
+
+    const cell = screen.getByTestId("query-text-0");
+    expect(cell).not.toHaveTextContent("tail_marker");
+    fireEvent.click(screen.getByTestId("query-text-0-toggle"));
+    expect(screen.getByTestId("query-text-0")).toHaveTextContent("tail_marker = 1");
+
+    expect(screen.getByTestId("queries-range")).toHaveTextContent("Showing 1–50 of 60 queries");
+    expect(screen.queryByText("activity_60")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("queries-next-page"));
+    expect(screen.getByText("activity_60")).toBeInTheDocument();
+    expect(screen.getByTestId("queries-range")).toHaveTextContent("Showing 51–60 of 60 queries");
+  });
+
+  it("shows every processlist column (union of keys) and every row", async () => {
+    const processlist = Array.from({ length: 55 }, (_, i) => {
+      const row = { ID: String(i + 1) };
+      for (let c = 1; c <= 11; c += 1) row[`C${c}`] = `r${i + 1}c${c}`;
+      return row;
+    });
+    processlist[54].ONLY_LAST = "late";
+    vi.mocked(api.getReportQueries).mockResolvedValue({
+      data: {
+        queries: [],
+        workload_management: [],
+        cluster_overview: { blocked_queries: [], processlist },
+        resource_pools: [],
+        alloc_memory: { per_node: [], totals: [] },
+        query_analysis: { summary: {}, long_running: [], runaway_patterns: [], lock_holders: [] },
+      },
+    });
+
+    render(<WorkloadQueries reportId="d0000000-0000-0000-0000-000000000005" />);
+    fireEvent.click(await screen.findByTestId("queries-tab-processlist"));
+    const table = screen.getByTestId("processlist-table");
+    const headers = Array.from(table.querySelectorAll("th")).map((th) => th.textContent);
+    expect(headers).toEqual(expect.arrayContaining(["C11", "ONLY_LAST"]));
+    fireEvent.click(screen.getByTestId("processlist-table-next-page"));
+    expect(screen.getByTestId("processlist-table")).toHaveTextContent("r55c11");
+    expect(screen.getByTestId("processlist-table")).toHaveTextContent("late");
+  });
+
   it("clears prior queries while loading a different reportId", async () => {
     let resolveSecond;
     vi.mocked(api.getReportQueries)

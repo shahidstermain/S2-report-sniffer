@@ -278,11 +278,11 @@ describe("full partition records", () => {
     expect(cards[1]).toHaveTextContent("same-host:3308");
     expect(cards[0]).toHaveTextContent("3,001");
     expect(screen.queryByTestId("partition-sample-notice")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Last", exact: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Last page" }));
     expect(screen.getByTestId("partition-records")).toHaveTextContent("final-record-with-full-message");
-    expect(screen.getByRole("button", { name: "Next", exact: true })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "First", exact: true }));
-    expect(screen.getByRole("button", { name: "Previous", exact: true })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Next page" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "First page" }));
+    expect(screen.getByRole("button", { name: "Previous page" })).toBeDisabled();
   });
   it("labels old saved samples and keeps unknown roles separate", async () => {
     await openPartitions({ old: { count: 6000, truncated: true, partitions: { rows: [
@@ -291,5 +291,57 @@ describe("full partition records", () => {
     expect(screen.getByTestId("partition-sample-notice")).toHaveTextContent("1 of 6,000");
     expect(screen.getByTestId("partition-node")).toHaveTextContent("Other: 1");
     expect(screen.getByTestId("partition-node")).toHaveTextContent("Replica: 0");
+  });
+});
+
+describe("tables tab exposes every row and column", () => {
+  it("reaches table inventory row #251+ through pagination", async () => {
+    const tables = Array.from({ length: 260 }, (_, i) => ({
+      database: "db",
+      table: `inv_table_${String(i + 1).padStart(3, "0")}`,
+      storage_type: "columnstore",
+      distributed: true,
+      row_count: i,
+    }));
+    getReportStorage.mockResolvedValue({
+      data: {
+        storage: [],
+        partitions: {},
+        table_storage: { summary: { total_tables: 260, columnstore_tables: 260 }, tables },
+      },
+    });
+    render(<StorageDistribution reportId="inventory" />);
+    fireEvent.click(await screen.findByTestId("storage-tab-tables"));
+
+    expect(screen.getByTestId("table-storage-range")).toHaveTextContent("Showing 1–100 of 260 matching tables");
+    expect(screen.getByTestId("table-storage-table")).not.toHaveTextContent("inv_table_251");
+    fireEvent.click(screen.getByTestId("table-storage-last-page"));
+    expect(screen.getByTestId("table-storage-table")).toHaveTextContent("inv_table_251");
+    expect(screen.getByTestId("table-storage-table")).toHaveTextContent("inv_table_260");
+    expect(screen.getByTestId("table-storage-range")).toHaveTextContent("Showing 201–260 of 260");
+  });
+
+  it("reaches Table Statistics row #101+ and shows all columns beyond 10", async () => {
+    const storage = Array.from({ length: 120 }, (_, i) => {
+      const row = { TABLE_NAME: `stat_table_${i + 1}` };
+      for (let c = 1; c <= 12; c += 1) row[`COL_${c}`] = `v${c}`;
+      if (i === 119) row.EXTRA_ONLY_ON_LAST = "late-column-value";
+      return row;
+    });
+    getReportStorage.mockResolvedValue({ data: { storage, partitions: {} } });
+    render(<StorageDistribution reportId="stats" />);
+    fireEvent.click(await screen.findByTestId("storage-tab-tables"));
+
+    const table = screen.getByTestId("storage-table");
+    const headers = Array.from(table.querySelectorAll("th")).map((th) => th.textContent);
+    expect(headers).toHaveLength(14);
+    expect(headers).toContain("COL_12");
+    expect(headers).toContain("EXTRA_ONLY_ON_LAST");
+
+    expect(table).not.toHaveTextContent("stat_table_101");
+    fireEvent.click(screen.getByTestId("storage-table-next-page"));
+    expect(screen.getByTestId("storage-table")).toHaveTextContent("stat_table_101");
+    expect(screen.getByTestId("storage-table")).toHaveTextContent("stat_table_120");
+    expect(screen.getByTestId("storage-table")).toHaveTextContent("late-column-value");
   });
 });
