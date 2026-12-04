@@ -2,6 +2,20 @@
 
 All notable user-facing changes are documented here. Release packages, checksums, and generated notes are available on the [GitHub Releases page](https://github.com/shahidstermain/S2-report-sniffer/releases).
 
+## [1.2.18](docs/releases/v1.2.18.md) — 2026-12-04
+
+### Dashboard redesign and complete data views
+- The report dashboard has a grouped sidebar (Triage, Cluster, Workload, Tools), a sticky context bar, and a command palette (Cmd-K). The report list supports keyboard navigation.
+- Nothing the parser saves is cut off in the dashboard. Tables page through every row with a page-size selector and "Showing X–Y of N", long text expands, and long charts have range sliders. The report list loads every saved report.
+- "Anonymise cluster report" is off by default. Turn it on per upload or import.
+- Submitting a SingleStore Cluster Report that matches one already analyzed shows a toast and an inline notice. The earlier analysis is replaced when the new one is ready.
+- An offline leaf with a timezone-less `MV_EVENTS` timestamp no longer crashes analysis. Tracelog sampling no longer drops early nodes. Missing counts show `—` instead of `0`.
+
+### Caveats
+- Parser memory caps are unchanged. Large reports still sample tracelogs, and the UI says so.
+- Reports imported before 1.2.18 keep only 50 backup-history rows until they are imported again.
+- A report submitted earlier with replacement turned off has no fingerprint, so a later copy of it is not detected as a duplicate.
+
 ## [1.2.17](docs/releases/v1.2.17.md) — 2026-11-13
 
 ### Signal Lens icon and SingleStore brand colors
