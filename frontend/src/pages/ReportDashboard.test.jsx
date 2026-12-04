@@ -8,7 +8,7 @@ import {
   exportReportMarkdown,
   getReportOverview,
   getReportStatus,
-  listReports,
+  listAllReports,
 } from "@/lib/api";
 
 vi.mock("@/lib/api", () => ({
@@ -16,7 +16,7 @@ vi.mock("@/lib/api", () => ({
   exportReportMarkdown: vi.fn(),
   getReportOverview: vi.fn(),
   getReportStatus: vi.fn(),
-  listReports: vi.fn(),
+  listAllReports: vi.fn(),
 }));
 
 vi.mock("@/components/ClusterOverview", () => ({ default: () => <div>Overview content</div> }));
@@ -166,13 +166,11 @@ describe("ReportDashboard", () => {
   });
 
   test("Cmd+K opens the command palette with sections and other ready reports", async () => {
-    listReports.mockResolvedValue({
-      data: [
-        { id: "report-1", report_name: "Anonymized Report", status: "ready" },
-        { id: "report-2", report_name: "Other Cluster", status: "ready", version: "8.9.1", node_count: 3 },
-        { id: "report-3", report_name: "Still Parsing", status: "processing" },
-      ],
-    });
+    listAllReports.mockResolvedValue([
+      { id: "report-1", report_name: "Anonymized Report", status: "ready" },
+      { id: "report-2", report_name: "Other Cluster", status: "ready", version: "8.9.1", node_count: 3 },
+      { id: "report-3", report_name: "Still Parsing", status: "processing" },
+    ]);
     renderDashboard("/report/report-1/overview");
     expect(await screen.findByText("Overview content")).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "k", metaKey: true });

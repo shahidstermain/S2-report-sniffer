@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { ArrowLeft, FileArchive, type LucideIcon } from "lucide-react";
-import { listReports } from "@/lib/api";
+import { listAllReports } from "@/lib/api";
 import { tabState, type Capabilities } from "@/lib/product-ui";
 import { DASHBOARD_SECTIONS } from "@/components/shell/dashboardSections";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
@@ -63,10 +63,10 @@ export default function CommandPalette({
   useEffect(() => {
     if (!open) return undefined;
     let cancelled = false;
-    listReports()
-      .then((res) => {
+    listAllReports()
+      .then((all) => {
         if (cancelled) return;
-        const rows: ReportOption[] = Array.isArray(res.data) ? res.data : [];
+        const rows = (Array.isArray(all) ? all : []) as ReportOption[];
         setReports(rows.filter((r) => r.status === "ready" && r.id !== currentReportId));
       })
       .catch(() => {
