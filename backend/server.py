@@ -285,7 +285,7 @@ async def _run_analysis_job(report_id: str, request: dict) -> bool:
         str(request["archive_path"]),
         int(request.get("file_size") or 0),
         remove_source_after_parse=bool(request.get("remove_source_after_parse")),
-        anonymize=bool(request.get("anonymize", True)),
+        anonymize=bool(request.get("anonymize", False)),
         report_name=request.get("report_name"),
         lease_worker_id=request.get("_worker_id"),
         lease_seconds=int(request.get("_lease_seconds") or 300),
@@ -765,7 +765,7 @@ async def upload_report(
     request: Request,
     file: UploadFile | None = File(None),
     report: UploadFile | None = File(None),
-    anonymize: bool = Query(True),
+    anonymize: bool = Query(False),
     replace_duplicates: bool = Query(True),
 ):
     start_time = time.time()
@@ -1105,13 +1105,13 @@ async def import_report(request: Request):
         body = await request.json()
     except Exception:
         body = {}
-    raw_anonymize = body.get("anonymize", True)
+    raw_anonymize = body.get("anonymize", False)
     if isinstance(raw_anonymize, str):
         anonymize = raw_anonymize.strip().lower() not in {"0", "false", "no", "off", "n"}
     else:
         anonymize = bool(raw_anonymize)
     raw_path = (body.get("path") or "").strip()
-    anonymize = body.get("anonymize", True)
+    anonymize = body.get("anonymize", False)
     if not isinstance(anonymize, bool):
         raise HTTPException(400, {"error": "anonymize must be a boolean"})
         raise HTTPException(
@@ -1342,7 +1342,7 @@ async def _parse_report_background(
     file_size: int,
     *,
     remove_source_after_parse: bool = False,
-    anonymize: bool = True,
+    anonymize: bool = False,
     report_name: str | None = None,
     lease_worker_id: str | None = None,
     lease_seconds: int = 300,
