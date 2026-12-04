@@ -10,13 +10,26 @@ export interface AnalysisProgress {
   log_lines_indexed: number;
 }
 
+/** An earlier analysis whose content matches a newly submitted Cluster Report. */
+export interface DuplicateReportRef {
+  id: string;
+  report_name?: string | null;
+  status?: string | null;
+  uploaded_at?: string | null;
+}
+
 export interface UploadResponse {
   id: string;
   status: "processing";
   file_size: number;
   detected_format: string;
   anonymized: boolean;
+  /** Ids that WILL be replaced once this analysis is ready (empty when opted out). */
   replaces_report_ids?: string[];
+  duplicate_detected?: boolean;
+  duplicate_of?: DuplicateReportRef[];
+  replace_duplicates?: boolean;
+  will_replace_duplicates?: boolean;
   message: string;
 }
 

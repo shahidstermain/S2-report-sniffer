@@ -61,12 +61,16 @@ if (DEBUG) {
 export const uploadReport = (
   file: File,
   onProgress?: (progressEvent: AxiosProgressEvent) => void,
-  options: { anonymize?: boolean } = {}
+  options: { anonymize?: boolean; replaceDuplicates?: boolean } = {}
 ): AxiosPromise<UploadResponse> => {
   const formData = new FormData();
   formData.append("file", file);
   return api.post("/reports/upload", formData, {
-    params: { anonymize: options.anonymize ?? false },
+    params: {
+      anonymize: options.anonymize ?? false,
+      // Only sent when explicitly opting out; the backend default replaces.
+      ...(options.replaceDuplicates === false ? { replace_duplicates: false } : {}),
+    },
     timeout: 0, // no timeout for uploads — file size is bounded server-side at 10 GB
     ...(onProgress ? { onUploadProgress: onProgress } : {}),
   });
@@ -74,9 +78,13 @@ export const uploadReport = (
 
 export const importReport = (
   path: string,
-  options: { anonymize?: boolean } = {}
+  options: { anonymize?: boolean; replaceDuplicates?: boolean } = {}
 ): AxiosPromise<UploadResponse> =>
-  api.post("/reports/import", { path, anonymize: options.anonymize ?? false });
+  api.post("/reports/import", {
+    path,
+    anonymize: options.anonymize ?? false,
+    ...(options.replaceDuplicates === false ? { replace_duplicates: false } : {}),
+  });
 
 /** Lists reports newest first. The server returns `X-Total-Count` with the full report count. */
 export const listReports = (params?: { limit?: number; offset?: number }) =>

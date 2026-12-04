@@ -7,6 +7,10 @@ import {
   ShieldCheck, GitCompareArrows, BarChart3,
 } from "lucide-react";
 import { toast } from "sonner";
+import DuplicateReportNotice from "@/components/DuplicateReportNotice";
+import {
+  buildDuplicateNotice, duplicateNoticePhase, duplicateToastCopy,
+} from "@/lib/duplicateNotice";
 import {
   uploadReport, importReport, listAllReports, deleteReport, compareReports,
   getTelemetrySettings, updateTelemetrySettings,
@@ -128,14 +132,6 @@ function parseUploadError(err) {
   return msg;
 }
 
-function replacementNotice(data) {
-  const count = Array.isArray(data?.replaces_report_ids) ? data.replaces_report_ids.length : 0;
-  if (!count) return "";
-  return count === 1
-    ? " It will replace the earlier analysis of this Cluster Report when complete."
-    : ` It will replace ${count} earlier analyses of this Cluster Report when complete.`;
-}
-
 function SortHeader({ label, columnKey, sortKey, sortDir, onChange, align = "left" }) {
   const active = sortKey === columnKey;
   const Icon = !active ? ArrowUpDown : sortDir === "asc" ? ArrowUp : ArrowDown;
@@ -193,6 +189,7 @@ export default function ReportList() {
   const [importing, setImporting] = useState(false);
   const [importPath, setImportPath] = useState("");
   const [dragOver, setDragOver] = useState(false);
+  const [duplicateNotice, setDuplicateNotice] = useState(null);
   const [anonymize, setAnonymize] = useState(false);
   const [telemetryEnabled, setTelemetryEnabled] = useState(false);
   const [telemetrySaving, setTelemetrySaving] = useState(false);
@@ -297,6 +294,22 @@ export default function ReportList() {
     [reports],
   );
 
+  const duplicatePhase = useMemo(
+    () => (duplicateNotice ? duplicateNoticePhase(duplicateNotice, reports) : "pending"),
+    [duplicateNotice, reports],
+  );
+
+  // Surface a duplicate submission once: one toast plus a persistent inline notice.
+  // Later status changes only update the notice text, never toast again.
+  const announceDuplicate = (data, submittedName) => {
+    const notice = buildDuplicateNotice(data, submittedName);
+    if (!notice) return false;
+    const { message, description } = duplicateToastCopy(notice);
+    toast.warning(message, { description, duration: 12000 });
+    setDuplicateNotice(notice);
+    return true;
+  };
+
   // Handlers
   const handleSort = (key) => {
     if (sortKey === key) {
@@ -348,7 +361,10 @@ export default function ReportList() {
             : lower.endsWith(".gz")
               ? "Gzip archive (.gz)"
               : "Unknown format";
-      toast.success(`Uploaded. Detected format: ${fmt}. Parsing started.${replacementNotice(res?.data)}`);
+      if (!announceDuplicate(res?.data, file.name)) {
+        setDuplicateNotice(null);
+        toast.success(`Uploaded. Detected format: ${fmt}. Parsing started.`);
+      }
       fetchReports(true);
     } catch (err) {
       toast.error("Upload failed: " + parseUploadError(err));
@@ -365,9 +381,15 @@ export default function ReportList() {
     try {
       const res = await importReport(path, { anonymize });
       const reportId = res.data?.id;
-      toast.success(`Import queued.${replacementNotice(res?.data)} Opening Diagnostics tab…`);
+      const isDuplicate = announceDuplicate(res?.data, path.split(/[\\/]/).filter(Boolean).pop() || path);
       setImportPath("");
       fetchReports(true);
+      if (isDuplicate) {
+        // Stay on the list so the inline duplicate notice stays visible.
+        return;
+      }
+      setDuplicateNotice(null);
+      toast.success("Import queued. Opening Diagnostics tab…");
       if (reportId) {
         navigate(`/report/${reportId}/diagnostics`);
       }
@@ -504,6 +526,13 @@ export default function ReportList() {
             <p className="text-xs p-3 border rounded-md" style={{ borderColor: "var(--ss-warning)", color: "var(--ss-warning)" }} data-testid="no-diagnostics-banner">
               No Cluster Report in this workspace has complete diagnostics panels yet. Use Import with an extracted sdb-report directory (not the Query Tracer test fixture).
             </p>
+          )}
+          {duplicateNotice && (
+            <DuplicateReportNotice
+              notice={duplicateNotice}
+              phase={duplicatePhase}
+              onDismiss={() => setDuplicateNotice(null)}
+            />
           )}
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             <Card

@@ -3,9 +3,10 @@ import { describe, test, expect, vi, beforeEach } from "vitest";
 import { render, screen, waitFor, fireEvent, within } from "@testing-library/react";
 import { BrowserRouter, MemoryRouter, Route, Routes } from "react-router-dom";
 import ReportList from "./ReportList";
-import { importReport } from "@/lib/api";
+import { importReport, uploadReport } from "@/lib/api";
+import { toast } from "sonner";
 
-vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn(), warning: vi.fn() } }));
 const listReports = vi.fn().mockResolvedValue({ data: [] });
 
 vi.mock("@/lib/api", () => ({
@@ -46,6 +47,9 @@ describe('ReportList Component', () => {
   beforeEach(() => {
     listReports.mockReset();
     listReports.mockResolvedValue({ data: [] });
+    toast.success.mockClear();
+    toast.warning.mockClear();
+    toast.error.mockClear();
   });
 
   test("renders backend-owned grade/score and clears fake missing file sizes", async () => {
@@ -336,5 +340,127 @@ describe('ReportList Component', () => {
     expect(
       await screen.findByTestId("report-row-cccccccc-cccc-4ccc-8ccc-cccccccccccc")
     ).toBeInTheDocument();
+  });
+
+  const EXISTING_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const NEW_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const duplicateResponse = (overrides = {}) => ({
+    data: {
+      id: NEW_ID,
+      status: "processing",
+      file_size: 10,
+      detected_format: "zip",
+      anonymized: false,
+      duplicate_detected: true,
+      duplicate_of: [
+        { id: EXISTING_ID, report_name: "prod-report.zip", status: "ready", uploaded_at: "2026-07-14T08:00:00Z" },
+      ],
+      replace_duplicates: true,
+      will_replace_duplicates: true,
+      replaces_report_ids: [EXISTING_ID],
+      message: "queued",
+      ...overrides,
+    },
+  });
+
+  test("uploading a duplicate Cluster Report toasts once and shows an inline replacement notice", async () => {
+    uploadReport.mockResolvedValue(duplicateResponse());
+    render(
+      <BrowserRouter>
+        <ReportList />
+      </BrowserRouter>
+    );
+
+    const file = new File(["x"], "prod-report-again.zip", { type: "application/zip" });
+    fireEvent.change(screen.getByTestId("file-input"), { target: { files: [file] } });
+
+    const notice = await screen.findByTestId("duplicate-report-notice");
+    expect(notice).toHaveAttribute("data-notice-kind", "replace");
+    expect(notice).toHaveTextContent("This Cluster Report was already analyzed");
+    expect(notice).toHaveTextContent("prod-report-again.zip");
+    expect(notice).toHaveTextContent("1 existing analysis matches");
+    expect(notice).toHaveTextContent("will be replaced once the new analysis is ready");
+    expect(screen.getByTestId(`duplicate-existing-link-${EXISTING_ID}`)).toHaveAttribute(
+      "href",
+      `/report/${EXISTING_ID}`,
+    );
+
+    expect(toast.warning).toHaveBeenCalledTimes(1);
+    const [title, opts] = toast.warning.mock.calls[0];
+    expect(title).toBe("This Cluster Report was already analyzed");
+    expect(opts.description).toContain("prod-report.zip (cccccccc)");
+    expect(opts.description).toContain("will be replaced");
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  test("duplicate notice updates when the new analysis is ready without a second toast", async () => {
+    uploadReport.mockResolvedValue(duplicateResponse());
+    listReports.mockResolvedValue({
+      data: [{ id: NEW_ID, report_name: "prod-report-again.zip", status: "ready", uploaded_at: "2026-07-14T09:00:00Z" }],
+    });
+    render(
+      <BrowserRouter>
+        <ReportList />
+      </BrowserRouter>
+    );
+
+    const file = new File(["x"], "prod-report-again.zip", { type: "application/zip" });
+    fireEvent.change(screen.getByTestId("file-input"), { target: { files: [file] } });
+
+    await waitFor(() =>
+      expect(screen.getByTestId("duplicate-report-notice")).toHaveAttribute("data-notice-phase", "replaced"),
+    );
+    expect(screen.getByTestId("duplicate-report-notice-detail")).toHaveTextContent("was replaced by the new analysis");
+    expect(toast.warning).toHaveBeenCalledTimes(1);
+  });
+
+  test("duplicate with replace_duplicates=false says it was already analyzed and links the existing report", async () => {
+    importReport.mockResolvedValue(
+      duplicateResponse({ replace_duplicates: false, will_replace_duplicates: false, replaces_report_ids: [] }),
+    );
+    render(
+      <BrowserRouter>
+        <ReportList />
+      </BrowserRouter>
+    );
+
+    fireEvent.change(screen.getByTestId("import-path-input"), {
+      target: { value: "/tmp/customer/prod-report.zip" },
+    });
+    fireEvent.click(screen.getByTestId("import-path-button"));
+
+    const notice = await screen.findByTestId("duplicate-report-notice");
+    expect(notice).toHaveAttribute("data-notice-kind", "kept");
+    expect(notice).toHaveTextContent("prod-report.zip");
+    expect(notice).toHaveTextContent("replace_duplicates=false");
+    expect(notice).not.toHaveTextContent("will be replaced");
+    expect(screen.getByTestId(`duplicate-existing-link-${EXISTING_ID}`)).toHaveAttribute(
+      "href",
+      `/report/${EXISTING_ID}`,
+    );
+    expect(toast.warning).toHaveBeenCalledTimes(1);
+    expect(toast.warning.mock.calls[0][1].description).toContain("kept");
+    // Stays on the list so the notice remains visible.
+    expect(window.location.pathname).not.toContain("/diagnostics");
+  });
+
+  test("a new (non-duplicate) upload shows no duplicate notice", async () => {
+    uploadReport.mockResolvedValue({
+      data: {
+        id: NEW_ID, status: "processing", file_size: 10, detected_format: "zip", anonymized: true,
+        duplicate_detected: false, duplicate_of: [], replaces_report_ids: [], message: "queued",
+      },
+    });
+    render(
+      <BrowserRouter>
+        <ReportList />
+      </BrowserRouter>
+    );
+    const file = new File(["x"], "fresh.zip", { type: "application/zip" });
+    fireEvent.change(screen.getByTestId("file-input"), { target: { files: [file] } });
+
+    await waitFor(() => expect(toast.success).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId("duplicate-report-notice")).not.toBeInTheDocument();
+    expect(toast.warning).not.toHaveBeenCalled();
   });
 });
