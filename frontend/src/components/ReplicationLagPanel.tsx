@@ -1,6 +1,9 @@
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
+import type { ReactNode } from "react";
+import { usePagination } from "@/hooks/usePagination";
+import DataPagination from "./DataPagination";
 import InfoHint from "./InfoHint";
 
 /**
@@ -131,16 +134,14 @@ export default function ReplicationLagPanel({ replicationLagPatterns }: Replicat
           <div className="border-b">
             <div className="px-4 py-2 bg-slate-50 dark:bg-slate-900 flex items-center justify-between gap-2">
               <span className="text-xs font-bold">Lagging replica pairs (primary → replica)</span>
-              {lagging.length > 10 && (
-                <span className="text-[10px] text-muted-foreground">
-                  Showing 10 of {lagging.length}
-                </span>
-              )}
             </div>
-            <div className="divide-y divide-border">
-              {lagging.slice(0, 10).map((pair, i) => (
-                <div key={i} className="px-4 py-2 flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-xs font-mono">
+            <PairList
+              pairs={lagging}
+              itemLabel="lagging pairs"
+              testIdPrefix="replication-lagging"
+              renderPair={(pair, i) => (
+                <div key={i} className="px-4 py-2 flex items-center justify-between gap-2" data-testid="replication-lagging-row">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs font-mono break-all">
                     <span className="font-bold">{pair.master}</span>
                     <span className="text-muted-foreground">→</span>
                     <span>{pair.slave}</span>
@@ -160,8 +161,8 @@ export default function ReplicationLagPanel({ replicationLagPatterns }: Replicat
                     </Badge>
                   </div>
                 </div>
-              ))}
-            </div>
+              )}
+            />
           </div>
         )}
 
@@ -170,10 +171,13 @@ export default function ReplicationLagPanel({ replicationLagPatterns }: Replicat
             <div className="px-4 py-2 bg-slate-50 dark:bg-slate-900">
               <span className="text-xs font-bold">Pairs Without Lag Seconds</span>
             </div>
-            <div className="divide-y divide-border">
-              {unknownPairs.slice(0, 10).map((pair, i) => (
-                <div key={i} className="px-4 py-2 flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-xs font-mono">
+            <PairList
+              pairs={unknownPairs}
+              itemLabel="pairs"
+              testIdPrefix="replication-unknown"
+              renderPair={(pair, i) => (
+                <div key={i} className="px-4 py-2 flex items-center justify-between gap-2" data-testid="replication-unknown-row">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs font-mono break-all">
                     <span className="font-bold">{pair.master}</span>
                     <span className="text-muted-foreground">→</span>
                     <span>{pair.slave}</span>
@@ -187,8 +191,8 @@ export default function ReplicationLagPanel({ replicationLagPatterns }: Replicat
                     <Badge variant="info">unknown</Badge>
                   </div>
                 </div>
-              ))}
-            </div>
+              )}
+            />
           </div>
         )}
 
@@ -212,6 +216,38 @@ export default function ReplicationLagPanel({ replicationLagPatterns }: Replicat
         )}
       </CardContent>
     </Card>
+  );
+}
+
+function PairList({
+  pairs,
+  itemLabel,
+  testIdPrefix,
+  renderPair,
+}: {
+  pairs: LaggingPair[];
+  itemLabel: string;
+  testIdPrefix: string;
+  renderPair: (pair: LaggingPair, index: number) => ReactNode;
+}) {
+  const pager = usePagination(pairs, { initialPageSize: 10 });
+  return (
+    <>
+      <div className="divide-y divide-border">
+        {pager.pageItems.map((pair, i) => renderPair(pair, pager.startIndex + i))}
+      </div>
+      <DataPagination
+        page={pager.page}
+        pageSize={pager.pageSize}
+        total={pager.total}
+        onPageChange={pager.setPage}
+        onPageSizeChange={pager.setPageSize}
+        pageSizeOptions={[10, 25, 50, 100]}
+        itemLabel={itemLabel}
+        label={`Replication ${itemLabel} pagination`}
+        testIdPrefix={testIdPrefix}
+      />
+    </>
   );
 }
 

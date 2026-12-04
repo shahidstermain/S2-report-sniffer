@@ -1,6 +1,8 @@
 import { useState, useEffect } from "react";
 import { Loader2, CheckCircle2, XCircle, AlertTriangle, ExternalLink } from "lucide-react";
 import { getReportConfig } from "@/lib/api";
+import { usePagination } from "@/hooks/usePagination";
+import DataPagination from "./DataPagination";
 import InfoHint from "./InfoHint";
 
 export default function ConfigHealth({ reportId }) {
@@ -272,28 +274,48 @@ function BackupHealth({ backups }) {
         <div className="border-b px-4 py-3" style={{ borderColor: "var(--ss-divider)" }}>
           <h3 className="text-sm font-bold tracking-tight" style={{ fontFamily: "Chivo, sans-serif" }}>Backup by Database</h3>
         </div>
-        <table className="w-full dense-table" data-testid="backup-table">
-          <thead>
-            <tr>
-              <th className="text-left">Database</th>
-              <th className="text-right">Total</th>
-              <th className="text-right">Successful</th>
-              <th className="text-left">Latest Backup</th>
-            </tr>
-          </thead>
-          <tbody>
-            {Object.entries(byDb).sort((a, b) => b[1].total - a[1].total).slice(0, 20).map(([db, info]) => (
-              <tr key={db}>
-                <td className="font-medium" style={{ fontFamily: "IBM Plex Sans, sans-serif" }}>{db}</td>
-                <td className="text-right">{info.total}</td>
-                <td className="text-right status-success">{info.success}</td>
-                <td className="text-[11px]">{info.latest || "Never"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <BackupByDbTable rows={Object.entries(byDb).sort((a, b) => b[1].total - a[1].total)} />
       </div>
     </div>
+  );
+}
+
+function BackupByDbTable({ rows }) {
+  const pager = usePagination(rows, { initialPageSize: 20 });
+  return (
+    <>
+      <table className="w-full dense-table" data-testid="backup-table">
+        <thead>
+          <tr>
+            <th className="text-left">Database</th>
+            <th className="text-right">Total</th>
+            <th className="text-right">Successful</th>
+            <th className="text-left">Latest Backup</th>
+          </tr>
+        </thead>
+        <tbody>
+          {pager.pageItems.map(([db, info]) => (
+            <tr key={db}>
+              <td className="font-medium break-all" style={{ fontFamily: "IBM Plex Sans, sans-serif" }}>{db}</td>
+              <td className="text-right">{info.total}</td>
+              <td className="text-right status-success">{info.success}</td>
+              <td className="text-[11px]">{info.latest || "Never"}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <DataPagination
+        page={pager.page}
+        pageSize={pager.pageSize}
+        total={pager.total}
+        onPageChange={pager.setPage}
+        onPageSizeChange={pager.setPageSize}
+        pageSizeOptions={[20, 50, 100, 250]}
+        itemLabel="databases"
+        label="Backup by database pagination"
+        testIdPrefix="backup-by-db"
+      />
+    </>
   );
 }
 

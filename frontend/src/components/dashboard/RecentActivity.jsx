@@ -58,7 +58,7 @@ export default function RecentActivity({ reports }) {
                 >
                   <Icon size={14} className={spin ? "animate-spin" : ""} style={{ color, flexShrink: 0 }} />
                   <div className="min-w-0 flex-1">
-                    <p className="text-xs font-medium truncate" style={{ color: "var(--text-primary)" }}>
+                    <p className="text-xs font-medium truncate" style={{ color: "var(--text-primary)" }} title={r.report_name || "Report"}>
                       {r.report_name || "Report"}
                     </p>
                     <p className="text-[10px] tabular-nums" style={{ color: "var(--text-muted)" }}>

@@ -798,6 +798,7 @@ export default function ClusterTopologyMap({
                     onMouseLeave={() => setHoveredNode(null)}
                     onClick={() => setSelectedNode((prev) => (prev?.id === node.id ? null : node))}
                   >
+                    {shortHost(node.id) !== node.id && <title>{node.id}</title>}
                     {(hovered || selected) && (
                       <circle r={r + 10} fill="none" stroke={fill} strokeWidth={1} opacity={0.35} filter="url(#topo-glow)" />
                     )}

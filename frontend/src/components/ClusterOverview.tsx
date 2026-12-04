@@ -5,6 +5,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { cn, asRowList } from "@/lib/utils";
+import { usePagination } from "@/hooks/usePagination";
+import DataPagination from "./DataPagination";
+import ExpandableText from "./ExpandableText";
 import NodeDownDetails from "./NodeDownDetails";
 import ClusterStatePanel from "./ClusterStatePanel";
 import ClusterTopologyMap from "./ClusterTopologyMap";
@@ -114,35 +117,7 @@ export default function ClusterOverview({ reportId, overview }: ClusterOverviewP
             </div>
           </CardHeader>
           <CardContent className="p-0">
-            <div className="divide-y divide-border">
-              {recs.slice(0, 6).map((rec) => (
-                <div key={rec.id} className="flex items-start gap-3 px-4 py-3">
-                  <div className={cn(
-                    "w-1 self-stretch flex-shrink-0 rounded-full",
-                    rec.severity === "critical" ? "bg-[var(--red-bright)]" : "bg-[var(--amber-bright)]"
-                  )} />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Badge variant={rec.severity === "critical" ? "critical" : rec.severity === "warning" ? "warning" : "info"}>
-                        {rec.severity}
-                      </Badge>
-                      <span className="text-[10px] uppercase tracking-widest text-muted-foreground">{rec.category}</span>
-                      {rec.doc_link && (
-                        <a href={rec.doc_link} target="_blank" rel="noopener noreferrer"
-                          className="inline-flex items-center gap-0.5 text-[10px] text-primary underline">
-                          <ExternalLink data-icon="inline-start" /> Docs
-                        </a>
-                      )}
-                    </div>
-                    <p className="text-sm font-medium mt-1">{rec.title}</p>
-                    <p className="text-xs mt-0.5 text-muted-foreground">{rec.description}</p>
-                    {rec.remediation && (
-                      <p className="text-xs mt-1 italic text-primary">{rec.remediation}</p>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
+            <IssuesList recs={recs} />
           </CardContent>
         </Card>
       )}
@@ -252,7 +227,7 @@ export default function ClusterOverview({ reportId, overview }: ClusterOverviewP
                 const pct = maxGb > 0 ? (gb / maxGb) * 100 : 0;
                 return (
                   <div key={i} className="flex items-center gap-3 mb-1.5">
-                    <span className="text-[11px] font-mono w-32 truncate" title={db.DATABASE_NAME}>{db.DATABASE_NAME}</span>
+                    <span className="text-[11px] font-mono w-32 shrink-0 break-all" title={db.DATABASE_NAME}>{db.DATABASE_NAME}</span>
                     <div className="flex-1 progress-bar">
                       <div className="progress-fill" style={{ width: `${pct}%`, background: "var(--ss-purple)" }} />
                     </div>
@@ -322,37 +297,11 @@ export default function ClusterOverview({ reportId, overview }: ClusterOverviewP
                 : "Significant state changes recorded by SingleStore"}
             </p>
           </div>
-          <div className="max-h-64 overflow-y-auto">
-            {displayEvents.length === 0 ? (
-              <p className="p-4 text-xs" style={{ color: "var(--ss-mid-gray)" }}>No events</p>
-            ) : (
-              <table className="w-full dense-table">
-                <thead>
-                  <tr>
-                    <th className="text-left">Time</th>
-                    <th className="text-left">Severity</th>
-                    <th className="text-left">Type</th>
-                    <th className="text-left">Node</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {displayEvents.slice(0, 30).map((ev, i) => (
-                    <tr key={i}>
-                      <td className="text-[11px]">{ev.event_time || ev.EVENT_TIME || "—"}</td>
-                      <td>
-                        <span className={`text-[10px] uppercase tracking-widest font-bold px-1.5 py-0.5 ${
-                          String(ev.severity || ev.SEVERITY || "").includes("ERROR") ? "badge-critical" :
-                          String(ev.severity || ev.SEVERITY || "").includes("WARN") ? "badge-warning" : "badge-healthy"
-                        }`}>{ev.severity || ev.SEVERITY || "—"}</span>
-                      </td>
-                      <td className="text-[11px]">{ev.event_type || ev.EVENT_TYPE || "—"}</td>
-                      <td className="text-[11px]">{ev.node_id || ev.ORIGIN_NODE_ID || "—"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
+          {displayEvents.length === 0 ? (
+            <p className="p-4 text-xs" style={{ color: "var(--ss-mid-gray)" }}>No events</p>
+          ) : (
+            <EventsTable events={displayEvents} />
+          )}
         </div>
 
         {/* Log Summary */}
@@ -390,7 +339,7 @@ export default function ClusterOverview({ reportId, overview }: ClusterOverviewP
                 return (
                   <div key={node} className="mb-2">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[10px] font-mono truncate max-w-[10rem] sm:max-w-[12rem]" style={{ color: "#525252" }}>{node.split('.')[0]}</span>
+                      <span className="text-[10px] font-mono truncate max-w-[10rem] sm:max-w-[12rem]" style={{ color: "#525252" }} title={node}>{node.split('.')[0]}</span>
                       {errs > 0 ? (
                         <span className="text-[10px] font-mono font-bold status-critical">{errs} errors</span>
                       ) : (
@@ -430,22 +379,138 @@ export default function ClusterOverview({ reportId, overview }: ClusterOverviewP
               OOM kills, storage errors, and CPU lockups from the kernel ring buffer
             </p>
           </div>
-          <div className="divide-y max-h-48 overflow-y-auto" style={{ borderColor: "var(--divider-light)" }}>
-            {dmesgEvents.slice(0, 20).map((evt, i) => (
-              <div key={i} className="flex items-start gap-3 px-4 py-2">
-                <span className={`text-[10px] uppercase tracking-widest font-bold px-1.5 py-0.5 flex-shrink-0 ${severityBadgeClass(evt.severity)}`}>
-                  {evt.severity}
-                </span>
-                <div className="min-w-0">
-                  <p className="text-xs font-medium">{evt.title} — {evt.hostname}</p>
-                  <p className="text-[10px] font-mono mt-0.5 truncate" style={{ color: "var(--text-body)" }} title={evt.line}>{evt.line}</p>
-                </div>
-              </div>
-            ))}
-          </div>
+          <DmesgList events={dmesgEvents} />
         </div>
       )}
     </div>
+  );
+}
+
+function IssuesList({ recs }: { recs: any[] }) {
+  const pager = usePagination(recs, { initialPageSize: 6 });
+  return (
+    <>
+      <div className="divide-y divide-border">
+        {pager.pageItems.map((rec, i) => (
+          <div key={rec.id ?? pager.startIndex + i} className="flex items-start gap-3 px-4 py-3" data-testid="overview-issue-row">
+            <div className={cn(
+              "w-1 self-stretch flex-shrink-0 rounded-full",
+              rec.severity === "critical" ? "bg-[var(--red-bright)]" : "bg-[var(--amber-bright)]"
+            )} />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant={rec.severity === "critical" ? "critical" : rec.severity === "warning" ? "warning" : "info"}>
+                  {rec.severity}
+                </Badge>
+                <span className="text-[10px] uppercase tracking-widest text-muted-foreground">{rec.category}</span>
+                {rec.doc_link && (
+                  <a href={rec.doc_link} target="_blank" rel="noopener noreferrer"
+                    className="inline-flex items-center gap-0.5 text-[10px] text-primary underline">
+                    <ExternalLink data-icon="inline-start" /> Docs
+                  </a>
+                )}
+              </div>
+              <p className="text-sm font-medium mt-1">{rec.title}</p>
+              <p className="text-xs mt-0.5 text-muted-foreground">{rec.description}</p>
+              {rec.remediation && (
+                <p className="text-xs mt-1 italic text-primary">{rec.remediation}</p>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+      <DataPagination
+        page={pager.page}
+        pageSize={pager.pageSize}
+        total={pager.total}
+        onPageChange={pager.setPage}
+        onPageSizeChange={pager.setPageSize}
+        pageSizeOptions={[6, 25, 50, 100]}
+        itemLabel="issues"
+        label="Issues pagination"
+        testIdPrefix="overview-issues"
+      />
+    </>
+  );
+}
+
+function EventsTable({ events }: { events: any[] }) {
+  const pager = usePagination(events, { initialPageSize: 30 });
+  return (
+    <>
+      <div className="max-h-96 overflow-y-auto">
+        <table className="w-full dense-table">
+          <thead>
+            <tr>
+              <th className="text-left">Time</th>
+              <th className="text-left">Severity</th>
+              <th className="text-left">Type</th>
+              <th className="text-left">Node</th>
+            </tr>
+          </thead>
+          <tbody>
+            {pager.pageItems.map((ev, i) => (
+              <tr key={pager.startIndex + i} data-testid="overview-event-row">
+                <td className="text-[11px]">{ev.event_time || ev.EVENT_TIME || "—"}</td>
+                <td>
+                  <span className={`text-[10px] uppercase tracking-widest font-bold px-1.5 py-0.5 ${
+                    String(ev.severity || ev.SEVERITY || "").includes("ERROR") ? "badge-critical" :
+                    String(ev.severity || ev.SEVERITY || "").includes("WARN") ? "badge-warning" : "badge-healthy"
+                  }`}>{ev.severity || ev.SEVERITY || "—"}</span>
+                </td>
+                <td className="text-[11px]">{ev.event_type || ev.EVENT_TYPE || "—"}</td>
+                <td className="text-[11px] break-all">{ev.node_id || ev.ORIGIN_NODE_ID || "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <DataPagination
+        page={pager.page}
+        pageSize={pager.pageSize}
+        total={pager.total}
+        onPageChange={pager.setPage}
+        onPageSizeChange={pager.setPageSize}
+        pageSizeOptions={[30, 50, 100, 250]}
+        itemLabel="events"
+        label="Cluster state events pagination"
+        testIdPrefix="overview-events"
+      />
+    </>
+  );
+}
+
+function DmesgList({ events }: { events: any[] }) {
+  const pager = usePagination(events, { initialPageSize: 20 });
+  return (
+    <>
+      <div className="divide-y max-h-96 overflow-y-auto" style={{ borderColor: "var(--divider-light)" }}>
+        {pager.pageItems.map((evt, i) => (
+          <div key={pager.startIndex + i} className="flex items-start gap-3 px-4 py-2" data-testid="overview-dmesg-row">
+            <span className={`text-[10px] uppercase tracking-widest font-bold px-1.5 py-0.5 flex-shrink-0 ${severityBadgeClass(evt.severity)}`}>
+              {evt.severity}
+            </span>
+            <div className="min-w-0">
+              <p className="text-xs font-medium break-words">{evt.title} — {evt.hostname}</p>
+              <p className="text-[10px] mt-0.5" style={{ color: "var(--text-body)" }}>
+                <ExpandableText text={evt.line} mono maxChars={200} label="kernel log line" testId="overview-dmesg-line" />
+              </p>
+            </div>
+          </div>
+        ))}
+      </div>
+      <DataPagination
+        page={pager.page}
+        pageSize={pager.pageSize}
+        total={pager.total}
+        onPageChange={pager.setPage}
+        onPageSizeChange={pager.setPageSize}
+        pageSizeOptions={[20, 50, 100, 250]}
+        itemLabel="kernel events"
+        label="Kernel events pagination"
+        testIdPrefix="overview-dmesg"
+      />
+    </>
   );
 }
 

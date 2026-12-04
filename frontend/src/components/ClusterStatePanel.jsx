@@ -1,6 +1,9 @@
 import { useMemo } from "react";
 import InfoHint from "./InfoHint";
+import DataPagination from "./DataPagination";
+import ExpandableText from "./ExpandableText";
 import { asRowList } from "@/lib/utils";
+import { usePagination } from "@/hooks/usePagination";
 
 const STATUS_CONFIG = {
   ACTIVE:  { label: "REBALANCING",      color: "#fff",     bg: "#FF9800" },
@@ -29,10 +32,15 @@ export default function ClusterStatePanel({ rebalanceEvents }) {
   const rawStatus = asRowList(rebalanceEvents?.raw_status);
 
   const rawCols = useMemo(() => {
-    if (!rawStatus.length) return [];
-    const allKeys = Object.keys(rawStatus[0] || {});
-    return allKeys.slice(0, 6);
+    const keys = new Set();
+    for (const row of rawStatus) {
+      if (row && typeof row === "object") Object.keys(row).forEach((k) => keys.add(k));
+    }
+    return [...keys];
   }, [rawStatus]);
+
+  const eventsPager = usePagination(events, { initialPageSize: 25 });
+  const rawPager = usePagination(rawStatus, { initialPageSize: 10 });
 
   const hasContent = events.length > 0 || rawStatus.length > 0 || status !== "IDLE";
   if (!hasContent) return null;
@@ -76,9 +84,9 @@ export default function ClusterStatePanel({ rebalanceEvents }) {
           <p className="px-4 pt-3 pb-1 text-[9px] uppercase tracking-widest font-bold" style={{ color: "var(--ss-mid-gray)" }}>
             Recent Partition &amp; Rebalance Events ({events.length})
           </p>
-          <div className="divide-y max-h-52 overflow-y-auto" style={{ borderColor: "var(--divider-light)" }}>
-            {events.slice(0, 25).map((evt, i) => (
-              <div key={i} className="flex items-start gap-3 px-4 py-1.5 text-[10px]">
+          <div className="divide-y max-h-96 overflow-y-auto" style={{ borderColor: "var(--divider-light)" }}>
+            {eventsPager.pageItems.map((evt, i) => (
+              <div key={eventsPager.startIndex + i} className="flex items-start gap-3 px-4 py-1.5 text-[10px]" data-testid="rebalance-event-row">
                 <span className="font-mono flex-shrink-0 pt-px" style={{ color: "var(--ss-mid-gray)", minWidth: "9.5rem" }}>
                   {fmtTs(evt.event_time)}
                 </span>
@@ -94,13 +102,26 @@ export default function ClusterStatePanel({ rebalanceEvents }) {
                   </span>
                 )}
                 {evt.description && (
-                  <span className="truncate" style={{ color: "var(--text-body)" }} title={evt.description}>
-                    {evt.description}
-                  </span>
+                  <ExpandableText
+                    text={evt.description}
+                    label="event description"
+                    className="min-w-0"
+                    testId="rebalance-event-description"
+                  />
                 )}
               </div>
             ))}
           </div>
+          <DataPagination
+            page={eventsPager.page}
+            pageSize={eventsPager.pageSize}
+            total={eventsPager.total}
+            onPageChange={eventsPager.setPage}
+            onPageSizeChange={eventsPager.setPageSize}
+            itemLabel="events"
+            label="Rebalance events pagination"
+            testIdPrefix="rebalance-events"
+          />
         </div>
       )}
 
@@ -117,16 +138,26 @@ export default function ClusterStatePanel({ rebalanceEvents }) {
                 </tr>
               </thead>
               <tbody>
-                {rawStatus.slice(0, 10).map((row, i) => (
-                  <tr key={i}>
+                {rawPager.pageItems.map((row, i) => (
+                  <tr key={rawPager.startIndex + i}>
                     {rawCols.map((col, j) => (
-                      <td key={j} className="font-mono">{String(row[col] ?? "—")}</td>
+                      <td key={j} className="font-mono whitespace-pre-wrap break-words">{String(row?.[col] ?? "—")}</td>
                     ))}
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+          <DataPagination
+            page={rawPager.page}
+            pageSize={rawPager.pageSize}
+            total={rawPager.total}
+            onPageChange={rawPager.setPage}
+            onPageSizeChange={rawPager.setPageSize}
+            itemLabel="rows"
+            label="Rebalance status pagination"
+            testIdPrefix="rebalance-status"
+          />
         </div>
       )}
     </div>
