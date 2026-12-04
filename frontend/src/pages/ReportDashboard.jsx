@@ -1,21 +1,24 @@
-import { lazy, Suspense, useState, useEffect, useCallback } from "react";
+import { lazy, Suspense, useState, useEffect, useCallback, useMemo } from "react";
 import { useParams, useNavigate, useLocation } from "react-router-dom";
-import { Server, HardDrive, Activity, ScrollText, AlertTriangle, LayoutDashboard, Settings, ChevronLeft, Menu, Stethoscope, ShieldCheck, FileText, Download } from "lucide-react";
+import { AlertTriangle, ChevronLeft, Download, FileText, Search } from "lucide-react";
 import { exportReportHtml, exportReportMarkdown, getReportOverview, getReportStatus } from "@/lib/api";
 import { publicAsset } from "@/lib/hostContext";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
-import { Separator } from "@/components/ui/separator";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Skeleton } from "@/components/ui/skeleton";
 import { getHealthBucket, getHealthGrade, getHealthScore } from "@/lib/utils-sdb";
 import { cn } from "@/lib/utils";
 import { firstAvailableTab, tabState } from "@/lib/product-ui";
-import HelpMenu from "@/guided-mode/HelpMenu";
+import { useDashboardShortcuts } from "@/hooks/useDashboardShortcuts";
 import ExplainPagePanel from "@/guided-mode/ExplainPagePanel";
+import DashboardNav from "@/components/shell/DashboardNav";
+import DashboardContextBar from "@/components/shell/DashboardContextBar";
+import CommandPalette from "@/components/shell/CommandPalette";
+import ReportSummaryStrip from "@/components/shell/ReportSummaryStrip";
+import StatePanel from "@/components/shell/StatePanel";
+import { DASHBOARD_SECTION_IDS, findSection, sectionForShortcut } from "@/components/shell/dashboardSections";
 
 const ClusterOverview = lazy(() => import("@/components/ClusterOverview"));
 const NodeHealth = lazy(() => import("@/components/NodeHealth"));
@@ -29,18 +32,16 @@ const InsightsPanel = lazy(() => import("@/components/InsightsPanel"));
 const DiagnosticsDashboard = lazy(() => import("@/components/DiagnosticsDashboard"));
 
 const SS_LOGO_WHITE = publicAsset("singlestore-logo-white.svg");
-const SS_LOGO_BLACK = publicAsset("singlestore-logo-white.svg");
 
-const TABS = [
-  { id: "overview", label: "Overview", icon: LayoutDashboard },
-  { id: "recommendations", label: "Issues", icon: AlertTriangle },
-  { id: "diagnostics", label: "Diagnostics", icon: Stethoscope },
-  { id: "nodes", label: "Nodes", icon: Server },
-  { id: "storage", label: "Storage", icon: HardDrive },
-  { id: "queries", label: "Queries", icon: Activity },
-  { id: "logs", label: "Logs", icon: ScrollText },
-  { id: "config", label: "Config", icon: Settings },
-];
+function packageLabel(detectedFormat) {
+  const f = String(detectedFormat || "").toLowerCase();
+  if (!f) return "—";
+  if (f === "zip") return "ZIP";
+  if (f === "tar.gz" || f === "tar") return "Tarball";
+  if (f === "gz") return "GZIP";
+  if (f === "directory") return "Folder";
+  return String(detectedFormat);
+}
 
 export default function ReportDashboard() {
   const { reportId } = useParams();
@@ -53,6 +54,7 @@ export default function ReportDashboard() {
   const [status, setStatus] = useState(null);
   const [statusData, setStatusData] = useState(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [logSearchPrefill, setLogSearchPrefill] = useState({ keyword: "", node: "" });
   const [logViewMode, setLogViewMode] = useState("stream");
   const [storageSubTab, setStorageSubTab] = useState("databases");
@@ -116,12 +118,13 @@ export default function ReportDashboard() {
       setActiveTab("overview");
       return;
     }
-    if (tabId && TABS.some((tab) => tab.id === tabId)) {
+    if (tabId && findSection(tabId)) {
       setActiveTab(tabId);
     }
   }, [location.pathname]);
 
   const openTab = useCallback((tabId) => {
+    if (tabId === "logs") setLogViewMode("stream");
     setActiveTab(tabId);
     setSidebarOpen(false);
     navigate(`/report/${reportId}/${tabId}`);
@@ -161,15 +164,37 @@ export default function ReportDashboard() {
     };
   }, [status, fetchData]);
 
+  const capabilities = overview?.capabilities || null;
+
   useEffect(() => {
     if (!overview?.capabilities) return;
     const current = tabState(activeTab, overview.capabilities);
     if (!current.available) {
-      setActiveTab(firstAvailableTab(TABS.map((tab) => tab.id), overview.capabilities));
+      setActiveTab(firstAvailableTab(DASHBOARD_SECTION_IDS, overview.capabilities));
     }
   }, [overview, activeTab]);
 
-  const downloadExport = async (format) => {
+  useEffect(() => {
+    if (!sidebarOpen) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") setSidebarOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sidebarOpen]);
+
+  const isReady = !loading && status !== "processing" && status !== "error";
+
+  useDashboardShortcuts({
+    enabled: isReady,
+    onTogglePalette: () => setPaletteOpen((open) => !open),
+    onGoTo: (key) => {
+      const section = sectionForShortcut(key);
+      if (section && tabState(section.id, capabilities).available) openTab(section.id);
+    },
+  });
+
+  const downloadExport = useCallback(async (format) => {
     setExporting(format);
     try {
       const response = format === "markdown"
@@ -184,65 +209,67 @@ export default function ReportDashboard() {
     } finally {
       setExporting(null);
     }
-  };
+  }, [reportId]);
+
+  const paletteActions = useMemo(() => [
+    { id: "export-markdown", label: "Export Markdown summary", icon: FileText, onRun: () => downloadExport("markdown"), disabled: Boolean(exporting) },
+    { id: "export-html", label: "Export HTML report", icon: Download, onRun: () => downloadExport("html"), disabled: Boolean(exporting) },
+    { id: "log-search", label: "Search tracelogs", icon: Search, onRun: () => handleInvestigationNavigate("log-search") },
+  ], [downloadExport, exporting, handleInvestigationNavigate]);
 
   if (loading || status === "processing") {
     const prog = overview?.progress || statusData?.progress || {};
+    const hasStage = prog.stage && prog.stage !== "queued";
     return (
-      <div className="min-h-screen flex items-center justify-center bg-background p-4">
-        <Card className="w-full max-w-md shadow-lg">
-          <CardHeader className="text-center pb-2">
-            <img src={SS_LOGO_BLACK} alt="SingleStore" className="h-8 mx-auto mb-2 opacity-60" />
-            <CardTitle className="text-sm font-semibold">
-              {prog.message || (status === "processing" ? "Parsing Cluster Report…" : "Loading…")}
-            </CardTitle>
-            {prog.stage && prog.stage !== "queued" && (
-              <CardDescription>Stage: {prog.stage}</CardDescription>
-            )}
-          </CardHeader>
-          <CardContent className="flex flex-col gap-3">
-            <Skeleton className="h-2 w-full" />
-            {prog.stage && prog.stage !== "queued" && (
-              <>
-                {typeof prog.pct === "number" && <Progress value={prog.pct} className="h-2" />}
-                <div className="flex justify-between text-[11px] text-muted-foreground">
-                  <span>{typeof prog.pct === "number" ? `${prog.pct}% complete` : "Progress not reported yet"}</span>
-                  {prog.nodes_discovered > 0 && (
-                    <span>
-                      {prog.nodes_discovered} nodes · {prog.files_processed || 0} files
-                    </span>
-                  )}
-                </div>
-              </>
-            )}
-          </CardContent>
-        </Card>
-      </div>
+      <StatePanel
+        fullScreen
+        tone="loading"
+        testId="report-processing"
+        title={prog.message || (status === "processing" ? "Parsing Cluster Report…" : "Loading Cluster Report…")}
+        description={hasStage ? `Stage: ${prog.stage}` : "Analysis runs locally; this page updates automatically."}
+        actions={
+          <Button variant="outline" size="sm" onClick={() => navigate("/")}>
+            <ChevronLeft data-icon="inline-start" /> All Cluster Reports
+          </Button>
+        }
+      >
+        {hasStage && (
+          <div className="flex flex-col gap-2">
+            {typeof prog.pct === "number" && <Progress value={prog.pct} className="h-2" aria-label="Parsing progress" />}
+            <div className="flex justify-between text-[11px] text-muted-foreground">
+              <span>{typeof prog.pct === "number" ? `${prog.pct}% complete` : "Progress not reported yet"}</span>
+              {prog.nodes_discovered > 0 && (
+                <span>
+                  {prog.nodes_discovered} nodes · {prog.files_processed || 0} files
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+      </StatePanel>
     );
   }
 
   if (status === "error") {
     const message = (statusData?.error || statusData?.message || "Failed to parse the Cluster Report.").toString();
     return (
-      <div className="min-h-screen flex items-center justify-center bg-background p-4">
-        <Card className="w-full max-w-lg shadow-lg">
-          <CardHeader>
-            <Alert variant="destructive" className="border-destructive/30">
-              <AlertTriangle data-icon="inline-start" />
-              <AlertTitle>Report parsing failed</AlertTitle>
-              <AlertDescription>{message}</AlertDescription>
-            </Alert>
-          </CardHeader>
-          <CardContent className="flex items-center gap-2">
+      <StatePanel
+        fullScreen
+        tone="error"
+        testId="report-error"
+        title="Cluster Report parsing failed"
+        description={message}
+        actions={
+          <>
             <Button variant="outline" onClick={() => navigate("/")}>
-              Back to Reports
+              Back to Cluster Reports
             </Button>
             <Button onClick={() => window.location.reload()}>
               Retry
             </Button>
-          </CardContent>
-        </Card>
-      </div>
+          </>
+        }
+      />
     );
   }
 
@@ -250,260 +277,254 @@ export default function ReportDashboard() {
   const healthScore = getHealthScore(overview?.health_score);
   const healthGrade = getHealthGrade(overview);
   const healthBucket = getHealthBucket(overview);
-  const capabilities = overview?.capabilities || null;
   const isPartial = overview?.input_mode === "sparse" || capabilities?.partial;
   const privacy = overview?.privacy || {};
   const parseWarnings = overview?.parse_warnings || [];
-  const healthLabel = healthGrade && healthScore != null
-    ? `Finding severity ${healthGrade} · ${healthScore}`
-    : healthBucket === "unknown"
-      ? "unknown"
-      : healthBucket;
-  const recCount = overview?.recommendations?.length || 0;
-  const pkg = (overview?.detected_format || statusData?.detected_format || "").toString();
+  const findings = Array.isArray(overview?.recommendations) ? overview.recommendations : null;
+  const recCount = findings ? findings.length : null;
+  const reportName = overview?.report_name || "Cluster Report";
+  const pkgLabel = packageLabel(overview?.detected_format || statusData?.detected_format);
   const deployment = (overview?.deployment_method || statusData?.deployment_method || "").toString();
   const deploymentConfidence = (overview?.deployment_confidence || statusData?.deployment_confidence || "").toString();
   const deploymentSignals = (overview?.deployment_signals || statusData?.deployment_signals || "").toString();
-  const pkgLabel = (() => {
-    const f = pkg.toLowerCase();
-    if (!f) return "—";
-    if (f === "zip") return "ZIP";
-    if (f === "tar.gz") return "Tarball";
-    if (f === "tar") return "Tarball";
-    if (f === "gz") return "GZIP";
-    if (f === "directory") return "Folder";
-    return pkg;
-  })();
+  const activeSection = findSection(activeTab);
+
+  const contextChips = [
+    { id: "version", label: co.version ? `v${co.version}` : "version —", title: "SingleStore version" },
+    {
+      id: "nodes",
+      label: `${co.total_nodes ?? "—"} nodes · ${co.leaves ?? "—"}L / ${co.aggregators ?? "—"}A`,
+      title: "Total nodes, leaves, and aggregators",
+    },
+    { id: "package", label: pkgLabel, title: "Cluster Report package type" },
+    {
+      id: "deployment",
+      label: deployment || "deployment —",
+      title: [
+        deployment && `Deployment: ${deployment}`,
+        deploymentConfidence && `Confidence: ${deploymentConfidence}`,
+        deploymentSignals && `Signals: ${deploymentSignals}`,
+      ].filter(Boolean).join("\n") || "Deployment method not detected",
+    },
+    ...(privacy.anonymized ? [{ id: "anonymized", label: "Anonymized", tone: "privacy" }] : []),
+    ...(isPartial ? [{ id: "partial", label: "Partial input", tone: "partial" }] : []),
+  ];
 
   return (
-    <div className="lg:flex min-h-screen w-full max-w-full overflow-hidden" style={{ background: "var(--ss-light-gray)" }}>
-      <div className="lg:hidden sticky top-0 z-40 flex items-center justify-between px-4 py-3 border-b bg-card">
-        <div className="min-w-0">
-          <p className="text-sm font-semibold truncate">Report Sniffer</p>
-          <p className="text-[10px] font-mono truncate text-muted-foreground">
-            {overview?.report_name || "Report"} · {healthLabel}
-          </p>
-        </div>
-        <Button
-          variant="outline"
-          size="icon"
-          onClick={() => setSidebarOpen((v) => !v)}
-          aria-label="Toggle navigation"
-        >
-          <Menu />
-        </Button>
-      </div>
+    <div className="lg:flex min-h-screen w-full max-w-full overflow-hidden bg-background">
       {sidebarOpen && (
         <button
-          className="lg:hidden fixed inset-0 z-40 bg-black/40"
+          type="button"
+          className="lg:hidden fixed inset-0 z-40 bg-black/50"
           onClick={() => setSidebarOpen(false)}
           aria-label="Close navigation overlay"
         />
       )}
-      {/* Sidebar */}
       <aside
-        className={`sidebar flex flex-col fixed inset-y-0 left-0 z-50 transform transition-transform duration-200 lg:static lg:translate-x-0 ${
-          sidebarOpen ? "translate-x-0" : "-translate-x-full"
-        }`}
+        className={cn(
+          "sidebar flex flex-col fixed inset-y-0 left-0 z-50 transform transition-transform duration-200 lg:sticky lg:top-0 lg:h-screen lg:translate-x-0",
+          sidebarOpen ? "translate-x-0" : "-translate-x-full",
+        )}
+        aria-label="Report navigation"
         data-testid="dashboard-sidebar"
       >
-        {/* Logo — big and visible */}
-        <div className="px-4 pt-6 pb-4">
-          <img src={SS_LOGO_WHITE} alt="SingleStore" style={{ width: "180px", height: "auto" }} data-testid="sidebar-logo" />
-          <Separator className="mt-4 bg-gradient-to-r from-transparent via-[rgba(130, 13, 223,0.5)] to-transparent" />
-          <div className="flex items-center gap-2 mt-4">
-            <span className="text-sm font-semibold text-white">Report Sniffer</span>
-            <Badge className="text-[10px] font-bold px-1.5 py-0 border-0"
-              style={{ background: "rgba(130, 13, 223,0.3)", color: "#D199FF" }}>v1</Badge>
-          </div>
-          <p className="text-[10px] text-white/40 mt-1">Instant cluster insight</p>
+        <div className="px-4 pt-5 pb-3">
+          <img src={SS_LOGO_WHITE} alt="SingleStore" className="h-auto w-[132px]" data-testid="sidebar-logo" />
+          <p className="mt-2 flex items-center gap-2 text-[11px] font-semibold text-white/70">
+            Report Sniffer
+            <Badge className="border-0 px-1.5 py-0 text-[9px] font-bold" style={{ background: "rgba(130, 13, 223, 0.3)", color: "#D199FF" }}>v1</Badge>
+          </p>
         </div>
 
-        {/* Back */}
-        <div className="mx-2 mb-2 flex items-center gap-2" data-guide-id="guided.help"><HelpMenu compact /></div>
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() => { setSidebarOpen(false); navigate("/"); }}
-          className="mx-2 justify-start text-white/50 hover:text-white/80 hover:bg-white/5"
-          data-testid="back-button"
-        >
-          <ChevronLeft data-icon="inline-start" />
-          All Reports
-        </Button>
-
-        {/* Report Info */}
-        <div className="px-4 py-3 border-y border-white/10" data-guide-id="dashboard.summary">
-          <p className="text-[11px] font-medium text-white truncate" title={overview?.report_name}>
-            {overview?.report_name || "Report"}
-          </p>
-          <div className="flex items-center gap-2 mt-1.5">
+        <div className="mx-3 mb-2 rounded-md border border-white/10 bg-white/[0.03] px-3 py-2.5" data-guide-id="dashboard.summary">
+          <p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-white/40">Cluster Report</p>
+          <p className="mt-0.5 truncate text-[12px] font-medium text-white" title={reportName}>{reportName}</p>
+          <div className="mt-1.5 flex items-center gap-2">
             <Badge
-              variant={healthBucket === "critical" ? "critical" : healthBucket === "warning" ? "warning" : "healthy"}
+              variant={healthBucket === "critical" ? "critical" : healthBucket === "warning" ? "warning" : healthBucket === "healthy" ? "healthy" : "outline"}
+              className={healthBucket === "unknown" ? "border-white/20 text-[10px] text-white/60" : undefined}
+              title="Finding severity (Sniffer heuristic)"
               data-testid="health-badge"
             >
               {healthGrade || healthBucket}
             </Badge>
-            <span className="text-[10px] font-mono text-white/40">v{co.version || "?"}</span>
-          </div>
-          <p className="text-[10px] font-mono text-white/40 mt-1">
-            {co.total_nodes ?? "—"} nodes &middot; {co.leaves ?? "—"}L / {co.aggregators ?? "—"}A
-          </p>
-          <p className="text-[10px] font-mono text-white/40 mt-1">
-            Package: {pkgLabel}
-          </p>
-          <p
-            className="text-[10px] font-mono text-white/40 mt-1 cursor-help"
-            title={[
-              deployment && `Deployment: ${deployment}`,
-              deploymentConfidence && `Confidence: ${deploymentConfidence}`,
-              deploymentSignals && `Signals: ${deploymentSignals}`,
-            ].filter(Boolean).join("\n") || undefined}
-          >
-            Deployment: {deployment || "—"}
-          </p>
-          <div className="flex flex-wrap gap-1.5 mt-2">
-            {isPartial && <Badge variant="outline" className="text-[9px] border-amber-400/30 text-amber-300">Partial input</Badge>}
-            {privacy.anonymized && <Badge variant="outline" className="text-[9px] border-emerald-400/30 text-emerald-300"><ShieldCheck className="size-3" /> Anonymized</Badge>}
-          </div>
-          <div className="grid grid-cols-2 gap-1.5 mt-3" data-guide-id="dashboard.exports">
-            <Button size="sm" variant="outline" className="h-7 text-[10px] border-white/15 bg-white/5 text-white/70 hover:bg-white/10 hover:text-white" onClick={() => downloadExport("markdown")} disabled={Boolean(exporting)}>
-              <FileText className="size-3" /> {exporting === "markdown" ? "Saving…" : "Markdown"}
-            </Button>
-            <Button size="sm" variant="outline" className="h-7 text-[10px] border-white/15 bg-white/5 text-white/70 hover:bg-white/10 hover:text-white" onClick={() => downloadExport("html")} disabled={Boolean(exporting)}>
-              <Download className="size-3" /> {exporting === "html" ? "Saving…" : "HTML"}
-            </Button>
+            <span className="font-mono text-[10px] text-white/50">{healthScore != null ? healthScore : "—"}</span>
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              className="ml-auto rounded px-1.5 py-0.5 text-[10px] text-white/50 hover:bg-white/10 hover:text-white"
+              aria-label="Switch Cluster Report"
+              data-testid="switch-report-button"
+            >
+              Switch
+            </button>
           </div>
         </div>
 
-        {/* Nav Items */}
         <ScrollArea className="flex-1">
-          <nav className="py-2" data-testid="dashboard-tabs" data-guide-id="dashboard.tabs">
-            {TABS.map((tab) => {
-              const Icon = tab.icon;
-              const isActive = activeTab === tab.id;
-              const capability = tabState(tab.id, capabilities);
-              return (
-                <button key={tab.id} onClick={() => { if (tab.id === "logs") setLogViewMode("stream"); openTab(tab.id); }}
-                  className={cn("sidebar-item w-full", isActive && "active")}
-                  data-testid={`tab-${tab.id}`}
-                  data-guide-available={capability.available ? "true" : "false"}>
-                  <Icon />
-                  <span>{tab.label}</span>
-                  {!capability.available && <span className="ml-auto text-[9px] uppercase tracking-wide">No data</span>}
-                  {tab.id === "recommendations" && recCount > 0 && (
-                    <Badge variant="destructive" className="ml-auto text-[10px] px-1.5 py-0">
-                      {recCount}
-                    </Badge>
-                  )}
-                </button>
-              );
-            })}
-          </nav>
+          <DashboardNav
+            activeTab={activeTab}
+            capabilities={capabilities}
+            issueCount={recCount}
+            onSelect={openTab}
+          />
         </ScrollArea>
 
-        {/* Footer */}
-        <div className="p-4 text-[10px] text-white/30">
-          SingleStore Report Sniffer v1
+        <div className="flex flex-col gap-1 border-t border-white/10 p-2">
+          <button
+            type="button"
+            onClick={() => { setSidebarOpen(false); setPaletteOpen(true); }}
+            className="sidebar-item w-full rounded-md text-left"
+            aria-keyshortcuts="Meta+K Control+K"
+          >
+            <Search aria-hidden="true" className="size-4" />
+            <span>Jump to…</span>
+            <kbd className="ml-auto font-mono text-[10px] text-white/40">⌘K</kbd>
+          </button>
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => { setSidebarOpen(false); navigate("/"); }}
+            className="justify-start text-white/60 hover:bg-white/5 hover:text-white"
+            data-testid="back-button"
+          >
+            <ChevronLeft data-icon="inline-start" />
+            All Cluster Reports
+          </Button>
         </div>
       </aside>
 
-      {/* Main Content */}
-      <main className="flex-1 min-w-0 w-full p-3 sm:p-4 lg:p-6 overflow-x-hidden overflow-y-auto" style={{ maxHeight: "100dvh" }}>
-        <ExplainPagePanel />
-        {(isPartial || parseWarnings.length > 0) && (
-          <Alert className="mb-4 border-amber-400/30 bg-amber-400/5">
-            <AlertTriangle className="text-amber-500" />
-            <AlertTitle>{isPartial ? "Partial diagnostic input" : "Report parsing notice"}</AlertTitle>
-            <AlertDescription>
-              {parseWarnings[0] || "Only dashboard sections backed by the supplied data are enabled."}
-            </AlertDescription>
-          </Alert>
-        )}
-        <div data-guide-id="dashboard.content">
-        <Suspense fallback={<div className="py-12 text-center text-sm text-muted-foreground">Loading dashboard section…</div>}>
-        {activeTab === "overview" && (
-          <div className="lg:flex gap-4">
-            <div className="flex-1">
-              <ClusterOverview reportId={reportId} overview={overview} />
-            </div>
-            <div className="lg:w-80 mt-4 lg:mt-0">
-              <InsightsPanel
-                reportId={reportId}
-                reportData={overview}
-                findings={overview?.recommendations || []}
-                onNavigateToIssues={() => openTab("recommendations")}
-              />
-            </div>
+      <div className="flex min-w-0 flex-1 flex-col lg:h-screen lg:overflow-y-auto" data-testid="dashboard-main-scroll">
+        <DashboardContextBar
+          reportName={reportName}
+          sectionLabel={activeSection?.label || "Overview"}
+          chips={contextChips}
+          exporting={exporting}
+          onExport={downloadExport}
+          onOpenPalette={() => setPaletteOpen(true)}
+          onToggleSidebar={() => setSidebarOpen((v) => !v)}
+        />
+        <main id="main-content" tabIndex={-1} className="min-w-0 w-full flex-1 overflow-x-hidden p-3 sm:p-4 lg:p-6 outline-none">
+          <ExplainPagePanel />
+          {(isPartial || parseWarnings.length > 0) && (
+            <Alert className="mb-4 border-amber-400/30 bg-amber-400/5">
+              <AlertTriangle className="text-amber-500" />
+              <AlertTitle>{isPartial ? "Partial diagnostic input" : "Report parsing notice"}</AlertTitle>
+              <AlertDescription>
+                {parseWarnings[0] || "Only dashboard sections backed by the supplied data are enabled."}
+              </AlertDescription>
+            </Alert>
+          )}
+          <div data-guide-id="dashboard.content">
+            <Suspense fallback={<StatePanel tone="loading" title="Loading dashboard section…" className="border-dashed" />}>
+              {activeTab === "overview" && (
+                <>
+                  <ReportSummaryStrip
+                    grade={healthGrade}
+                    score={healthScore}
+                    bucket={healthBucket}
+                    findings={findings}
+                    onOpenIssues={() => openTab("recommendations")}
+                  />
+                  <div className="lg:flex gap-4">
+                    <div className="flex-1 min-w-0">
+                      <ClusterOverview reportId={reportId} overview={overview} />
+                    </div>
+                    <div className="lg:w-80 mt-4 lg:mt-0">
+                      <InsightsPanel
+                        reportId={reportId}
+                        reportData={overview}
+                        findings={findings || []}
+                        onNavigateToIssues={() => openTab("recommendations")}
+                      />
+                    </div>
+                  </div>
+                </>
+              )}
+              {activeTab === "diagnostics" && (
+                <DiagnosticsDashboard
+                  overview={overview}
+                  reportId={reportId}
+                  onDiagnosticsUpdated={fetchData}
+                />
+              )}
+              {activeTab === "nodes" && (
+                <NodeHealth
+                  reportId={reportId}
+                  cpuHealth={overview?.extended_diagnostics?.cpu_health}
+                />
+              )}
+              {activeTab === "storage" && <StorageDistribution reportId={reportId} initialSubTab={storageSubTab} />}
+              {activeTab === "queries" && <WorkloadQueries reportId={reportId} initialTraceId={initialTraceId} />}
+              {activeTab === "logs" && (
+                <div className="space-y-4">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded-lg border bg-card p-3">
+                    <div>
+                      <h3 className="text-sm font-bold tracking-tight">
+                        Tracelog Viewer &amp; Search
+                      </h3>
+                      <p className="text-xs text-muted-foreground mt-0.5">
+                        Browse tracelogs from all nodes by time, or search for a specific event.
+                      </p>
+                    </div>
+                    <div className="flex self-start overflow-hidden rounded-md border sm:self-auto" role="group" aria-label="Tracelog view">
+                      <button
+                        type="button"
+                        onClick={() => setLogViewMode("stream")}
+                        aria-pressed={logViewMode === "stream"}
+                        className={cn(
+                          "border-r px-3 py-1.5 text-[10px] font-bold uppercase tracking-widest",
+                          logViewMode === "stream" ? "bg-[var(--ss-purple-fill)] text-white" : "bg-card text-muted-foreground hover:bg-muted",
+                        )}
+                        data-testid="logs-tab-stream"
+                      >
+                        Log Stream
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setLogViewMode("search")}
+                        aria-pressed={logViewMode === "search"}
+                        className={cn(
+                          "px-3 py-1.5 text-[10px] font-bold uppercase tracking-widest",
+                          logViewMode === "search" ? "bg-[var(--ss-purple-fill)] text-white" : "bg-card text-muted-foreground hover:bg-muted",
+                        )}
+                        data-testid="logs-tab-search"
+                      >
+                        Log Search
+                      </button>
+                    </div>
+                  </div>
+                  {logViewMode === "search" ? (
+                    <LogSearch
+                      reportId={reportId}
+                      initialKeyword={logSearchPrefill.keyword}
+                      initialNode={logSearchPrefill.node}
+                    />
+                  ) : (
+                    <LogExplorer reportId={reportId} />
+                  )}
+                </div>
+              )}
+              {activeTab === "config" && <ConfigHealth reportId={reportId} />}
+              {activeTab === "recommendations" && (
+                <Recommendations reportId={reportId} onNavigateTab={handleInvestigationNavigate} />
+              )}
+            </Suspense>
           </div>
-        )}
-        {activeTab === "diagnostics" && (
-          <DiagnosticsDashboard
-            overview={overview}
-            reportId={reportId}
-            onDiagnosticsUpdated={fetchData}
-          />
-        )}
-        {activeTab === "nodes" && (
-          <NodeHealth
-            reportId={reportId}
-            cpuHealth={overview?.extended_diagnostics?.cpu_health}
-          />
-        )}
-        {activeTab === "storage" && <StorageDistribution reportId={reportId} initialSubTab={storageSubTab} />}
-        {activeTab === "queries" && <WorkloadQueries reportId={reportId} initialTraceId={initialTraceId} />}
-        {activeTab === "logs" && (
-          <div className="space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white p-3 border" style={{ borderColor: "var(--ss-divider)" }}>
-              <div>
-                <h3 className="text-sm font-bold tracking-tight" style={{ fontFamily: "Chivo, sans-serif" }}>
-                  Tracelog Viewer &amp; Search
-                </h3>
-                <p className="text-xs text-muted-foreground mt-0.5">
-                  Browse tracelogs from all nodes by time, or search for a specific event.
-                </p>
-              </div>
-              <div className="flex gap-0 border self-start sm:self-auto" style={{ borderColor: "var(--ss-divider)" }}>
-                <button
-                  type="button"
-                  onClick={() => setLogViewMode("stream")}
-                  className={`text-[10px] uppercase tracking-widest font-bold px-3 py-1.5 border-r ${
-                    logViewMode === "stream" ? "bg-[#820DDF] text-white" : "bg-white text-zinc-500 hover:bg-zinc-50"
-                  }`}
-                  data-testid="logs-tab-stream"
-                >
-                  Log Stream
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLogViewMode("search")}
-                  className={`text-[10px] uppercase tracking-widest font-bold px-3 py-1.5 ${
-                    logViewMode === "search" ? "bg-[#820DDF] text-white" : "bg-white text-zinc-500 hover:bg-zinc-50"
-                  }`}
-                  data-testid="logs-tab-search"
-                >
-                  Log Search
-                </button>
-              </div>
-            </div>
-            {logViewMode === "search" ? (
-              <LogSearch
-                reportId={reportId}
-                initialKeyword={logSearchPrefill.keyword}
-                initialNode={logSearchPrefill.node}
-              />
-            ) : (
-              <LogExplorer reportId={reportId} />
-            )}
-          </div>
-        )}
-        {activeTab === "config" && <ConfigHealth reportId={reportId} />}
-        {activeTab === "recommendations" && (
-          <Recommendations reportId={reportId} onNavigateTab={handleInvestigationNavigate} />
-        )}
-        </Suspense>
-        </div>
-      </main>
+        </main>
+      </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        onOpenChange={setPaletteOpen}
+        activeTab={activeTab}
+        capabilities={capabilities}
+        currentReportId={reportId}
+        onSelectSection={openTab}
+        onSelectReport={(id) => navigate(`/report/${id}/${activeTab}`)}
+        onBackToReports={() => navigate("/")}
+        actions={paletteActions}
+      />
     </div>
   );
 }
