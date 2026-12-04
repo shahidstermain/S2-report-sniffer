@@ -130,12 +130,35 @@ describe('ReportList Component', () => {
       'accept',
       '.zip,.tar,.tar.gz,.tgz,.gz,.log,.txt,.json,.tsv,.cnf,.conf,application/zip,application/x-tar,application/gzip,application/x-gzip,application/json,text/plain,application/octet-stream'
     );
-    expect(screen.getByTestId('anonymize-toggle')).toBeChecked();
+    expect(screen.getByTestId('anonymize-toggle')).not.toBeChecked();
     expect(screen.getByText(/No report data leaves this machine/i)).toBeInTheDocument();
     await waitFor(() => expect(screen.getByText('No reports uploaded yet')).toBeInTheDocument());
   });
 
-  test("passes the anonymization toggle to path imports", async () => {
+  test("path imports do not anonymize unless the user opts in", async () => {
+    importReport.mockResolvedValue({ data: {} });
+
+    render(
+      <BrowserRouter>
+        <ReportList />
+      </BrowserRouter>
+    );
+
+    expect(screen.getByTestId("anonymize-toggle")).not.toBeChecked();
+    fireEvent.change(screen.getByTestId("import-path-input"), {
+      target: { value: "/tmp/customer-report" },
+    });
+    fireEvent.click(screen.getByTestId("import-path-button"));
+
+    await waitFor(() =>
+      expect(importReport).toHaveBeenCalledWith(
+        "/tmp/customer-report",
+        { anonymize: false },
+      ),
+    );
+  });
+
+  test("passes the anonymization toggle to path imports when enabled", async () => {
     importReport.mockResolvedValue({ data: {} });
 
     render(
@@ -153,7 +176,7 @@ describe('ReportList Component', () => {
     await waitFor(() =>
       expect(importReport).toHaveBeenCalledWith(
         "/tmp/customer-report",
-        { anonymize: false },
+        { anonymize: true },
       ),
     );
   });

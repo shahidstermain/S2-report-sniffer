@@ -66,7 +66,7 @@ export const uploadReport = (
   const formData = new FormData();
   formData.append("file", file);
   return api.post("/reports/upload", formData, {
-    params: { anonymize: options.anonymize ?? true },
+    params: { anonymize: options.anonymize ?? false },
     timeout: 0, // no timeout for uploads — file size is bounded server-side at 10 GB
     ...(onProgress ? { onUploadProgress: onProgress } : {}),
   });
@@ -76,7 +76,7 @@ export const importReport = (
   path: string,
   options: { anonymize?: boolean } = {}
 ): AxiosPromise<UploadResponse> =>
-  api.post("/reports/import", { path, anonymize: options.anonymize ?? true });
+  api.post("/reports/import", { path, anonymize: options.anonymize ?? false });
 
 /** Lists reports newest first. The server returns `X-Total-Count` with the full report count. */
 export const listReports = (params?: { limit?: number; offset?: number }) =>

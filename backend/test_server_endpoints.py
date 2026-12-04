@@ -380,6 +380,14 @@ class TestRootEndpoint(unittest.TestCase):
         self.assertEqual(response.json()["detected_format"], "sparse")
         self.assertTrue(response.json()["anonymized"])
 
+    def test_upload_defaults_to_not_anonymized(self):
+        response = self.client.post(
+            "/api/reports/upload",
+            files={"file": ("memsql.log", io.BytesIO(b"2026-07-12 10:20:30.123 ERROR out of memory\n"), "text/plain")},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["anonymized"])
+
     def test_upload_enqueue_failure_removes_processing_stub(self):
         import zipfile
         from server import store
@@ -823,6 +831,8 @@ class TestLocalImportEndpoint(unittest.TestCase):
             data = r.json()
             self.assertIn("id", data)
             self.assertEqual(data.get("status"), "processing")
+            # Absent `anonymize` means opt-out: the real path is not masked.
+            self.assertFalse(data.get("anonymized"))
         finally:
             if tmp_dir.exists():
                 shutil.rmtree(tmp_dir, ignore_errors=True)

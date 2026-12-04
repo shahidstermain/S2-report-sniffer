@@ -32,7 +32,7 @@ Unless an output path is specified, `sdb-report` writes a compressed report arch
 
 1. Launch the desktop application.
 2. Upload a SingleStore Cluster Report (`.zip`, `.tar.gz`, `.tgz`, `.tar`, or `.gz`) or import an extracted report directory.
-3. Keep anonymization enabled unless identifiable values are required for the investigation.
+3. Anonymization is off by default; enable it before upload when the Cluster Report will be shared or must not retain identifiers.
 4. Wait for processing to complete.
 5. Open the Cluster Report dashboard and review:
    - Overview

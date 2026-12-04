@@ -193,7 +193,7 @@ export default function ReportList() {
   const [importing, setImporting] = useState(false);
   const [importPath, setImportPath] = useState("");
   const [dragOver, setDragOver] = useState(false);
-  const [anonymize, setAnonymize] = useState(true);
+  const [anonymize, setAnonymize] = useState(false);
   const [telemetryEnabled, setTelemetryEnabled] = useState(false);
   const [telemetrySaving, setTelemetrySaving] = useState(false);
   const [compareIds, setCompareIds] = useState([]);
@@ -612,7 +612,7 @@ export default function ReportList() {
               />
               <span>
                 <span className="flex items-center gap-2 text-sm font-semibold"><ShieldCheck className="size-4 text-primary" aria-hidden="true" /> Anonymize customer data</span>
-                <span className="block text-xs text-muted-foreground mt-0.5">Masks hosts, IP addresses, database names, and credentials before persistent storage. Recommended.</span>
+                <span className="block text-xs text-muted-foreground mt-0.5">Masks hosts, IP addresses, database names, and credentials before persistent storage. Off by default; enable it before uploading if you need masked identifiers.</span>
               </span>
             </label>
             <label className="flex items-start gap-3 cursor-pointer md:max-w-md">
