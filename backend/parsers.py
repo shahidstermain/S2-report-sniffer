@@ -245,6 +245,45 @@ def _parse_timestamp(value) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+_UNPARSED_TS_SENTINEL = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _log_entry_sort_key(entry: dict) -> tuple:
+    """Chronological sort key for a tracelog entry; unparseable timestamps sort first."""
+    raw = entry.get("timestamp", "")
+    dt = _parse_timestamp(raw)
+    return (dt is not None, dt or _UNPARSED_TS_SENTINEL, str(raw or ""))
+
+
+def _fair_log_sample(per_node_logs: list[list], cap: int) -> list:
+    """Merge per-node tracelogs, keeping the newest entries of every node.
+
+    When the combined volume exceeds ``cap``, each node gets an equal share of
+    the budget (unused share from quieter nodes is redistributed), so a node is
+    never dropped just because it was parsed earlier than a noisier one.
+    """
+    total = sum(len(logs) for logs in per_node_logs)
+    if total <= cap:
+        merged = [entry for logs in per_node_logs for entry in logs]
+        merged.sort(key=_log_entry_sort_key)
+        return merged
+    order = sorted(range(len(per_node_logs)), key=lambda i: len(per_node_logs[i]))
+    quotas = [0] * len(per_node_logs)
+    remaining = cap
+    for position, idx in enumerate(order):
+        share = remaining // (len(order) - position)
+        quotas[idx] = min(len(per_node_logs[idx]), share)
+        remaining -= quotas[idx]
+    merged = []
+    for idx, logs in enumerate(per_node_logs):
+        if quotas[idx] <= 0:
+            continue
+        newest = sorted(logs, key=_log_entry_sort_key)[-quotas[idx]:]
+        merged.extend(newest)
+    merged.sort(key=_log_entry_sort_key)
+    return merged
+
+
 def _hour_bucket(value) -> str:
     dt = _parse_timestamp(value)
     if dt is not None:
@@ -1237,7 +1276,7 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
     node_dirs.sort(key=lambda item: (_centralized_source_priority(item[2]), item[1]))
     result["raw_node_count"] = len(node_dirs)
 
-    all_logs = []
+    per_node_logs: list[list] = []
     # Centralized data collectors (first node that has it, usually MA)
     centralized = {}
     centralized_sources: dict = {}
@@ -1282,10 +1321,10 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
                 centralized[key] = node_info[key]
                 centralized_sources[key] = node_path
 
-        all_logs.extend(node_info.get("trace_logs", []))
-        # Trim during collection to prevent unbounded memory growth
-        if len(all_logs) > MAX_RAW_LOGS:
-            all_logs = all_logs[-MAX_RAW_LOGS:]
+        per_node_logs.append(node_info.get("trace_logs") or [])
+
+    all_logs = _fair_log_sample(per_node_logs, MAX_RAW_LOGS)
+    per_node_logs = []
 
     # Per-node parsing caps table_statistics at the display limit; skew and disk
     # analytics need the full partition census, so re-read it once from the node
@@ -1390,7 +1429,6 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
         result["users"] = _cap_rows(centralized["users"], MAX_USERS_ROWS)
 
     # Process logs — persist last 5k; summary reflects the indexed subset so Explorer totals match.
-    all_logs.sort(key=lambda x: x.get("timestamp", ""))
     result["logs"] = all_logs[-5000:]
     result["log_summary"] = build_log_summary(result["logs"])
     if len(all_logs) > len(result["logs"]):
@@ -2494,7 +2532,8 @@ def parse_json_file(node_path: str, filename: str, *, retain_all: bool = False):
             logger.debug("parser: ignoring non-fatal error", exc_info=exc)
         with open(fpath) as f:
             return json.load(f)
-    except Exception:
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not parse collector JSON %s: %s", filename, exc)
         return None
 
 
@@ -6278,7 +6317,12 @@ def generate_recommendations_with_clusters(report: dict) -> tuple:
         from superchecker import run_superchecker_with_clusters
         return run_superchecker_with_clusters(report)
     except Exception as exc:
-        logger.debug("parser: ignoring non-fatal error", exc_info=exc)
+        logger.warning("SuperChecker failed; falling back to legacy recommendation rules", exc_info=exc)
+        if not isinstance(report.get("parse_warnings"), list):
+            report["parse_warnings"] = []
+        report["parse_warnings"].append(
+            "SuperChecker failed; findings come from the reduced legacy rule set."
+        )
 
     return generate_recommendations(report), []
 

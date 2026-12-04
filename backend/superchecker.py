@@ -2,11 +2,14 @@ import math
 import os
 import re
 import ipaddress
+import logging
 from collections import defaultdict
 from datetime import datetime, timezone
 
 import units
 from grounding import get_grounding, resolve_doc_link
+
+logger = logging.getLogger(__name__)
 
 
 SEVERITY_WEIGHT = {"critical": 85, "warning": 55, "info": 20}
@@ -171,48 +174,58 @@ class _CheckerState:
         self._seq = 0
 
     def run(self):
-        self._check_compatibility_inputs()
-        self._check_cluster_memory_usage()
-        self._check_disk_usage_and_inodes()
-        self._check_disk_latency()
-        self._check_node_online_status()
-        self._check_database_redundancy_and_state()
-        self._check_swap_faults_committed_memory()
-        self._check_blocked_and_long_queries()
-        self._check_query_queues()
-        self._check_replication_health()
-        self._check_network_port_blocking()
-        self._check_cpu_idle_and_iowait()
-        self._check_default_variables_and_interpreter_mode()
-        self._check_preinstall_kernel_memory_network()
-        self._check_numa_ssd_filesystem()
-        self._check_cpu_kernel_model_consistency()
-        self._check_process_limits_and_processes()
-        self._check_versions_license_and_max_memory()
-        self._check_malloc_columnstore_ha_partitions()
-        self._check_running_operations()
-        self._check_logs_and_backtraces()
-        self._check_pipeline_analysis()
-        self._check_collection_errors_and_object_names()
-        self._check_log_coverage_gap()
-        self._check_backup_reliability()
-        self._check_network_storage_pressure()
-        self._check_memory_pressure_indicators()
-        self._check_cluster_layout_sanity()
-        self._check_process_health_snapshot()
-        self._check_query_patterns()
-        self._check_replication_lag_patterns()
-        self._check_collector_availability()
-        self._check_memory_utilization()
-        self._check_reclamation_stalled()
-        self._check_long_running_transactions()
-        self._check_cgroup_memory_usage()
-        self._check_security_checklist()
-        self._check_missing_checkers()
-        self._check_disk_mount_config()
-        self._check_cpu_governor()
-        self._check_partition_core_ratio()
-        self._check_tcp_keepalive()
+        checks = (
+            self._check_compatibility_inputs,
+            self._check_cluster_memory_usage,
+            self._check_disk_usage_and_inodes,
+            self._check_disk_latency,
+            self._check_node_online_status,
+            self._check_database_redundancy_and_state,
+            self._check_swap_faults_committed_memory,
+            self._check_blocked_and_long_queries,
+            self._check_query_queues,
+            self._check_replication_health,
+            self._check_network_port_blocking,
+            self._check_cpu_idle_and_iowait,
+            self._check_default_variables_and_interpreter_mode,
+            self._check_preinstall_kernel_memory_network,
+            self._check_numa_ssd_filesystem,
+            self._check_cpu_kernel_model_consistency,
+            self._check_process_limits_and_processes,
+            self._check_versions_license_and_max_memory,
+            self._check_malloc_columnstore_ha_partitions,
+            self._check_running_operations,
+            self._check_logs_and_backtraces,
+            self._check_pipeline_analysis,
+            self._check_collection_errors_and_object_names,
+            self._check_log_coverage_gap,
+            self._check_backup_reliability,
+            self._check_network_storage_pressure,
+            self._check_memory_pressure_indicators,
+            self._check_cluster_layout_sanity,
+            self._check_process_health_snapshot,
+            self._check_query_patterns,
+            self._check_replication_lag_patterns,
+            self._check_collector_availability,
+            self._check_memory_utilization,
+            self._check_reclamation_stalled,
+            self._check_long_running_transactions,
+            self._check_cgroup_memory_usage,
+            self._check_security_checklist,
+            self._check_missing_checkers,
+            self._check_disk_mount_config,
+            self._check_cpu_governor,
+            self._check_partition_core_ratio,
+            self._check_tcp_keepalive,
+        )
+        # One malformed collector must not discard every other finding.
+        self.failed_checks = []
+        for check in checks:
+            try:
+                check()
+            except Exception:
+                logger.warning("SuperChecker check %s failed", check.__name__, exc_info=True)
+                self.failed_checks.append(check.__name__)
 
     def _check_compatibility_inputs(self):
         config_health = self.report.get("config_health", {}) or {}
@@ -2430,9 +2443,11 @@ class _CheckerState:
                 tags={"data-loss", "observability"},
             )
         elif successful:
-            latest_ts = max(successful)
-            try:
-                latest_dt = datetime.fromisoformat(latest_ts.replace("Z", "+00:00"))
+            parsed = [(dt, ts) for ts in successful if (dt := _to_utc_dt(ts)) is not None]
+            if not parsed:
+                logger.warning("backupHistory: no parseable successful-backup timestamps (sample=%r)", successful[0])
+            else:
+                latest_dt, latest_ts = max(parsed)
                 days = (datetime.now(timezone.utc) - latest_dt).days
                 self._add(
                     checker_id="backupHistory",
@@ -2447,8 +2462,6 @@ class _CheckerState:
                     related_views=["MV_BACKUP_HISTORY"],
                     tags={"data-loss", "observability"},
                 )
-            except Exception:
-                pass
 
     def _check_logs_and_backtraces(self):
         patterns = self.report.get("detected_log_patterns", []) or []
@@ -4091,42 +4104,36 @@ def _extract_limit_value(text: str, key: str):
     return max(vals)
 
 
-def _report_time(report: dict):
-    ts = report.get("parsed_at")
-    if not ts:
-        return datetime.now(timezone.utc)
-    try:
-        return datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
-    except Exception:
-        return datetime.now(timezone.utc)
+def _to_utc_dt(value) -> datetime | None:
+    """Parse an ISO-ish timestamp into an aware UTC datetime; naive values are treated as UTC."""
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        try:
+            dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _report_time(report: dict) -> datetime:
+    return _to_utc_dt(report.get("parsed_at")) or datetime.now(timezone.utc)
 
 
 def _minutes_between(now_dt: datetime, ts):
-    if not ts:
+    evt_dt = _to_utc_dt(ts)
+    if evt_dt is None:
         return None
-    if isinstance(ts, datetime):
-        evt_dt = ts
-    else:
-        txt = str(ts).strip()
-        try:
-            evt_dt = datetime.fromisoformat(txt.replace("Z", "+00:00"))
-        except Exception:
-            return None
-    delta = now_dt - evt_dt
+    delta = _to_utc_dt(now_dt) - evt_dt
     return int(delta.total_seconds() // 60)
 
 
 def _latest_event_for_node(events: list, host: str):
-    def _event_dt(value):
-        if not value:
-            return None
-        try:
-            dt = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
-        except Exception:
-            return None
-        if dt.tzinfo is None:
-            return dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
+    _event_dt = _to_utc_dt
 
     best = None
     for row in events:

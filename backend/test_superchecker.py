@@ -2145,3 +2145,35 @@ def test_current_parse_official_cluster_status_end_to_end(tmp_path):
     assert rows[1].get("STATE") == "replicating"
     findings = run_superchecker({"cluster_overview": {"cluster_status": rows}})
     assert not any(f["checker_id"] == "userDatabaseRedundancy" for f in findings)
+
+
+def test_offline_leaf_with_naive_event_time_does_not_crash_superchecker():
+    report = {
+        "parsed_at": "2026-12-01T00:00:00+00:00",
+        "cluster_overview": {"nodes_detail": [{"state": "OFFLINE", "type": "LEAF", "ip_addr": "10.0.0.1"}]},
+        "events": [{"EVENT_TIME": "2026-11-30 23:00:00", "EVENT_TYPE": "NODE_OFFLINE", "DETAILS": "10.0.0.1"}],
+    }
+    findings = run_superchecker(report)
+    leaf = [f for f in findings if f["checker_id"] == "leavesNotOnline"]
+    assert leaf and "(60 minutes ago)" in leaf[0]["evidence"]
+
+
+def test_backup_history_with_naive_timestamps_emits_freshness_finding():
+    report = {"backup_history": [
+        {"STATUS": "Success", "START_TIMESTAMP": "2020-01-01 10:00:00"},
+        {"STATUS": "Success", "START_TIMESTAMP": "2020-01-02 10:00:00"},
+    ]}
+    findings = [f for f in run_superchecker(report) if f["checker_id"] == "backupHistory"]
+    assert findings and findings[0]["severity"] == "critical"
+    assert "2020-01-02 10:00:00" in findings[0]["evidence"]
+
+
+def test_one_failing_check_does_not_discard_other_findings(monkeypatch):
+    def boom(self):
+        raise RuntimeError("malformed collector")
+
+    monkeypatch.setattr(_CheckerState, "_check_disk_latency", boom)
+    report = {"nodes": [{"hostname": "node1", "metrics": {"memory": {"used_pct": 95, "total_mb": 100000}},
+                         "show_variables": {"maximum_memory": "100000"}}]}
+    findings = run_superchecker(report)
+    assert any(f["checker_id"] == "clusterMemoryUsage" for f in findings)

@@ -2843,5 +2843,36 @@ class TestProcesslistSnapshotCapping(unittest.TestCase):
         )
 
 
+class TestFairLogSample(unittest.TestCase):
+    @staticmethod
+    def _logs(host, count, start_hour=0):
+        return [
+            {"hostname": host, "timestamp": f"2026-01-01 {start_hour + i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}"}
+            for i in range(count)
+        ]
+
+    def test_early_node_is_not_dropped_when_cap_is_exceeded(self):
+        from parsers import _fair_log_sample
+
+        quiet = self._logs("quiet-leaf", 100)
+        noisy = self._logs("noisy-leaf", 10_000, start_hour=5)
+        sample = _fair_log_sample([quiet, noisy], 1_000)
+        hosts = [e["hostname"] for e in sample]
+        self.assertEqual(len(sample), 1_000)
+        self.assertEqual(hosts.count("quiet-leaf"), 100)
+        self.assertEqual(sample[-1], noisy[-1])
+
+    def test_sorts_mixed_timestamp_formats_chronologically(self):
+        from parsers import _fair_log_sample
+
+        entries = [
+            {"timestamp": "2026-01-01T12:00:00+05:30"},
+            {"timestamp": "2026-01-01 07:00:00"},
+            {"timestamp": "2026-01-01T06:00:00Z"},
+        ]
+        ordered = [e["timestamp"] for e in _fair_log_sample([entries], 10)]
+        self.assertEqual(ordered, ["2026-01-01T06:00:00Z", "2026-01-01T12:00:00+05:30", "2026-01-01 07:00:00"])
+
+
 if __name__ == "__main__":
     unittest.main()
