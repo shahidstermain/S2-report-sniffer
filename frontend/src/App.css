@@ -63,8 +63,8 @@
 }
 
 html.dark {
-  --surface-bg: #0B0B12;
-  --surface-card: #14141C;
+  --surface-bg: #050507;
+  --surface-card: #111116;
   --surface-card-hover: #1A1A24;
   --surface-elevated: #1A1A24;
   --text-primary: #F2F2F7;
@@ -218,8 +218,9 @@ code, pre, .font-mono {
 /* ─── Sidebar Navigation ────────────────────────────── */
 .sidebar {
   background: var(--ss-charcoal);
-  color: var(--ss-white);
-  width: clamp(196px, 18vw, 220px);
+  color: #FFFFFF;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+  width: clamp(208px, 18vw, 232px);
   min-height: 100vh;
   flex-shrink: 0;
 }
@@ -236,13 +237,22 @@ code, pre, .font-mono {
   border-left: 3px solid transparent;
 }
 .sidebar-item:hover {
-  color: var(--ss-white);
-  background: var(--ss-dark-gray);
+  color: #FFFFFF;
+  background: rgba(255, 255, 255, 0.06);
 }
+.sidebar-item:focus-visible {
+  outline: 2px solid #D199FF;
+  outline-offset: -2px;
+}
+/* The sidebar is dark in both themes, so the active accent is always Purple 500. */
 .sidebar-item.active {
-  color: var(--ss-white);
-  background: var(--ss-dark-gray);
-  border-left-color: var(--ss-purple);
+  color: #FFFFFF;
+  background: rgba(255, 255, 255, 0.08);
+  border-left-color: #D199FF;
+}
+.sidebar-item svg {
+  width: 16px;
+  height: 16px;
 }
 
 @media (max-width: 1280px) {
