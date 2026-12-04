@@ -538,10 +538,12 @@ from validators import (
     validate_severity_filter,
     validate_node_filter,
     validate_pagination,
+    validate_offset_limit,
     validate_filename,
     validate_trace_id,
     validate_query_trace_selector,
     MAX_PAGE_SIZE,
+    MAX_LOG_SEARCH_WINDOW,
 )
 from monitoring import (
     get_metrics,
@@ -1584,7 +1586,7 @@ async def _parse_report_background(
             "workload_management": parsed.get("workload_management", []),
             "replication_status": parsed.get("replication_status", []),
             "config_health": parsed.get("config_health", {}),
-            "backup_history": parsed.get("backup_history", [])[-50:],
+            "backup_history": _as_row_list(parsed.get("backup_history")),
             "resource_pools": parsed.get("resource_pools", []),
             "database_disk_usage": parsed.get("database_disk_usage", []),
             "partitions": parsed.get("partitions", {}),
@@ -1740,8 +1742,19 @@ async def _parse_report_background(
 
 
 @api_router.get("/reports")
-async def list_reports():
-    rows = await store.list_reports(limit=100)
+async def list_reports(
+    response: Response,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    offset, limit = validate_offset_limit(offset, limit, MAX_PAGE_SIZE)
+    rows = await store.list_reports(limit=limit, offset=offset)
+    count_reports = getattr(store, "count_reports", None)
+    try:
+        total = await count_reports() if count_reports else offset + len(rows)
+    except NotImplementedError:
+        total = offset + len(rows)
+    response.headers["X-Total-Count"] = str(total)
     if isinstance(store, LocalReportStore):
         for row in rows:
             if row.get("status") != "ready":
@@ -2333,6 +2346,17 @@ async def get_report_logs(
     }
 
 
+def _log_search_window(context_lines: int) -> int:
+    """Largest ``offset + max_results`` a log search may buffer.
+
+    Raw search keeps up to that many matches per node, each with
+    ``2 * context_lines`` context lines, so wide context shrinks the window
+    (never below the previous 2,000-match ceiling).
+    """
+    per_match_lines = 2 * max(0, context_lines) + 1
+    return max(2000, min(MAX_LOG_SEARCH_WINDOW, MAX_LOG_SEARCH_WINDOW * 5 // per_match_lines))
+
+
 @api_router.get(
     "/reports/{report_id}/logs/search",
     response_model=LogSearchResponse,
@@ -2351,12 +2375,28 @@ async def search_report_logs_raw(
     start: datetime | None = Query(None),
     end: datetime | None = Query(None),
     context_lines: int = Query(2, ge=0, le=20),
+    offset: int = Query(0, ge=0),
 ):
     """
     Ripgrep-style search across ALL parsed tracelogs.
     Searches across all nodes' logs with keyword/regex, severity filter, and context.
+
+    Pages through matches with ``offset``/``max_results``. The scan buffers at
+    most ``offset + max_results`` matches, capped at ``MAX_LOG_SEARCH_WINDOW``;
+    ``total`` always reports the full match count.
     """
     start_time = time.time()
+
+    max_window = _log_search_window(context_lines)
+    if offset >= max_window:
+        raise HTTPException(400, {
+            "error": "offset_out_of_range",
+            "message": f"offset must be less than {max_window}; narrow the search instead",
+            "max_window": max_window,
+        })
+    requested_limit = max_results
+    page_size = min(max_results, max_window - offset)
+    window = offset + page_size
 
     start = _parse_api_timestamp(start)
     end = _parse_api_timestamp(end)
@@ -2393,7 +2433,7 @@ async def search_report_logs_raw(
                     extracted_root, keyword,
                     regex=regex, severity=severity,
                     case_sensitive=case_sensitive,
-                    max_results=max_results,
+                    max_results=window,
                     context_lines=context_lines,
                     node_filter=node,
                     start_time=start,
@@ -2402,13 +2442,15 @@ async def search_report_logs_raw(
             )
         except re.error:
             raise HTTPException(400, {"error": "invalid_regex", "message": "Invalid regex pattern"})
+        raw_total = raw.get("total", 0)
+        page = (raw.get("matches") or [])[offset:offset + page_size]
         duration_ms = (time.time() - start_time) * 1000
         perf.record_request("/reports/{id}/logs/search", duration_ms, 200)
         return {
-            "matches": raw.get("matches", []),
-            "total": raw.get("total", 0),
+            "matches": page,
+            "total": raw_total,
             "nodes_searched": raw.get("nodes_searched", 0),
-            "truncated": raw.get("truncated", False),
+            "truncated": raw_total > offset + len(page),
             "search_mode": "raw",
             "search_params": {
                 "keyword": keyword,
@@ -2416,6 +2458,9 @@ async def search_report_logs_raw(
                 "severity": severity,
                 "case_sensitive": case_sensitive,
             },
+            "offset": offset,
+            "limit": requested_limit,
+            "max_window": max_window,
         }
 
     # Fallback: parsed-log storage search (no context windows).
@@ -2434,7 +2479,7 @@ async def search_report_logs_raw(
             case_sensitive=case_sensitive,
             severities=sev_list,
             node_prefix=node,
-            limit=max_results,
+            limit=window,
             start_time=start,
             end_time=end,
         )
@@ -2442,11 +2487,13 @@ async def search_report_logs_raw(
         if str(exc) == "invalid_regex":
             raise HTTPException(400, {"error": "invalid_regex", "message": "Invalid regex pattern"})
         raise
-
     # nodes_searched = distinct nodes that actually contributed matches, not the
     # total cluster node count.
     nodes_with_matches = {m.get("hostname") for m in matches if m.get("hostname")}
     nodes_searched = len(nodes_with_matches)
+
+    matches = matches[offset:offset + page_size]
+    truncated = total > offset + len(matches)
 
     duration_ms = (time.time() - start_time) * 1000
     perf.record_request("/reports/{id}/logs/search", duration_ms, 200)
@@ -2463,6 +2510,9 @@ async def search_report_logs_raw(
             "severity": severity,
             "case_sensitive": case_sensitive,
         },
+        "offset": offset,
+        "limit": requested_limit,
+        "max_window": max_window,
     }
 
 
@@ -2975,6 +3025,7 @@ app.add_middleware(
     allow_origins=_get_cors_origins(),
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Total-Count"],
 )
 app.add_middleware(_RateLimitMiddleware)
 app.add_middleware(_SecurityHeadersMiddleware)

@@ -75,6 +75,9 @@ class LogSearchResponse(CompatibleModel):
     truncated: bool
     search_mode: Literal["raw", "parsed"]
     search_params: LogSearchParams
+    offset: int | None = Field(default=None, ge=0)
+    limit: int | None = Field(default=None, ge=1)
+    max_window: int | None = Field(default=None, ge=1)
 
 
 class LocalAiRequest(BaseModel):

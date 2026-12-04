@@ -15,8 +15,8 @@ class FakeStore:
         self.updates = []
         self.finished_jobs = []
 
-    async def list_reports(self, limit=100):
-        return self.rows[:limit]
+    async def list_reports(self, limit=100, offset=0):
+        return self.rows[offset:offset + limit]
 
     async def list_reports_by_status(self, status):
         return [row for row in self.rows if row.get("status") == status]
