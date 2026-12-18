@@ -417,7 +417,7 @@ def write_memory_fixture(report: Path, layout: str) -> Path:
 
 PS_HEADER = "USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND\n"
 MAX_MEMORY_DEPLOYMENTS = (
-    "self_managed", "self_managed_docker", "kubernetes", "helios_hostname", "helios_kube", "docker", "none",
+    "self_managed", "self_managed_docker", "self_managed_kubelet", "kubernetes", "helios_hostname", "helios_kube", "docker", "none",
 )
 
 
@@ -427,7 +427,8 @@ def write_max_memory_fixture(report: Path, *, deployment: str) -> Path:
     ``leaf-1`` (95,000 MB) exceeds the self-managed ceiling; ``leaf-2`` is
     60,000 MB so consistentMaxMemory always fires. ``deployment`` picks the
     evidence written: ``self_managed`` (index.json from ``sdb-report collect``),
-    ``self_managed_docker`` (that plus dockerd in ps), ``kubernetes``
+    ``self_managed_docker`` (that plus dockerd in ps), ``self_managed_kubelet``
+    (that plus kubelet in ps), ``kubernetes``
     (kube-metadata), ``helios_hostname``, ``helios_kube`` (both), ``docker``
     (dockerd in ps), or ``none``.
     """
@@ -437,7 +438,7 @@ def write_max_memory_fixture(report: Path, *, deployment: str) -> Path:
     if deployment in ("kubernetes", "helios_kube"):
         (report / "kube-metadata").mkdir()
         (report / "kube-metadata" / "showPods.json").write_text("{}")
-    if deployment in ("self_managed", "self_managed_docker"):
+    if deployment in ("self_managed", "self_managed_docker", "self_managed_kubelet"):
         (report / "index.json").write_text(json.dumps({
             "hosts": {}, "generatedBy": "collect --host leaf-1 --host leaf-2",
         }))
@@ -452,6 +453,10 @@ def write_max_memory_fixture(report: Path, *, deployment: str) -> Path:
         if deployment in ("docker", "self_managed_docker"):
             (node / "ps_stdout").write_text(
                 PS_HEADER + "root 1 0.0 0.1 100 100 ? Ssl 10:00 0:01 /usr/bin/dockerd -H fd://\n"
+            )
+        if deployment == "self_managed_kubelet":
+            (node / "ps_stdout").write_text(
+                PS_HEADER + "root 1 0.0 0.1 100 100 ? Ssl 10:00 0:01 /usr/bin/kubelet --config=/etc/k.yaml\n"
             )
     return report
 
@@ -687,6 +692,15 @@ class TestDeploymentMemoryCeiling(unittest.TestCase):
         self.assertEqual("assessed", parsed["memory_ceiling_assessment"]["status"])
         emitted = {f["checker_id"] for f in parsed["recommendations"]}
         self.assertIn("maxMemorySettings", emitted)
+
+    def test_collect_evidenced_kubernetes_worker_leaves_the_ceiling_unassessed(self):
+        parsed = self._parse("self_managed_kubelet")
+        self.assertEqual("Kubernetes Operator", parsed["deployment_method"])
+        self.assertEqual(["process:kubelet"], parsed["deployment_signals"])
+        self.assertEqual("not_assessed", parsed["memory_ceiling_assessment"]["status"])
+        emitted = {f["checker_id"] for f in parsed["recommendations"]}
+        self.assertNotIn("maxMemorySettings", emitted)
+        self.assertIn("consistentMaxMemory", emitted)
 
     def test_helios_hostname_with_kube_metadata_keeps_both_signals(self):
         parsed = self._parse("helios_kube")

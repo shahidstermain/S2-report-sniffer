@@ -2446,30 +2446,30 @@ def infer_deployment_method(
             signals.append("hostname:helios")
             break
 
+    def process_commands():
+        for node in nodes or []:
+            procs = (node.get("ps") or (node.get("metrics", {}) or {}).get("ps") or [])
+            for proc in procs:
+                yield str(proc.get("cmd", "")).lower()
+
+    # kubelet means the host is a Kubernetes worker, whose memory limit is a
+    # pod limit, even when Toolbox also collected it.
+    if method is None and any("kubelet" in cmd or "kube-proxy" in cmd for cmd in process_commands()):
+        method = "Kubernetes Operator"
+        confidence = "high"
+        signals.append("process:kubelet")
+
     # Toolbox over SSH manages memsqld on the host, so a host that also runs a
-    # container daemon is still self-managed.
+    # Docker daemon is still self-managed.
     if method is None and command == "collect":
         method = SELF_MANAGED_DEPLOYMENT
         confidence = "medium"
         signals.append("sdb-report:collect")
 
-    if method is None:
-        for node in nodes or []:
-            procs = (node.get("ps") or (node.get("metrics", {}) or {}).get("ps") or [])
-            for proc in procs:
-                cmd = str(proc.get("cmd", "")).lower()
-                if "kubelet" in cmd or "kube-proxy" in cmd:
-                    method = "Kubernetes Operator"
-                    confidence = "high"
-                    signals.append("process:kubelet")
-                    break
-                if "dockerd" in cmd or "containerd" in cmd:
-                    method = "Docker Dev Image"
-                    confidence = "medium"
-                    signals.append("process:docker")
-                    break
-            if method is not None:
-                break
+    if method is None and any("dockerd" in cmd or "containerd" in cmd for cmd in process_commands()):
+        method = "Docker Dev Image"
+        confidence = "medium"
+        signals.append("process:docker")
 
     uniq_signals = []
     seen = set()

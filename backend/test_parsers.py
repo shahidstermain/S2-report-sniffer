@@ -37,6 +37,7 @@ from parsers import (
     parse_report_directory,
     host_ram_is_memory_capacity,
     infer_deployment_method,
+    memory_ceiling_assessment,
     parse_rebalance_status,
     extract_log_timeframe,
     summarize_backup_history,
@@ -997,13 +998,32 @@ class TestDeploymentInference(unittest.TestCase):
         res = self._with_index("collect-local --output-dir /tmp/x")
         self.assertEqual("Unknown", res["method"])
 
-    def test_sdb_report_collect_outranks_container_daemons(self):
-        for daemon in ("/usr/bin/dockerd -H fd://", "/usr/bin/containerd", "/usr/bin/kubelet"):
+    def test_sdb_report_collect_outranks_docker_daemons(self):
+        for daemon in ("/usr/bin/dockerd -H fd://", "/usr/bin/containerd"):
             with self.subTest(daemon=daemon):
                 nodes = [{"hostname": "node-1", "metrics": {"ps": [{"cmd": daemon}]}, "config": {}}]
                 res = self._with_index("collect --host node-1", nodes=nodes)
                 self.assertEqual("Linux (sdb-deploy)", res["method"])
                 self.assertEqual(["sdb-report:collect"], res["signals"])
+
+    def test_kubelet_in_ps_outranks_sdb_report_collect(self):
+        for daemon in ("/usr/bin/kubelet --config=/etc/k.yaml", "/usr/local/bin/kube-proxy"):
+            with self.subTest(daemon=daemon):
+                nodes = [{"hostname": "node-1", "metrics": {"ps": [{"cmd": daemon}]}, "config": {}}]
+                res = self._with_index("collect --host node-1", nodes=nodes)
+                self.assertEqual("Kubernetes Operator", res["method"])
+                self.assertEqual("high", res["confidence"])
+                self.assertEqual(["process:kubelet"], res["signals"])
+                self.assertEqual("not_assessed", memory_ceiling_assessment(res["method"])["status"])
+
+    def test_kubelet_and_docker_on_different_nodes_resolve_to_kubernetes(self):
+        nodes = [
+            {"hostname": "node-1", "metrics": {"ps": [{"cmd": "/usr/bin/dockerd"}]}, "config": {}},
+            {"hostname": "node-2", "metrics": {"ps": [{"cmd": "/usr/bin/kubelet"}]}, "config": {}},
+        ]
+        self.assertEqual("Kubernetes Operator", infer_deployment_method(nodes, {})["method"])
+        res = self._with_index("collect --host node-1", nodes=nodes)
+        self.assertEqual("Kubernetes Operator", res["method"])
 
     def test_docker_without_collect_evidence_stays_docker(self):
         nodes = [{"hostname": "node-1", "metrics": {"ps": [{"cmd": "/usr/bin/dockerd"}]}, "config": {}}]
