@@ -268,6 +268,18 @@ def _swap_disabled_without_free(finding: dict, saved: "_SavedHosts") -> bool:
     return bool(hosts) and all(saved.lacks_free_swap(h) for h in hosts)
 
 
+_COMMITTED_EVIDENCE = re.compile(r"^commit=(?P<pct>[\d.]+)% vm\.overcommit_memory=2$")
+
+
+def _committed_escalated_by_mode(finding: dict, _saved: "_SavedHosts") -> bool:
+    match = _COMMITTED_EVIDENCE.match(str(finding.get("evidence") or "").strip())
+    return (
+        bool(match)
+        and str(finding.get("severity") or "").lower() == "critical"
+        and float(match["pct"]) <= 90
+    )
+
+
 class _SavedHosts:
     """Saved per-node evidence used to recognise findings built from absent data."""
 
@@ -313,6 +325,13 @@ _HOST_CHECK_RULES = (
         "this saved finding measured kernel.sched_rt_runtime_us, which is not the "
         "nice limit; the documented setting is `memsql - nice -10` in "
         f"/etc/security/limits.conf. {_NOT_RECOMPUTED}",
+    ),
+    (
+        "memoryCommitted",
+        _committed_escalated_by_mode,
+        "this saved finding was raised to critical because vm.overcommit_memory=2; "
+        "the Toolbox memoryCommitted bands put 70-90% committed memory at caution. "
+        f"{_NOT_RECOMPUTED}",
     ),
 )
 

@@ -136,8 +136,10 @@ GROUNDING: dict[str, dict] = {
     ),
     "vmOvercommit": _g(
         DOCUMENTED, SYSREQ,
-        "vm.overcommit_memory should be 0; =1 is not recommended "
-        "(Toolbox 'vmOvercommit').",
+        "vm.overcommit_memory should be 0; 2 with vm.overcommit_ratio=99 is "
+        "caution and 1 is not recommended. vm.overcommit_ratio is ignored "
+        "unless the mode is 2. Sniffer flags only mode 1 (Toolbox "
+        "'vmOvercommit').",
     ),
     "vmSwappiness": _g(
         DOCUMENTED, SYSREQ,

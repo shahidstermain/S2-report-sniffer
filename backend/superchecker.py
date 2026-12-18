@@ -1470,20 +1470,18 @@ class _CheckerState:
                     tags={"memory", "performance"},
                 )
             commit_pct = _to_float((node.get("metrics", {}).get("memory_committed") or {}).get("commit_pct"))
-            overcommit = _to_float((node.get("os_checks", {}).get("sysctl", {}).get("vm.overcommit_memory") or {}).get("numeric"))
+            overcommit = (node.get("os_checks", {}).get("sysctl", {}).get("vm.overcommit_memory") or {}).get("value")
             # Toolbox memoryCommitted: <30% recommended, 70-90% caution, >90% not recommended.
             if commit_pct >= 70:
-                if commit_pct > 90 or int(overcommit) == 2:
-                    sev = "critical"
-                else:
-                    sev = "warning"
+                sev = "critical" if commit_pct > 90 else "warning"
+                overcommit = str(overcommit).strip() if overcommit is not None else "unknown"
                 self._add(
                     checker_id="memoryCommitted",
                     severity=sev,
                     category="Memory",
                     title=f"Committed memory high on {host} ({commit_pct:.0f}%)",
                     description="Elevated committed memory increases allocation-failure and OOM risk.",
-                    evidence=f"commit={commit_pct:.1f}% vm.overcommit_memory={int(overcommit)}",
+                    evidence=f"commit={commit_pct:.1f}% vm.overcommit_memory={overcommit or 'unknown'}",
                     remediation="Reduce memory commitments and set vm.overcommit policy to recommended values.",
                     confidence=0.81,
                     nodes=[host],

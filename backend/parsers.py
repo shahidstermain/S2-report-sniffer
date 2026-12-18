@@ -1934,8 +1934,10 @@ def parse_sysctl_checks(node_path: str) -> dict:
         "net.core.somaxconn": {"min": 1024, "severity": "warning"},
         "net.core.wmem_max": {"min": 8388608, "severity": "warning"},
         "net.core.rmem_max": {"min": 8388608, "severity": "warning"},
-        "vm.overcommit_memory": {"min": 0, "max": 0, "severity": "warning"},
-        "vm.overcommit_ratio": {"min": 90, "max": 90, "severity": "warning"},
+        # Both judged together in _assess_overcommit(): 0 recommended, 2 with
+        # ratio 99 is caution, 1 is not recommended; the ratio only applies in mode 2.
+        "vm.overcommit_memory": {},
+        "vm.overcommit_ratio": {},
         # The documented floor depends on host RAM; see assess_min_free_kbytes().
         "vm.min_free_kbytes": {},
         "kernel.sched_rt_runtime_us": {"min": 950000, "severity": "warning"},
@@ -1958,7 +1960,24 @@ def parse_sysctl_checks(node_path: str) -> dict:
                     if "max" in rules and safe_int(val) > rules["max"]:
                         checks[param]["status"] = "warn"
                         checks[param]["severity"] = rules["severity"]
+    _assess_overcommit(checks)
     return checks
+
+
+def _assess_overcommit(checks: dict) -> None:
+    mode_entry = checks.get("vm.overcommit_memory")
+    mode = str(mode_entry["value"]).strip() if mode_entry else None
+    if mode_entry and mode in ("1", "2"):
+        mode_entry["status"] = "fail" if mode == "1" else "warn"
+        mode_entry["severity"] = "warning"
+    elif mode_entry and mode == "0":
+        mode_entry["status"] = "pass"
+    ratio_entry = checks.get("vm.overcommit_ratio")
+    if ratio_entry and mode == "2":
+        ok = str(ratio_entry["value"]).strip() == "99"
+        ratio_entry["status"] = "pass" if ok else "warn"
+        if not ok:
+            ratio_entry["severity"] = "warning"
 
 
 MIN_FREE_KBYTES_CAP = 4 * 1024 * 1024

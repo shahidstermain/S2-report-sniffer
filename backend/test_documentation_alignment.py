@@ -518,6 +518,33 @@ class HostCheckAlignmentTests(unittest.TestCase):
         self.assertIn("30", criterion)
         self.assertIn("unassessed", criterion)
 
+    def _committed_findings(self, commit_pct, sysctl):
+        node = {
+            "hostname": "leaf-1",
+            "metrics": {"memory_committed": {"commit_pct": commit_pct}},
+            "os_checks": {"sysctl": sysctl},
+        }
+        return [
+            f for f in _findings_for({"nodes": [node]}, "_check_swap_faults_committed_memory")
+            if f["checker_id"] == "memoryCommitted"
+        ]
+
+    def test_committed_memory_severity_follows_toolbox_bands_not_overcommit_mode(self):
+        mode_2 = {"vm.overcommit_memory": {"value": "2", "numeric": 2}}
+        caution = self._committed_findings(80.0, mode_2)
+        self.assertEqual(["warning"], [f["severity"] for f in caution])
+        self.assertIn("vm.overcommit_memory=2", caution[0]["evidence"])
+        self.assertEqual(["critical"], [f["severity"] for f in self._committed_findings(95.0, mode_2)])
+
+    def test_committed_memory_does_not_invent_an_overcommit_mode(self):
+        findings = self._committed_findings(80.0, {})
+        self.assertIn("vm.overcommit_memory=unknown", findings[0]["evidence"])
+
+    def test_overcommit_grounding_scopes_ratio_to_mode_two(self):
+        criterion = get_grounding("vmOvercommit")["criterion"]
+        self.assertIn("overcommit_ratio=99", criterion)
+        self.assertIn("only mode 1", criterion)
+
     def test_thp_grounding_separates_recommendation_from_toolbox_criterion(self):
         criterion = get_grounding("transparentHugepage")["criterion"]
         self.assertIn("[never] or [madvise]", criterion)

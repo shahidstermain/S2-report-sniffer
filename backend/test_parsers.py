@@ -690,6 +690,20 @@ class TestBuildConfigHealth(unittest.TestCase):
                 f.write(text)
             return parse_sysctl_checks(tmp)
 
+    def test_overcommit_statuses_follow_the_documented_modes(self):
+        def statuses(text):
+            checks = self._parse_sysctl(text)
+            return tuple(
+                (checks.get(k) or {}).get("status")
+                for k in ("vm.overcommit_memory", "vm.overcommit_ratio")
+            )
+
+        self.assertEqual(("pass", "not_assessed"), statuses("vm.overcommit_memory = 0\nvm.overcommit_ratio = 50\n"))
+        self.assertEqual(("fail", "not_assessed"), statuses("vm.overcommit_memory = 1\nvm.overcommit_ratio = 50\n"))
+        self.assertEqual(("warn", "warn"), statuses("vm.overcommit_memory = 2\nvm.overcommit_ratio = 50\n"))
+        self.assertEqual(("warn", "pass"), statuses("vm.overcommit_memory = 2\nvm.overcommit_ratio = 99\n"))
+        self.assertEqual((None, "not_assessed"), statuses("vm.overcommit_ratio = 99\n"))
+
     def test_min_free_kbytes_floor_is_one_percent_of_ram_capped_at_4_gb(self):
         self.assertEqual(83886, min_free_kbytes_floor(8192))
         self.assertEqual(4194304, min_free_kbytes_floor(524288))

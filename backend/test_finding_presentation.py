@@ -547,6 +547,23 @@ class ProjectHostCheckFindingsTests(unittest.TestCase):
         payload = _host_payload(legacy, current)
         self._assert_labelled_without_rescoring(payload, {1}, "memsql - nice -10")
 
+    def test_saved_committed_memory_escalated_by_overcommit_mode_is_labelled(self):
+        def committed(finding_id, severity, evidence):
+            return _host_finding(
+                finding_id, "memoryCommitted", severity,
+                "Committed memory high on leaf-1 (80%)",
+                "Elevated committed memory increases allocation-failure and OOM risk.",
+                evidence,
+                "Reduce memory commitments and set vm.overcommit policy to recommended values.",
+            )
+
+        payload = _host_payload(
+            committed(1, "critical", "commit=80.0% vm.overcommit_memory=2"),
+            committed(2, "critical", "commit=95.0% vm.overcommit_memory=2"),
+            committed(3, "warning", "commit=80.0% vm.overcommit_memory=0"),
+        )
+        self._assert_labelled_without_rescoring(payload, {1}, "70-90%")
+
 
 if __name__ == "__main__":
     unittest.main()
