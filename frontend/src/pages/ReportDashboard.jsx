@@ -497,7 +497,13 @@ export default function ReportDashboard() {
             )}
           </div>
         )}
-        {activeTab === "config" && <ConfigHealth reportId={reportId} />}
+        {activeTab === "config" && (
+          <ConfigHealth
+            reportId={reportId}
+            memoryCeilingAssessment={overview?.memory_ceiling_assessment}
+            swapAssessment={overview?.swap_assessment}
+          />
+        )}
         {activeTab === "recommendations" && (
           <Recommendations reportId={reportId} onNavigateTab={handleInvestigationNavigate} />
         )}
