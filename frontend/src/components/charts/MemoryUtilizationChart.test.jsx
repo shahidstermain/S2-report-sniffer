@@ -91,6 +91,30 @@ describe("MemoryUtilizationChart edge cases", () => {
     expect(hotRecount).toBe(1);
   });
 
+  it("keeps the bare host label when the host is unique", () => {
+    const rows = normalizeMemoryChartRows({
+      per_node: {
+        "leaf-1:3306": { engine_used_pct: 42, os_used_pct: 55 },
+        "leaf-2:3306": { engine_used_pct: 10, os_used_pct: 20 },
+      },
+    });
+    expect(rows.map((r) => r.label)).toEqual(["leaf-1", "leaf-2"]);
+  });
+
+  it("adds the port to labels only for hosts shared by colocated nodes", () => {
+    const rows = normalizeMemoryChartRows({
+      per_node: {
+        "host-a:3306": { engine_used_pct: 42, os_used_pct: 55 },
+        "host-a:3307": { engine_used_pct: 10, os_used_pct: 20 },
+        "host-b:3306": { engine_used_pct: 30, os_used_pct: 40 },
+      },
+    });
+    expect(rows.map((r) => r.label)).toEqual(["host-a:3306", "host-a:3307", "host-b"]);
+    expect(new Set(rows.map((r) => r.label)).size).toBe(rows.length);
+    // Tooltip reads the full key from hostname.
+    expect(rows.map((r) => r.hostname)).toEqual(["host-a:3306", "host-a:3307", "host-b:3306"]);
+  });
+
   it("handles undefined memoryUtilization prop", () => {
     render(<MemoryUtilizationChart memoryUtilization={undefined} />);
     expect(screen.getByText(/No per-node memory metrics are available in this Cluster Report/)).toBeInTheDocument();

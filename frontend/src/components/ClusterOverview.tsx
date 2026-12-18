@@ -177,7 +177,11 @@ export default function ClusterOverview({ reportId, overview }: ClusterOverviewP
       <ReplicationLagPanel replicationLagPatterns={overview.replication_lag_patterns} />
 
       {/* Phase 3.6: Memory Utilization */}
-      <MemoryUtilizationPanel memoryUtilization={overview.memory_utilization} />
+      <MemoryUtilizationPanel
+        memoryUtilization={overview.memory_utilization}
+        memoryCeilingAssessment={overview.memory_ceiling_assessment}
+        swapAssessment={overview.swap_assessment}
+      />
 
       {/* Phase 3.6: Long-Running Transactions & Lock Contention */}
       <LongRunningTransactionsPanel reportId={reportId} longRunningTransactions={overview.long_running_transactions} />

@@ -58,8 +58,31 @@ export interface LogSearchResponse {
   };
 }
 
+/** Whether maximum_memory was compared with host RAM; mirrors parsers.memory_ceiling_assessment(). */
+export interface MemoryCeilingAssessment {
+  status: "assessed" | "not_assessed";
+  deployment_method?: string | null;
+  reason?: string | null;
+}
+
+/** Whether total swap was compared with the swapEnabled criterion; mirrors parsers.swap_assessment(). */
+export type SwapAssessment = MemoryCeilingAssessment;
+
+/** Additive fields on recommendation, triage, and finding rows for stored advice that was relabeled on read. */
+export interface HistoricalAdviceFields {
+  historical_advice?: boolean;
+  historical_note?: string | null;
+}
+
 export interface ReportOverview {
   id?: string;
+  deployment_method?: string | null;
+  deployment_confidence?: string | null;
+  deployment_signals?: string | null;
+  /** null for reports saved before the assessment existed. */
+  memory_ceiling_assessment?: MemoryCeilingAssessment | null;
+  /** null for reports saved before the assessment existed. */
+  swap_assessment?: SwapAssessment | null;
   health_score?: number | string | null;
   health_grade?: string | null;
   cluster_risk_score?: number | null;

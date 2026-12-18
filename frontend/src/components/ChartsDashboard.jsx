@@ -89,7 +89,12 @@ export default function ChartsDashboard() {
         <DatabaseDiskChart databaseDiskUsage={databaseDiskUsage} />
       </div>
 
-      <MemoryUtilizationChart memoryUtilization={memoryUtilization} nodeCount={overview.node_count} />
+      <MemoryUtilizationChart
+        memoryUtilization={memoryUtilization}
+        nodeCount={overview.node_count}
+        memoryCeilingAssessment={overview.memory_ceiling_assessment}
+        swapAssessment={overview.swap_assessment}
+      />
     </div>
   );
 }

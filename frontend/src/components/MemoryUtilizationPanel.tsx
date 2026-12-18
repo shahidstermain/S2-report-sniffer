@@ -2,7 +2,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { formatMegabytes } from "@/lib/utils-sdb";
+import type { MemoryCeilingAssessment, SwapAssessment } from "@/types/api";
 import InfoHint from "./InfoHint";
+import AssessmentNotes, { notAssessedText } from "./AssessmentNote";
 
 /**
  * Per-node Memory Utilization Panel
@@ -40,6 +42,9 @@ interface MemoryUtilizationPanelProps {
       highest_utilization_pct: number;
     };
   };
+  /** Backend assessment; null for older saved reports. */
+  memoryCeilingAssessment?: MemoryCeilingAssessment | null;
+  swapAssessment?: SwapAssessment | null;
 }
 
 const STATUS_COLORS: Record<string, string> = {
@@ -48,9 +53,25 @@ const STATUS_COLORS: Record<string, string> = {
   critical: "#F44336",
 };
 
-export default function MemoryUtilizationPanel({ memoryUtilization }: MemoryUtilizationPanelProps) {
+export default function MemoryUtilizationPanel({
+  memoryUtilization,
+  memoryCeilingAssessment,
+  swapAssessment,
+}: MemoryUtilizationPanelProps) {
+  const notAssessed = notAssessedText(memoryCeilingAssessment) || notAssessedText(swapAssessment);
+  const standaloneNote = notAssessed ? (
+    <Card className="shadow-sm">
+      <CardHeader className="border-b py-3">
+        <CardTitle className="text-sm font-bold tracking-tight">Memory Utilization</CardTitle>
+      </CardHeader>
+      <CardContent className="py-3">
+        <AssessmentNotes memoryCeilingAssessment={memoryCeilingAssessment} swapAssessment={swapAssessment} />
+      </CardContent>
+    </Card>
+  ) : null;
+
   if (!memoryUtilization?.per_node || Object.keys(memoryUtilization.per_node).length === 0) {
-    return null;
+    return standaloneNote;
   }
 
   const summary = memoryUtilization.cluster_summary;
@@ -61,7 +82,7 @@ export default function MemoryUtilizationPanel({ memoryUtilization }: MemoryUtil
   const hasIssues = (summary?.nodes_over_80pct ?? 0) > 0 || (summary?.nodes_over_90pct ?? 0) > 0 ||
     nodeEntries.some(([, d]) => d.swap_used_pct != null && d.swap_used_pct > 25);
 
-  if (!hasIssues) return null;
+  if (!hasIssues) return standaloneNote;
 
   return (
     <Card className="shadow-sm">
@@ -91,6 +112,11 @@ export default function MemoryUtilizationPanel({ memoryUtilization }: MemoryUtil
         </div>
       </CardHeader>
       <CardContent className="p-0">
+        {notAssessed ? (
+          <div className="border-b px-4 py-3">
+            <AssessmentNotes memoryCeilingAssessment={memoryCeilingAssessment} swapAssessment={swapAssessment} />
+          </div>
+        ) : null}
         <div className="divide-y divide-border">
           {nodeEntries.map(([hostname, data]) => (
             <div key={hostname} className="px-4 py-3">
