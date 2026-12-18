@@ -1624,6 +1624,7 @@ async def _parse_report_background(
             "long_running_transactions": parsed.get("long_running_transactions", {}),
             "extended_diagnostics": parsed.get("extended_diagnostics", {}),
             "collector_availability": parsed.get("collector_availability", {}),
+            "collector_coverage": parsed.get("collector_coverage") or {},
             "version_history": parsed.get("version_history", []),
             "availability_groups": parsed.get("availability_groups", []),
             "users": parsed.get("users", []),

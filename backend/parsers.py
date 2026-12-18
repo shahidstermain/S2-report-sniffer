@@ -32,6 +32,15 @@ from archive_security import (
 )
 from grounding import SDBCHECK as SDB_REPORT_CHECK_URL
 from grounding import SYSREQ as SYSTEM_REQUIREMENTS_URL
+from report_coverage import (
+    ABSENT,
+    AVAILABLE,
+    CAPTURED_EMPTY,
+    UNREADABLE,
+    UNSUPPORTED,
+    best_status,
+    build_collector_coverage,
+)
 from storage_retention import max_timeline_rows
 
 logger = logging.getLogger(__name__)
@@ -634,6 +643,29 @@ def _extract_rows_from_json_data(data) -> list:
     return []
 
 
+def _json_has_rows_list(data) -> bool:
+    """True when decoded collector JSON carries a ``rows`` list where row extraction looks."""
+    if isinstance(data, list):
+        return any(
+            isinstance(item, dict) and (
+                isinstance(item.get("rows"), list)
+                or any(isinstance(v, dict) and isinstance(v.get("rows"), list) for v in item.values())
+            )
+            for item in data
+        )
+    if isinstance(data, dict):
+        if isinstance(data.get("rows"), list):
+            return True
+        for val in data.values():
+            if not isinstance(val, dict):
+                continue
+            if isinstance(val.get("rows"), list):
+                return True
+            if any(isinstance(sub, dict) and isinstance(sub.get("rows"), list) for sub in val.values()):
+                return True
+    return False
+
+
 def _as_row_list(value) -> list:
     """Coerce persisted table payloads to a list (handles legacy ``{rows: [...]}`` wrappers)."""
     if not value:
@@ -1181,6 +1213,14 @@ def parse_sparse_report_file(file_path: str, report_name: str | None = None, log
             result["cluster_overview"]["version"] = version
 
     result["log_count"] = len(result["logs"])
+    # A single file carries no node directories, so every cluster collector is absent.
+    coverage = build_collector_coverage([])
+    if suffix in {".log", ".txt"}:
+        if result["logs"]:
+            coverage["tracelogs"]["status"] = AVAILABLE
+        else:
+            coverage["tracelogs"]["status"] = CAPTURED_EMPTY if path.stat().st_size == 0 else UNREADABLE
+    result["collector_coverage"] = coverage
     result["recommendations"], result["incident_clusters"] = generate_recommendations_with_clusters(result)
     from product_features import build_capabilities
     result["capabilities"] = build_capabilities(result)
@@ -1524,6 +1564,9 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
     result["deployment_signals"] = deployment.get("signals")
     result["memory_ceiling_assessment"] = memory_ceiling_assessment(result["deployment_method"])
     result["swap_assessment"] = swap_assessment(result["deployment_method"])
+    result["collector_coverage"] = build_collector_coverage(
+        [node.get("collector_status") for node in result["nodes"]]
+    )
 
     # Generate recommendations (with incident clusters)
     result["recommendations"], result["incident_clusters"] = generate_recommendations_with_clusters(result)
@@ -1541,6 +1584,7 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
     for node in result["nodes"]:
         node.pop("_node_path", None)
         node.pop("disk_du_buckets", None)
+        node.pop("collector_status", None)
         for key in ["trace_logs", "mv_nodes", "cluster_topology", "cluster_status",
                      "databases_extended", "mv_queries", "mv_events", "pipelines_data",
                      "blocked_queries", "workload_management", "replication_status",
@@ -1732,6 +1776,7 @@ def parse_node_directory(
         spool_limit=spool_limit,
         spool_stats=spool_stats,
     )
+    node["collector_status"] = node_collector_statuses(node_path, node)
 
     return node
 
@@ -2725,6 +2770,90 @@ def _default_sdb_json_row_cap(filename: str) -> int:
         "informationSchemaColumnarSegments.json": MAX_COLUMNAR_SEGMENTS_ROWS,
     }
     return caps.get(filename, MAX_RESOURCE_POOLS_ROWS)
+
+
+def json_collector_status(node_path: str, filename: str, has_rows: bool) -> str:
+    """Coverage status of one JSON collector file on a node.
+
+    Rows already parsed mean ``available`` without re-reading. Otherwise the file
+    is decoded once more; only an explicit empty ``rows`` list counts as
+    ``captured_empty``, so error or unknown shapes are ``unreadable``.
+    """
+    if has_rows:
+        return AVAILABLE
+    fpath = os.path.join(node_path, filename)
+    if not os.path.isfile(fpath):
+        return ABSENT
+    if not path_is_within_root(fpath, node_path):
+        return UNREADABLE
+    try:
+        if os.path.getsize(fpath) > _json_file_size_limit(filename):
+            return UNREADABLE
+        with open(fpath) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return UNREADABLE
+    return CAPTURED_EMPTY if _json_has_rows_list(data) else UNREADABLE
+
+
+def tracelog_collector_status(node_path: str, entries: list) -> str:
+    """Coverage status of a node's ``memsqlTracelogs`` directory."""
+    if entries:
+        return AVAILABLE
+    logs_dir = os.path.join(node_path, "memsqlTracelogs")
+    if not os.path.isdir(logs_dir) or not path_is_within_root(logs_dir, node_path):
+        return ABSENT
+    files = [
+        os.path.join(logs_dir, name)
+        for name in os.listdir(logs_dir)
+        if _is_tracelog_file(name) and os.path.isfile(os.path.join(logs_dir, name))
+    ]
+    if not files:
+        return CAPTURED_EMPTY
+    if all(path.lower().endswith((".zst", ".lz4")) for path in files):
+        return UNSUPPORTED
+    try:
+        if all(os.path.getsize(path) == 0 for path in files):
+            return CAPTURED_EMPTY
+    except OSError:
+        return UNREADABLE
+    return UNREADABLE
+
+
+def text_collector_status(node_path: str, collector_name: str, parsed) -> str:
+    """Coverage status of a host command collector such as ``free`` or ``df``."""
+    if parsed:
+        return AVAILABLE
+    if read_stdout(node_path, collector_name):
+        return UNREADABLE
+    candidates = (
+        os.path.join(node_path, collector_name),
+        os.path.join(node_path, f"{collector_name}_stdout"),
+        os.path.join(node_path, f"{collector_name}.stdout"),
+    )
+    return UNREADABLE if any(os.path.exists(path) for path in candidates) else ABSENT
+
+
+def node_collector_statuses(node_path: str, node: dict) -> dict:
+    """Coverage observations for the collectors tracked in ``report_coverage``."""
+    def table(filename: str, key: str) -> str:
+        return json_collector_status(node_path, filename, bool(node.get(key)))
+
+    metrics = node.get("metrics") or {}
+    return {
+        "mv_nodes": table("informationSchemaMvNodes.json", "mv_nodes"),
+        "cluster_status": table("showClusterStatus.json", "cluster_status"),
+        "processlist": best_status(
+            table("informationSchemaMvProcesslist.json", "mv_processlist"),
+            table("informationSchemaProcesslist.json", "processlist"),
+        ),
+        "backup_history": table("informationSchemaMvBackupHistory.json", "backup_history"),
+        "availability_groups": table("informationSchemaAvailabilityGroups.json", "availability_groups"),
+        "show_variables": table("showVariables.json", "show_variables_all"),
+        "tracelogs": tracelog_collector_status(node_path, node.get("trace_logs") or []),
+        "free": text_collector_status(node_path, "free", metrics.get("memory")),
+        "df": text_collector_status(node_path, "df", metrics.get("disk")),
+    }
 
 
 def parse_cluster_topology(node_path: str) -> dict:

@@ -21,6 +21,7 @@ _RUNTIME_SOURCE_FILES = (
     'processing_lifecycle.py',
     'product_features.py',
     'query_tracer.py',
+    'report_coverage.py',
     'rollback_runner.py',
     's3_client.py',
     'server.py',
