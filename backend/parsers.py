@@ -50,6 +50,8 @@ logger = logging.getLogger(__name__)
 MAX_RAW_LOGS = 50000
 MAX_EXTRACTED_BYTES = 50 * 1024 * 1024 * 1024  # Cap log accumulation during parsing
 MAX_JSON_FILE_BYTES_DEFAULT = 25 * 1024 * 1024
+# Single files analyzed without a Cluster Report root (uploaded directly or gzip-compressed).
+SPARSE_INPUT_SUFFIXES = frozenset({".log", ".txt", ".json", ".tsv", ".cnf", ".conf"})
 MAX_JSON_FILE_BYTES_BY_NAME = {
     "informationSchemaMvEvents.json": 25 * 1024 * 1024,
     "informationSchemaMvQueries.json": 25 * 1024 * 1024,
@@ -890,12 +892,12 @@ def _extract_tar_members(tf: tarfile.TarFile, extract_dir: str, extracted_bytes:
                 dst.write(chunk)
 
 
-def _extract_gzip_payload(archive_path: str, extract_dir: str, extracted_bytes: dict) -> None:
+def _extract_gzip_payload(archive_path: str, extract_dir: str, extracted_bytes: dict) -> str | None:
     """Gunzip one payload without double-counting an intermediate tar.
 
     The expanded stream is bounded while it is written. If it is a tar, only
     the retained members are charged to the shared extraction budget; otherwise
-    the retained plain file is charged once.
+    the retained plain file is charged once and its path is returned.
     """
     output_name = os.path.basename(archive_path)[:-3] or "archive"
     output_path = os.path.join(extract_dir, output_name)
@@ -931,6 +933,7 @@ def _extract_gzip_payload(archive_path: str, extract_dir: str, extracted_bytes: 
                 os.unlink(output_path)
             except FileNotFoundError:
                 pass
+    return output_path if keep_plain_output else None
 
 
 def _extract_tar_gz_payload(
@@ -1046,7 +1049,11 @@ def parse_report_archive_streaming(archive_path: str, progress_callback=None, pe
             with tarfile.open(archive_path, 'r:') as tf:
                 _extract_tar_members(tf, extract_dir, extracted_bytes)
         elif detected_format == "gz":
-            _extract_gzip_payload(archive_path, extract_dir, extracted_bytes)
+            plain_file = _extract_gzip_payload(archive_path, extract_dir, extracted_bytes)
+            if plain_file:
+                result = parse_single_compressed_file(plain_file, os.path.basename(archive_path), log_spool)
+                result["detected_format"] = detected_format
+                return result
         else:
             raise ValueError(f"Unsupported archive format: {os.path.basename(archive_path)}")
 
@@ -1129,26 +1136,7 @@ def parse_sparse_report_file(file_path: str, report_name: str | None = None, log
     if path.stat().st_size > MAX_JSON_FILE_BYTES_DEFAULT:
         raise ValueError("Sparse report input exceeds the 25 MB safety limit")
 
-    result = {
-        "report_name": report_name or path.name,
-        "parsed_at": datetime.now(timezone.utc).isoformat(),
-        "input_mode": "sparse",
-        "detected_format": "sparse",
-        "nodes": [],
-        "cluster_overview": {},
-        "databases": [],
-        "storage": [],
-        "queries": [],
-        "events": [],
-        "pipelines": [],
-        "logs": [],
-        "log_summary": {},
-        "recommendations": [],
-        "incident_clusters": [],
-        "config_health": {},
-        "raw_node_count": 0,
-        "parse_warnings": ["Partial input: unavailable dashboard sections are disabled."],
-    }
+    result = _sparse_result(report_name or path.name)
     suffix = path.suffix.lower()
     if suffix in {".log", ".txt"}:
         flexible = re.compile(
@@ -1223,8 +1211,57 @@ def parse_sparse_report_file(file_path: str, report_name: str | None = None, log
             coverage["tracelogs"]["status"] = CAPTURED_EMPTY if path.stat().st_size == 0 else UNREADABLE
     result["collector_coverage"] = coverage
     result["recommendations"], result["incident_clusters"] = generate_recommendations_with_clusters(result)
-    from product_features import build_capabilities
-    result["capabilities"] = build_capabilities(result)
+    result["capabilities"] = _sparse_capabilities(result)
+    return result
+
+
+def _sparse_result(report_name: str) -> dict:
+    return {
+        "report_name": report_name,
+        "parsed_at": datetime.now(timezone.utc).isoformat(),
+        "input_mode": "sparse",
+        "detected_format": "sparse",
+        "nodes": [],
+        "cluster_overview": {},
+        "databases": [],
+        "storage": [],
+        "queries": [],
+        "events": [],
+        "pipelines": [],
+        "logs": [],
+        "log_summary": {},
+        "recommendations": [],
+        "incident_clusters": [],
+        "config_health": {},
+        "raw_node_count": 0,
+        "parse_warnings": ["Partial input: unavailable dashboard sections are disabled."],
+    }
+
+
+def _sparse_capabilities(result: dict) -> dict:
+    from product_features import build_capabilities  # product_features imports superchecker, which imports parsers
+
+    return build_capabilities(result)
+
+
+def parse_single_compressed_file(file_path: str, report_name: str | None = None, log_spool=None) -> dict:
+    """A gunzipped file with no Cluster Report root: a sparse input if supported, otherwise unsupported."""
+    path = Path(file_path)
+    if path.suffix.lower() in SPARSE_INPUT_SUFFIXES and path.stat().st_size <= MAX_JSON_FILE_BYTES_DEFAULT:
+        result = parse_sparse_report_file(file_path, report_name, log_spool)
+        result["parse_warnings"].append(
+            "Single compressed file without a Cluster Report root; analyzed as a sparse input."
+        )
+        return result
+    result = _sparse_result(report_name or path.name)
+    result["parse_warnings"].append(
+        f"Single compressed file without a Cluster Report root: {path.name} is not a supported sparse input "
+        f"(.log, .txt, .json, .tsv, .cnf, or .conf up to {MAX_JSON_FILE_BYTES_DEFAULT // (1024 * 1024)} MB); "
+        "it was not analyzed."
+    )
+    result["log_count"] = 0
+    result["collector_coverage"] = build_collector_coverage([])
+    result["capabilities"] = _sparse_capabilities(result)
     return result
 
 

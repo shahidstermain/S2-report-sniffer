@@ -555,6 +555,7 @@ from parsers import (
     extract_table_storage_inventory,
     _as_row_list,
     KUBERNETES_DEPLOYMENTS,
+    SPARSE_INPUT_SUFFIXES,
     UNKNOWN_DEPLOYMENT,
 )
 from validators import (
@@ -1420,8 +1421,7 @@ async def _parse_report_background(
                 loop
             )
 
-        sparse_suffixes = {".log", ".txt", ".json", ".tsv", ".cnf", ".conf"}
-        if os.path.isfile(archive_path) and Path(archive_path).suffix.lower() in sparse_suffixes:
+        if os.path.isfile(archive_path) and Path(archive_path).suffix.lower() in SPARSE_INPUT_SUFFIXES:
             parsed = await loop.run_in_executor(
                 None, parse_sparse_report_file, archive_path, report_name or os.path.basename(archive_path), raw_spool
             )
