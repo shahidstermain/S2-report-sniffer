@@ -154,7 +154,8 @@ GROUNDING: dict[str, dict] = {
     "swapEnabled": _g(
         DOCUMENTED, SYSREQ,
         "Total swap on each host should be >= 10% of physical RAM "
-        "(Toolbox 'swapEnabled').",
+        "(Toolbox 'swapEnabled'). Without host `free` output swap is "
+        "unassessed, not reported as disabled.",
     ),
     "swapUsage": _g(
         DOCUMENTED, SYSREQ,

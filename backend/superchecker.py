@@ -655,8 +655,11 @@ class _CheckerState:
                         tags={"configuration"}
                     )
 
-            swap_total = mem.get("swap_total_mb", 0)
-            if str(swap_total).isdigit() and int(swap_total) == 0:
+            # Toolbox swapEnabled: total swap >= 10% of physical RAM. Missing
+            # `free` output is unknown, not "no swap".
+            swap_total = str(mem.get("swap_total_mb", "")).strip()
+            ram_total = _to_float(mem.get("total_mb"))
+            if swap_total.isdigit() and int(swap_total) == 0:
                 self._add(
                     checker_id="swapEnabled",
                     severity="warning",
@@ -664,6 +667,22 @@ class _CheckerState:
                     title="Swap is disabled",
                     description="Having no swap space can lead to random OOM kills if memory is exhausted.",
                     evidence=f"Node {host} has 0 MB swap.",
+                    remediation="Configure at least 10% of physical RAM as swap space.",
+                    confidence=0.85,
+                    nodes=[host],
+                    tags={"os-config", "memory"}
+                )
+            elif swap_total.isdigit() and ram_total > 0 and int(swap_total) < ram_total * 0.10:
+                self._add(
+                    checker_id="swapEnabled",
+                    severity="warning",
+                    category="Pre-installation",
+                    title=f"Swap below 10% of physical RAM on {host}",
+                    description="Swap is an emergency backing store for RAM; SingleStore recommends at least 10% of physical RAM.",
+                    evidence=(
+                        f"swap_total_mb={swap_total} ram_mb={ram_total:.0f} "
+                        f"recommended_min_mb={math.ceil(ram_total * 0.10)}"
+                    ),
                     remediation="Configure at least 10% of physical RAM as swap space.",
                     confidence=0.85,
                     nodes=[host],

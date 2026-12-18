@@ -6394,14 +6394,16 @@ def generate_recommendations(report: dict) -> list:
                 doc_link="https://docs.singlestore.com/db/v9.0/user-and-cluster-administration/cluster-management/memory-management/",
                 related_views=["free", "MV_SYSINFO_MEM", "showVariables"], nodes=[hostname],
             )
-        if mem.get("swap_used_mb", 0) > 0:
+        # Toolbox swapUsage: <5% recommended, >5% caution, >10% not recommended.
+        swap_used_pct = mem.get("swap_used_pct")
+        if isinstance(swap_used_pct, (int, float)) and swap_used_pct > 5:
             add_rec(
-                severity="warning", category="Memory",
-                title=f"Swap usage on {hostname} ({mem.get('swap_used_mb', 0)} MB)",
-                description="Any swap usage on a SingleStore node indicates memory pressure has spilled to disk, degrading query performance.",
-                evidence=f"free -m: swap used={mem.get('swap_used_mb', 0)} MB",
-                remediation="Investigate memory pressure. Consider vm.swappiness=0 and adding RAM.",
-                doc_link="https://docs.singlestore.com/db/v9.0/user-and-cluster-administration/cluster-management/memory-management/",
+                severity="critical" if swap_used_pct > 10 else "warning", category="Memory",
+                title=f"Swap usage on {hostname} ({swap_used_pct}% of swap)",
+                description="Swap in active use above 5% indicates the host may be under memory pressure.",
+                evidence=f"free -m: swap used={mem.get('swap_used_mb', 0)} MB ({swap_used_pct}%)",
+                remediation="Investigate memory pressure and add RAM or reduce memory use. Keep vm.swappiness between 1 and 10; never set it to 0.",
+                doc_link=SYSTEM_REQUIREMENTS_URL,
                 related_views=["free", "sysctl"], nodes=[hostname],
             )
 

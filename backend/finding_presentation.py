@@ -129,8 +129,9 @@ def project_saved_findings(payload: dict) -> dict:
     recommendations = payload.get("recommendations")
     if isinstance(recommendations, list):
         host_memory = _HostMemoryEvidence(payload)
+        saved_hosts = _SavedHosts(payload)
         projected["recommendations"] = [
-            _label_host_check(host_memory.label(_project_finding(item)))
+            _label_host_check(host_memory.label(_project_finding(item)), saved_hosts)
             for item in recommendations
         ]
     clusters = payload.get("incident_clusters")
@@ -246,12 +247,39 @@ _NOT_RECOMPUTED = "The stored score was not recomputed."
 _THP_EVIDENCE = re.compile(r"^enabled=(?P<enabled>.*?) defrag=(?P<defrag>.*)$")
 
 
-def _thp_within_toolbox_criterion(finding: dict) -> bool:
+def _thp_within_toolbox_criterion(finding: dict, _saved: "_SavedHosts") -> bool:
     match = _THP_EVIDENCE.match(str(finding.get("evidence") or "").strip())
     if not match:
         return False
     values = (thp_selected_value(match["enabled"]), thp_selected_value(match["defrag"]))
     return all(v in THP_TOOLBOX_ACCEPTED for v in values) and "madvise" in values
+
+
+def _min_free_fixed_floor(finding: dict, _saved: "_SavedHosts") -> bool:
+    return "(Recommended: 153600+)" in str(finding.get("evidence") or "") or _exact(
+        finding.get("remediation"), "sysctl -w vm.min_free_kbytes=153600"
+    )
+
+
+def _swap_disabled_without_free(finding: dict, saved: "_SavedHosts") -> bool:
+    if not str(finding.get("evidence") or "").endswith("has 0 MB swap."):
+        return False
+    hosts = [h for h in finding.get("nodes") or [] if isinstance(h, str)]
+    return bool(hosts) and all(saved.lacks_free_swap(h) for h in hosts)
+
+
+class _SavedHosts:
+    """Saved per-node evidence used to recognise findings built from absent data."""
+
+    def __init__(self, payload: dict) -> None:
+        self.memory: dict[str, dict] = {}
+        nodes = payload.get("nodes")
+        for node in nodes if isinstance(nodes, list) else []:
+            if isinstance(node, dict) and isinstance(node.get("hostname"), str):
+                self.memory[node["hostname"]] = _as_dict(_as_dict(node.get("metrics")).get("memory"))
+
+    def lacks_free_swap(self, host: str) -> bool:
+        return host in self.memory and "swap_total_mb" not in self.memory[host]
 
 
 # (checker ID, legacy-evidence predicate, note) for host checks whose criteria
@@ -265,21 +293,26 @@ _HOST_CHECK_RULES = (
     ),
     (
         "minFreeKbytes",
-        lambda f: "(Recommended: 153600+)" in str(f.get("evidence") or "")
-        or _exact(f.get("remediation"), "sysctl -w vm.min_free_kbytes=153600"),
+        _min_free_fixed_floor,
         "this saved finding compared vm.min_free_kbytes with a fixed 153600 kB "
         "floor instead of the documented 1% of system RAM or 4 GB, whichever "
         f"is smaller. {_NOT_RECOMPUTED}",
     ),
+    (
+        "swapEnabled",
+        _swap_disabled_without_free,
+        "this saved finding reported 0 MB swap for a node with no `free` output; "
+        f"swap was not measured. {_NOT_RECOMPUTED}",
+    ),
 )
 
 
-def _label_host_check(finding: Any) -> Any:
+def _label_host_check(finding: Any, saved: _SavedHosts) -> Any:
     if not isinstance(finding, dict) or finding.get("historical_note"):
         return finding
     checker_id = str(finding.get("checker_id") or "")
     for rule_id, is_legacy, note in _HOST_CHECK_RULES:
-        if rule_id == checker_id and is_legacy(finding):
+        if rule_id == checker_id and is_legacy(finding, saved):
             finding["historical_advice"] = True
             finding["historical_note"] = note
             break

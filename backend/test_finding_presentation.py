@@ -510,6 +510,25 @@ class ProjectHostCheckFindingsTests(unittest.TestCase):
         )
         self._assert_labelled_without_rescoring(payload, {1}, "1% of system RAM or 4 GB")
 
+    def test_saved_swap_disabled_finding_without_free_output_is_labelled(self):
+        def swap_disabled(finding_id, host):
+            finding = _host_finding(
+                finding_id, "swapEnabled", "warning",
+                "Swap is disabled",
+                "Having no swap space can lead to random OOM kills if memory is exhausted.",
+                f"Node {host} has 0 MB swap.",
+                "Configure at least 10% of physical RAM as swap space.",
+            )
+            finding["nodes"] = [host]
+            return finding
+
+        payload = _host_payload(swap_disabled(1, "leaf-1"), swap_disabled(2, "leaf-2"))
+        payload["nodes"] = [
+            {"hostname": "leaf-1", "metrics": {"memory": {}}},
+            {"hostname": "leaf-2", "metrics": {"memory": {"total_mb": 65536, "swap_total_mb": 0}}},
+        ]
+        self._assert_labelled_without_rescoring(payload, {1}, "no `free` output")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,8 @@
 import unittest
+from unittest import mock
 
 from grounding import DOCUMENTED, HEURISTIC, get_grounding
+from parsers import generate_recommendations
 from superchecker import _CheckerState
 
 
@@ -433,6 +435,57 @@ class HostCheckAlignmentTests(unittest.TestCase):
         criterion = get_grounding("minFreeKbytes")["criterion"]
         self.assertIn("1% of system RAM or 4 GB, whichever is smaller", criterion)
         self.assertIn("unassessed", criterion)
+
+    def _swap_enabled_findings(self, memory):
+        node = {"hostname": "leaf-1", "metrics": {"memory": memory, "sys_info": {}}}
+        return [
+            f for f in _findings_for({"nodes": [node]}, "_check_missing_checkers")
+            if f["checker_id"] == "swapEnabled"
+        ]
+
+    def test_swap_check_is_unassessed_without_free_output(self):
+        self.assertEqual([], self._swap_enabled_findings({}))
+        self.assertEqual([], self._swap_enabled_findings({"total_mb": 65536}))
+
+    def test_zero_swap_is_still_flagged(self):
+        findings = self._swap_enabled_findings({"total_mb": 65536, "swap_total_mb": 0})
+        self.assertEqual(1, len(findings))
+        self.assertEqual("Swap is disabled", findings[0]["title"])
+
+    def test_swap_below_ten_percent_of_ram_is_flagged(self):
+        findings = self._swap_enabled_findings({"total_mb": 65536, "swap_total_mb": 2048})
+        self.assertEqual(1, len(findings))
+        self.assertIn("10%", findings[0]["title"])
+        self.assertIn("swap_total_mb=2048", findings[0]["evidence"])
+        self.assertIn("recommended_min_mb=6554", findings[0]["evidence"])
+
+    def test_swap_at_or_above_ten_percent_of_ram_passes(self):
+        self.assertEqual([], self._swap_enabled_findings({"total_mb": 65536, "swap_total_mb": 8192}))
+
+    def test_partial_swap_is_unassessed_without_host_ram(self):
+        self.assertEqual([], self._swap_enabled_findings({"swap_total_mb": 2048}))
+
+    def test_fallback_swap_rule_follows_toolbox_bands_and_never_advises_swappiness_zero(self):
+        def report(swap_used_pct):
+            return {
+                "nodes": [{"hostname": "leaf-1", "metrics": {"memory": {
+                    "total_mb": 65536, "used_pct": 10,
+                    "swap_total_mb": 8192, "swap_used_mb": int(8192 * swap_used_pct / 100),
+                    "swap_used_pct": swap_used_pct,
+                }}}],
+                "cluster_overview": {}, "config_health": {"os_checks": []},
+            }
+
+        with mock.patch("superchecker.run_superchecker", side_effect=RuntimeError("boom")):
+            within = generate_recommendations(report(3.0))
+            caution = generate_recommendations(report(8.0))
+            not_recommended = generate_recommendations(report(12.0))
+        self.assertFalse([r for r in within if "Swap" in r["title"]])
+        caution_swap = [r for r in caution if "Swap" in r["title"]]
+        self.assertEqual(["warning"], [r["severity"] for r in caution_swap])
+        self.assertEqual(["critical"], [r["severity"] for r in not_recommended if "Swap" in r["title"]])
+        text = " ".join(r["remediation"] for r in caution_swap)
+        self.assertNotIn("swappiness=0", text)
 
     def test_thp_grounding_separates_recommendation_from_toolbox_criterion(self):
         criterion = get_grounding("transparentHugepage")["criterion"]
