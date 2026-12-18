@@ -2173,11 +2173,10 @@ def parse_encrypted_block_devices(node_path: str) -> dict:
     joined = "\n".join(texts)
     result["evidence"] = joined[:500]
     lower = joined.lower()
+    # Only a positive marker is conclusive: cloud-volume and self-encrypting
+    # drive encryption is invisible to lsblk, so no marker stays unknown.
     if any(tok in lower for tok in ("crypt", "luks", "dm-crypt", "type=\"crypt\"")):
         result["encrypted"] = True
-    elif re.search(r"\b(rota|disk|part)\b", lower):
-        # Device inventory present but no crypt markers → treat as unencrypted
-        result["encrypted"] = False
     return result
 
 

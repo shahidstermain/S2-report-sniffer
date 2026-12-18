@@ -577,6 +577,31 @@ class ProjectHostCheckFindingsTests(unittest.TestCase):
         payload = _host_payload(data_path(1, "NULL"), data_path(2, "/var/lib/memsql/data"))
         self._assert_labelled_without_rescoring(payload, {1}, "NULL means unrestricted")
 
+    def test_saved_inferred_encryption_and_reachability_findings_are_labelled(self):
+        encryption = _host_finding(
+            1, "sdbHCEncryptedBlockDevice", "critical",
+            "Data devices do not appear encrypted on agg-1",
+            "SingleStore data should reside on encrypted block devices (LUKS/dm-crypt).",
+            "NAME TYPE\nsda disk",
+            "Encrypt data volumes with LUKS (or cloud volume encryption) and remount.",
+        )
+        reachability = _host_finding(
+            2, "sdbHCNetworkAccess", "warning",
+            "Network access appears unrestricted on agg-1",
+            "Unrestricted bind_address indicates network access is not limited to necessary hosts.",
+            "bind_address=0.0.0.0",
+            "Restrict bind_address and host firewall rules to required client networks.",
+        )
+        bind = _host_finding(
+            3, "sdbHCBindAddress", "warning",
+            "bind_address is unrestricted on agg-1",
+            "bind_address listens on all interfaces.",
+            "bind_address=0.0.0.0",
+            "Set bind_address to the required interface.",
+        )
+        payload = _host_payload(encryption, reachability, bind)
+        self._assert_labelled_without_rescoring(payload, {1, 2}, "cannot be determined")
+
 
 if __name__ == "__main__":
     unittest.main()

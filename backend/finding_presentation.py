@@ -340,6 +340,20 @@ _HOST_CHECK_RULES = (
         "this saved finding said secure_file_priv points at a data path, but NULL "
         f"means unrestricted (no directory is set). {_NOT_RECOMPUTED}",
     ),
+    (
+        "sdbHCEncryptedBlockDevice",
+        lambda f, _saved: str(f.get("title") or "").startswith("Data devices do not appear encrypted"),
+        "this saved finding inferred unencrypted volumes from missing LUKS markers; "
+        "cloud-volume and self-encrypting drive encryption cannot be determined "
+        f"from lsblk. {_NOT_RECOMPUTED}",
+    ),
+    (
+        "sdbHCNetworkAccess",
+        lambda f, _saved: str(f.get("title") or "").startswith("Network access appears unrestricted"),
+        "this saved finding inferred network reachability from bind_address; "
+        "reachability cannot be determined from a Cluster Report (bind_address "
+        f"is covered by sdbHCBindAddress). {_NOT_RECOMPUTED}",
+    ),
 )
 
 

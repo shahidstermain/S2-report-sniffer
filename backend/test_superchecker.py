@@ -1981,17 +1981,18 @@ def test_security_checklist_emitters():
         "sdbHCAuditlogLevel",
         "sdbHCDefaultUserRequireSSL",
         "sdbHCBindAddress",
-        "sdbHCNetworkAccess",
         "sdbHCTlsCertKey",
         "sdbHCPasswordPolicy",
         "sdbHCSyncPermissions",
         "sdbHCDefaultPort",
         "sdbHCServiceAccount",
-        "sdbHCEncryptedBlockDevice",
     }
     missing = expected - ids
     assert not missing, f"Missing security checkers: {sorted(missing)}"
     assert "sdbHCReplicationTlsOnly" not in ids
+    # Reachability and volume encryption cannot be determined from a Cluster Report.
+    assert "sdbHCNetworkAccess" not in ids
+    assert "sdbHCEncryptedBlockDevice" not in ids
     assert not any(
         "SET GLOBAL node_replication_ssl_only" in str(finding.get("remediation") or "")
         for finding in findings

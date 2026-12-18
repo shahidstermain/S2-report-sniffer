@@ -607,6 +607,20 @@ class HostCheckAlignmentTests(unittest.TestCase):
         self.assertIn("local_file_system_access_restricted", g["criterion"])
         self.assertIn("NULL", g["criterion"])
 
+    def test_volume_encryption_and_reachability_are_not_inferred(self):
+        node = {
+            "hostname": "agg-1",
+            "show_variables_all": {"bind_address": "0.0.0.0"},
+            "metrics": {},
+            "encrypted_block_devices": {"encrypted": False, "evidence": "NAME TYPE\nsda disk"},
+        }
+        ids = {f["checker_id"] for f in _findings_for({"nodes": [node]}, "_check_security_checklist")}
+        self.assertIn("sdbHCBindAddress", ids)
+        self.assertNotIn("sdbHCNetworkAccess", ids)
+        self.assertNotIn("sdbHCEncryptedBlockDevice", ids)
+        self.assertIn("not assessed", get_grounding("sdbHCNetworkAccess")["criterion"])
+        self.assertIn("not assessed", get_grounding("sdbHCEncryptedBlockDevice")["criterion"])
+
     def test_thp_grounding_separates_recommendation_from_toolbox_criterion(self):
         criterion = get_grounding("transparentHugepage")["criterion"]
         self.assertIn("[never] or [madvise]", criterion)

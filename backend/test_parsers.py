@@ -32,6 +32,7 @@ from parsers import (
     parse_sysctl_checks,
     parse_process_limits,
     parse_cgroup_info,
+    parse_encrypted_block_devices,
     parse_node_directory,
     assess_min_free_kbytes,
     min_free_kbytes_floor,
@@ -678,6 +679,16 @@ class TestBuildConfigHealth(unittest.TestCase):
                 f.write("drwx------ memsql memsql /var/lib/memsql\n")
             node = parse_node_directory(tmp, "leaf-1", "LEAF")
         self.assertEqual("pass", node["metrics"]["sys_info"]["installed_permissions"])
+
+    def test_block_devices_without_crypt_markers_are_not_called_unencrypted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "lsblk"))
+            with open(os.path.join(tmp, "lsblk", "lsblk_stdout"), "w") as f:
+                f.write("NAME TYPE ROTA\nnvme0n1 disk 0\nnvme0n1p1 part 0\n")
+            self.assertIsNone(parse_encrypted_block_devices(tmp)["encrypted"])
+            with open(os.path.join(tmp, "lsblk", "lsblk_stdout"), "w") as f:
+                f.write("NAME TYPE\nnvme0n1 disk\nluks-data crypt\n")
+            self.assertTrue(parse_encrypted_block_devices(tmp)["encrypted"])
 
     def test_cgroup_controller_without_markers_is_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:

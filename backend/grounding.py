@@ -728,7 +728,9 @@ GROUNDING: dict[str, dict] = {
     ),
     "sdbHCEncryptedBlockDevice": _g(
         TOOLBOX, SDBCHECK,
-        "SingleStore data should be on encrypted block devices.",
+        "SingleStore data should be on encrypted block devices. Sniffer has "
+        "not assessed this: lsblk shows LUKS/dm-crypt but not cloud-volume or "
+        "self-encrypting drive encryption, so a missing marker proves nothing.",
     ),
     "sdbHCEngineVersion": _g(
         TOOLBOX, SDBCHECK,
@@ -744,7 +746,9 @@ GROUNDING: dict[str, dict] = {
     ),
     "sdbHCNetworkAccess": _g(
         TOOLBOX, SDBCHECK,
-        "Network access should be restricted to necessary hosts.",
+        "Network access should be restricted to necessary hosts. Sniffer has "
+        "not assessed this: firewall and routing reachability is not in a "
+        "Cluster Report; the bind_address setting is judged by sdbHCBindAddress.",
     ),
     "sdbHCPasswordPolicy": _g(
         TOOLBOX, SDBCHECK,

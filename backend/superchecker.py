@@ -3771,18 +3771,6 @@ class _CheckerState:
                     "SET GLOBAL enable_wasm=OFF;",
                 )
 
-            enc = node.get("encrypted_block_devices") or {}
-            if enc.get("encrypted") is False:
-                _warn(
-                    "sdbHCEncryptedBlockDevice",
-                    "Data devices do not appear encrypted",
-                    "SingleStore data should reside on encrypted block devices (LUKS/dm-crypt).",
-                    enc.get("evidence", "no crypt markers in lsblk")[:240],
-                    "Encrypt data volumes with LUKS (or cloud volume encryption) and remount.",
-                    severity="critical",
-                    confidence=0.7,
-                )
-
             ver = self._var_first(vars_map, "memsql_version", "version") or str(node.get("version") or "")
             if ver:
                 m = re.match(r"(\d+)\.(\d+)", ver)
@@ -3805,17 +3793,6 @@ class _CheckerState:
                     "license_visibility should hide license-related SHOW output.",
                     f"license_visibility={licvis}",
                     "SET GLOBAL license_visibility=none;",
-                )
-
-            # Network access: unrestricted bind already covered; also flag missing firewall evidence
-            # when bind is open — secondary signal via existing firewall findings is enough.
-            if self._is_unrestricted_bind(bind):
-                _warn(
-                    "sdbHCNetworkAccess",
-                    "Network access appears unrestricted",
-                    "Unrestricted bind_address indicates network access is not limited to necessary hosts.",
-                    f"bind_address={bind}",
-                    "Restrict bind_address and host firewall rules to required client networks.",
                 )
 
             pw_len = self._var_first(vars_map, "password_min_length")
