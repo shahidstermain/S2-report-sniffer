@@ -655,6 +655,18 @@ class ProjectHostCheckFindingsTests(unittest.TestCase):
         self.assertIn("in progress", by_id[1]["historical_note"])
         self.assertIn("pre-release tag", by_id[2]["historical_note"])
 
+    def test_saved_version_finding_without_evidence_is_not_labelled(self):
+        for evidence in ("", " , "):
+            with self.subTest(evidence=evidence):
+                empty = _host_finding(
+                    1, "versionHashes", "warning",
+                    "Non-GA SingleStore version detected",
+                    "Preview/RC versions may carry elevated operational risk.",
+                    evidence,
+                    "Use GA builds for production clusters.",
+                )
+                self._assert_labelled_without_rescoring(_host_payload(empty), set(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

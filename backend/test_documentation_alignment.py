@@ -676,10 +676,11 @@ class HostCheckAlignmentTests(unittest.TestCase):
         def flagged(version):
             return [f for f in self._version_findings(version) if f["checker_id"] == "versionHashes"]
 
-        for version in ("8.9.0-rc1", "9.0.0-beta", "8.5.2-preview", "9.1.0 RC2"):
+        for version in ("8.9.0-rc1", "8.5.10-rc1", "9.0.1rc2", "9.0.0-beta", "8.5.2-preview", "9.1.0 RC2"):
             with self.subTest(version=version):
                 self.assertEqual(1, len(flagged(version)))
-        for version in ("8.9.3", "8.9.3-0f3b2c1a", "8.9.3-arcade"):
+        # Build hashes are hex, so they cannot contain an r, t, p or v token.
+        for version in ("8.9.3", "9.0.51", "8.9.3-0f3b2c1a", "8.9.3-arcade"):
             with self.subTest(version=version):
                 self.assertEqual([], flagged(version))
 

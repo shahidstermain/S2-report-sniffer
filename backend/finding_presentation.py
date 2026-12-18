@@ -286,6 +286,12 @@ def _committed_escalated_by_mode(finding: dict, _saved: "_SavedHosts") -> bool:
     )
 
 
+def _versions_without_release_tag(evidence: Any) -> bool:
+    """Saved evidence lists versions and none carries an rc/beta/preview tag."""
+    versions = [v.strip() for v in str(evidence or "").split(",") if v.strip()]
+    return bool(versions) and not any(is_pre_release_version(v) for v in versions)
+
+
 class _SavedHosts:
     """Saved per-node evidence used to recognise findings built from absent data."""
 
@@ -378,9 +384,7 @@ _HOST_CHECK_RULES = (
     ),
     (
         "versionHashes",
-        lambda f, _saved: not any(
-            is_pre_release_version(v) for v in str(f.get("evidence") or "").split(",")
-        ),
+        lambda f, _saved: _versions_without_release_tag(f.get("evidence")),
         "this saved finding matched rc, beta or preview inside a version string "
         f"that has no pre-release tag. {_NOT_RECOMPUTED}",
     ),
