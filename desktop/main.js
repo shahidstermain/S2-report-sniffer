@@ -29,6 +29,29 @@ function ensureLogDir() {
   }
 }
 
+// Lines currently in LOG_FILE, counted once and then tracked in memory so a log
+// call appends a line instead of re-reading and re-splitting the whole file.
+let logLineCount = null;
+const LOG_ROTATE_SLACK_LINES = 500;
+
+function countLogLines() {
+  try {
+    return fs.readFileSync(LOG_FILE, "utf8").split("\n").filter(Boolean).length;
+  } catch (e) {
+    return 0;
+  }
+}
+
+function rotateLog() {
+  const lines = fs.readFileSync(LOG_FILE, "utf8").split("\n").filter(Boolean);
+  if (lines.length > MAX_LOG_LINES) {
+    fs.writeFileSync(LOG_FILE, lines.slice(-MAX_LOG_LINES).join("\n") + "\n");
+    logLineCount = MAX_LOG_LINES;
+  } else {
+    logLineCount = lines.length;
+  }
+}
+
 function writeLog(level, component, message, data = null) {
   ensureLogDir();
   const ts = new Date().toISOString();
@@ -41,13 +64,11 @@ function writeLog(level, component, message, data = null) {
   };
   const line = JSON.stringify(entry) + "\n";
   try {
+    if (logLineCount === null) logLineCount = countLogLines();
     fs.appendFileSync(LOG_FILE, line);
-    // Rotate: keep last MAX_LOG_LINES
-    const content = fs.readFileSync(LOG_FILE, "utf8");
-    const lines = content.split("\n").filter(Boolean);
-    if (lines.length > MAX_LOG_LINES) {
-      fs.writeFileSync(LOG_FILE, lines.slice(-MAX_LOG_LINES).join("\n") + "\n");
-    }
+    logLineCount += 1;
+    // Rotate: keep the last MAX_LOG_LINES, checked only after a small overshoot.
+    if (logLineCount > MAX_LOG_LINES + LOG_ROTATE_SLACK_LINES) rotateLog();
   } catch (e) {
     console.error("[S2RS] Log write failed:", e);
   }
@@ -242,7 +263,6 @@ function startBackend(port) {
 
   const env = {
     ...process.env,
-    PYI_TMPDIR: require("os").tmpdir(),
     S2RS_HOST: "127.0.0.1",
     S2RS_PORT: String(port),
     S2RS_UI_DIR: uiDir,
@@ -435,6 +455,8 @@ async function createWindow(port) {
   const win = new BrowserWindow({
     width: 1280,
     height: 800,
+    // DESIGN.md canvas colour: avoids a white flash while the backend starts.
+    backgroundColor: "#050507",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
       nodeIntegration: false,
@@ -549,9 +571,16 @@ async function bootstrap() {
     version: app.getVersion(),
     platform: process.platform,
     arch: process.arch,
+    runningUnderTranslation: Boolean(app.runningUnderARM64Translation),
     resourcesPath: process.resourcesPath,
     packaged: app.isPackaged,
   });
+
+  if (process.platform === "darwin" && app.runningUnderARM64Translation) {
+    logWarn("APP", "Running under Rosetta 2 translation; install the native build for this Mac", {
+      arch: process.arch,
+    });
+  }
 
   const port = await getFreePort();
   backendPort = port;
@@ -952,6 +981,7 @@ if (typeof module !== "undefined") {
     waitForBackendExit,
     signalBackendTree,
     stopBackend,
+    writeLog,
     _setTestState: (overrides = {}) => {
       if ("backendProcess" in overrides) backendProcess = overrides.backendProcess;
       if ("backendPort" in overrides) backendPort = overrides.backendPort;
@@ -966,6 +996,7 @@ if (typeof module !== "undefined") {
       isQuitting,
       readyToExit,
       backendShutdownPromise,
+      logFile: LOG_FILE,
     }),
   };
 }

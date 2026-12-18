@@ -191,3 +191,35 @@ test("stopBackend kills detached process group including child processes on POSI
     fs.rmSync(tmpUserData, { recursive: true, force: true });
   }
 });
+
+test("writeLog keeps the newest 5000 lines without re-reading the file on every call", () => {
+  const { main, tmpUserData } = loadMainWithElectronMock();
+  const realLog = console.log;
+  console.log = () => {};
+  try {
+    const { logFile } = main._getTestState();
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    fs.writeFileSync(logFile, Array.from({ length: 4990 }, (_, i) => JSON.stringify({ seed: i })).join("\n") + "\n");
+
+    const reads = [];
+    const realRead = fs.readFileSync;
+    fs.readFileSync = function (...args) {
+      if (args[0] === logFile) reads.push(args[0]);
+      return realRead.apply(this, args);
+    };
+    try {
+      for (let i = 0; i < 700; i++) main.writeLog("INFO", "TEST", `line ${i}`);
+    } finally {
+      fs.readFileSync = realRead;
+    }
+
+    const lines = fs.readFileSync(logFile, "utf8").split("\n").filter(Boolean);
+    assert.ok(lines.length <= 5500, `rotation keeps the file bounded, got ${lines.length}`);
+    assert.ok(lines.length >= 5000);
+    assert.equal(JSON.parse(lines[lines.length - 1]).message, "line 699");
+    assert.ok(reads.length <= 3, `expected one count read plus rotation reads, saw ${reads.length}`);
+  } finally {
+    console.log = realLog;
+    fs.rmSync(tmpUserData, { recursive: true, force: true });
+  }
+});
