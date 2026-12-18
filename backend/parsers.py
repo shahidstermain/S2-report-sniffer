@@ -1605,7 +1605,6 @@ def parse_node_directory(
     node["os_checks"]["ssl_files_and_datadir_permissions"] = ssl_perm
     node["metrics"]["sys_info"] = {
         "vm.min_free_kbytes": (sysctl_data.get("vm.min_free_kbytes") or {}).get("value"),
-        "kernel.sched_rt_runtime_us": (sysctl_data.get("kernel.sched_rt_runtime_us") or {}).get("value"),
         # No collector measures bandwidth or partition alignment yet.
         "cpu_memory_bandwidth": None,
         "disk_bandwidth": None,
@@ -1951,7 +1950,6 @@ def parse_sysctl_checks(node_path: str) -> dict:
         "vm.overcommit_ratio": {},
         # The documented floor depends on host RAM; see assess_min_free_kbytes().
         "vm.min_free_kbytes": {},
-        "kernel.sched_rt_runtime_us": {"min": 950000, "severity": "warning"},
     }
     for line in content.split('\n'):
         line = line.strip()

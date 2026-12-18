@@ -730,6 +730,19 @@ class TestBuildConfigHealth(unittest.TestCase):
                 f.write(text)
             return parse_sysctl_checks(tmp)
 
+    def test_sched_rt_runtime_is_not_a_sysctl_check(self):
+        checks = self._parse_sysctl("kernel.sched_rt_runtime_us = 900000\nvm.swappiness = 1\n")
+        self.assertNotIn("kernel.sched_rt_runtime_us", checks)
+        self.assertIn("vm.swappiness", checks)
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "sysctl"))
+            with open(os.path.join(tmp, "sysctl", "sysctl_stdout"), "w") as f:
+                f.write("kernel.sched_rt_runtime_us = 900000\n")
+            node = parse_node_directory(tmp, "leaf-1", "LEAF")
+        self.assertNotIn("kernel.sched_rt_runtime_us", node["metrics"]["sys_info"])
+        names = [c["name"] for c in build_config_health([node])["os_checks"]]
+        self.assertFalse([n for n in names if "sched_rt_runtime" in n])
+
     def test_overcommit_statuses_follow_the_documented_modes(self):
         def statuses(text):
             checks = self._parse_sysctl(text)

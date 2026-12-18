@@ -532,7 +532,7 @@ class HostCheckAlignmentTests(unittest.TestCase):
         self.assertEqual([], self._nice_findings({"nice_priority_soft": "unlimited", "nice_priority_hard": "unlimited"}))
 
     def test_nice_limit_is_unassessed_without_process_limits(self):
-        self.assertEqual([], self._nice_findings({}, {"kernel.sched_rt_runtime_us": "900000"}))
+        self.assertEqual([], self._nice_findings({}))
 
     def test_nice_grounding_explains_the_process_limits_encoding(self):
         criterion = get_grounding("maxNicePriority")["criterion"]
