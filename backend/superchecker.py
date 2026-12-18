@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 import units
 from grounding import get_grounding, resolve_doc_link
+from parsers import host_ram_is_memory_capacity
 
 
 SEVERITY_WEIGHT = {"critical": 85, "warning": 55, "info": 20}
@@ -1110,12 +1111,11 @@ class _CheckerState:
             return vars_all
         return node.get("show_variables", {}) or {}
 
-    def _is_kubernetes_deployment(self) -> bool:
-        deployment = str(self.report.get("deployment_method") or "").lower()
-        return "kubernetes" in deployment or "operator" in deployment
+    def _host_ram_is_capacity(self) -> bool:
+        return host_ram_is_memory_capacity(self.report.get("deployment_method"))
 
     def _check_cluster_memory_usage(self):
-        host_ram_is_capacity = not self._is_kubernetes_deployment()
+        host_ram_is_capacity = self._host_ram_is_capacity()
         for node in self.report.get("nodes", []):
             host = node.get("hostname", "unknown")
             mem = node.get("metrics", {}).get("memory", {}) or {}
@@ -2197,9 +2197,9 @@ class _CheckerState:
                     related_views=["showVariables"],
                     tags={"configuration", "memory"},
                 )
-        # Host `free` is not a pod's memory limit, and the Operator capacity
-        # basis is unverified, so Kubernetes nodes stay unassessed here.
-        ram_nodes = [] if self._is_kubernetes_deployment() else self.report.get("nodes", [])
+        # Host `free` is not a pod or container memory limit, so only evidenced
+        # self-managed Linux is compared with host RAM.
+        ram_nodes = self.report.get("nodes", []) if self._host_ram_is_capacity() else []
         for node in ram_nodes:
             host = node.get("hostname", "unknown")
             mem = node.get("metrics", {}).get("memory", {}) or {}
@@ -3252,8 +3252,8 @@ class _CheckerState:
             worst = max(swap_nodes, key=lambda x: x[1])
             health_signals.append(f"swap: {worst[0]} at {worst[1]:.1f}%")
 
-        # maximum_memory near RAM ceiling (~90%); host RAM is not a pod limit.
-        ram_nodes = [] if self._is_kubernetes_deployment() else self.report.get("nodes") or []
+        # maximum_memory near RAM ceiling (~90%); host RAM is not a container limit.
+        ram_nodes = (self.report.get("nodes") or []) if self._host_ram_is_capacity() else []
         for node in ram_nodes:
             if not isinstance(node, dict):
                 continue

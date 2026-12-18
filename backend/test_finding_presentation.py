@@ -346,9 +346,33 @@ class ProjectHostMemoryFindingsTests(unittest.TestCase):
             self.assertIn("host memory", row["historical_note"])
             for key in ("id", "checker_id", "severity", "evidence", "risk_score", "title", "nodes"):
                 self.assertEqual(saved[key], row[key])
-        self.assertIn("Kubernetes pod memory limit", by_id[4]["historical_note"])
+        self.assertIn("pod or container memory limit", by_id[4]["historical_note"])
         self.assertEqual(original["recommendations"][4], by_id[5])
         self.assertNotIn("historical_advice", by_id[5])
+
+    def test_saved_helios_and_docker_ceiling_findings_are_labelled(self):
+        for method in ("Helios Cloud Portal", "Docker Dev Image"):
+            with self.subTest(method=method):
+                payload = _legacy_host_memory_payload()
+                payload["deployment_method"] = method
+                payload["recommendations"][3]["evidence"] = (
+                    "maximum_memory=14.6 GB RAM=15.6 GB ratio=93.8% ceiling=14.2 GB "
+                    "formula=max(0.91 × RAM − 1 MB, RAM − 10 GB) recommended<=14GB"
+                )
+                by_id = {r["id"]: r for r in project_saved_findings(payload)["recommendations"]}
+                self.assertTrue(by_id[4]["historical_advice"])
+                self.assertIn("pod or container memory limit", by_id[4]["historical_note"])
+                self.assertEqual(50, by_id[4]["risk_score"])
+
+    def test_saved_default_linux_ceiling_finding_is_left_as_stored(self):
+        payload = _legacy_host_memory_payload()
+        payload["deployment_method"] = "Linux (sdb-deploy)"
+        payload["recommendations"][3]["evidence"] = (
+            "maximum_memory=14.6 GB RAM=15.6 GB ratio=93.8% ceiling=14.2 GB "
+            "formula=max(0.91 × RAM − 1 MB, RAM − 10 GB) recommended<=14GB"
+        )
+        by_id = {r["id"]: r for r in project_saved_findings(payload)["recommendations"]}
+        self.assertNotIn("historical_advice", by_id[4])
 
     def test_projection_is_idempotent(self):
         once = project_saved_findings(_legacy_host_memory_payload())

@@ -33,6 +33,7 @@ from parsers import (
     get_dmesg_patterns,
     safe_int,
     parse_report_directory,
+    host_ram_is_memory_capacity,
     infer_deployment_method,
     parse_rebalance_status,
     extract_log_timeframe,
@@ -962,12 +963,56 @@ class TestDeploymentInference(unittest.TestCase):
         res = infer_deployment_method(nodes, {"total_nodes": 1})
         self.assertEqual(res.get("method"), "Helios Cloud Portal")
 
-    def test_linux_default_when_no_signals(self):
+    def test_unknown_when_no_signals(self):
         nodes = [
             {"hostname": "node-1", "metrics": {"ps": [{"cmd": "/usr/sbin/sshd"}]}, "config": {}},
         ]
         res = infer_deployment_method(nodes, {"total_nodes": 1})
-        self.assertIn(res.get("method"), ("Linux (sdb-deploy)", "Unknown"))
+        self.assertEqual({"method": "Unknown", "confidence": None, "signals": []}, res)
+
+    def _with_index(self, generated_by, nodes=None, kube_metadata=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "index.json"), "w") as fh:
+                json.dump({"generatedBy": generated_by, "hosts": {}}, fh)
+            if kube_metadata:
+                os.makedirs(os.path.join(tmp, "kube-metadata"))
+            nodes = nodes or [{"hostname": "node-1", "metrics": {}, "config": {}}]
+            return infer_deployment_method(nodes, {"total_nodes": 1}, report_root=tmp)
+
+    def test_sdb_report_collect_is_self_managed_evidence(self):
+        res = self._with_index("collect --host 10.0.0.1 --host 10.0.0.2")
+        self.assertEqual("Linux (sdb-deploy)", res["method"])
+        self.assertEqual("medium", res["confidence"])
+        self.assertEqual(["sdb-report:collect"], res["signals"])
+
+    def test_sdb_report_collect_kube_is_kubernetes_evidence(self):
+        res = self._with_index("collect-kube --namespace memsql")
+        self.assertEqual("Kubernetes Operator", res["method"])
+        self.assertEqual("high", res["confidence"])
+        self.assertIn("sdb-report:collect-kube", res["signals"])
+
+    def test_collect_local_alone_is_not_deployment_evidence(self):
+        res = self._with_index("collect-local --output-dir /tmp/x")
+        self.assertEqual("Unknown", res["method"])
+
+    def test_container_processes_outrank_sdb_report_collect(self):
+        nodes = [{"hostname": "node-1", "metrics": {"ps": [{"cmd": "/usr/bin/dockerd"}]}, "config": {}}]
+        res = self._with_index("collect --host node-1", nodes=nodes)
+        self.assertEqual("Docker Dev Image", res["method"])
+
+    def test_helios_hostname_with_kube_metadata_keeps_both_signals(self):
+        nodes = [{"hostname": "helios-prod-01", "metrics": {}, "config": {}}]
+        res = self._with_index("collect-kube --namespace x", nodes=nodes, kube_metadata=True)
+        self.assertEqual("Helios Cloud Portal", res["method"])
+        self.assertIn("hostname:helios", res["signals"])
+        self.assertIn("collector:kube-metadata", res["signals"])
+
+    def test_host_ram_is_memory_capacity_only_for_self_managed_linux(self):
+        self.assertTrue(host_ram_is_memory_capacity("Linux (sdb-deploy)"))
+        for method in ("Kubernetes Operator", "Helios Cloud Portal", "Docker Dev Image",
+                       "Unknown", "", None, "operator"):
+            with self.subTest(method=method):
+                self.assertFalse(host_ram_is_memory_capacity(method))
 
     def test_kubernetes_detected_from_kube_metadata_collector(self):
         with tempfile.TemporaryDirectory() as tmp:

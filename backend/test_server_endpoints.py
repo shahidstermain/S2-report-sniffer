@@ -1599,52 +1599,92 @@ class TestMemoryProvenanceApi(unittest.TestCase):
 class TestArchiveDeploymentInference(unittest.TestCase):
     """The worker keeps the parser's deployment fields; the scratch tree is gone by then."""
 
-    def test_archive_upload_saves_the_deployment_that_scoring_used(self):
+    def _upload_and_analyze(self, deployment: str, anonymize: bool) -> dict:
         import server as srv
 
-        for anonymize in (True, False):
-            with self.subTest(anonymize=anonymize), tempfile.TemporaryDirectory() as temp_dir:
-                root = Path(temp_dir)
-                report = write_max_memory_fixture(root / "src" / "report", kubernetes=True)
-                (report / "kube-metadata" / "pods.json").write_text("{}")
-                archive = root / "report.zip"
-                with zipfile.ZipFile(archive, "w") as zf:
-                    for path in sorted(report.rglob("*")):
-                        if path.is_file():
-                            zf.write(path, path.relative_to(report.parent))
-                upload_dir = root / "uploads"
-                upload_dir.mkdir()
-                store = LocalReportStore(root / "data")
-                with patch.object(srv, "store", store), patch.object(srv, "UPLOAD_DIR", upload_dir):
-                    srv._upload_counts.clear()
-                    client = TestClient(srv.app, raise_server_exceptions=False)
-                    response = client.post(
-                        f"/api/reports/upload?anonymize={str(anonymize).lower()}",
-                        files={"file": ("report.zip", archive.read_bytes(), "application/zip")},
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            report = write_max_memory_fixture(root / "src" / "report", deployment=deployment)
+            archive = root / "report.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                for path in sorted(report.rglob("*")):
+                    if path.is_file():
+                        zf.write(path, path.relative_to(report.parent))
+            upload_dir = root / "uploads"
+            upload_dir.mkdir()
+            store = LocalReportStore(root / "data")
+            with patch.object(srv, "store", store), patch.object(srv, "UPLOAD_DIR", upload_dir):
+                srv._upload_counts.clear()
+                client = TestClient(srv.app, raise_server_exceptions=False)
+                response = client.post(
+                    f"/api/reports/upload?anonymize={str(anonymize).lower()}",
+                    files={"file": ("report.zip", archive.read_bytes(), "application/zip")},
+                )
+                self.assertEqual(200, response.status_code, response.text)
+                report_id = response.json()["id"]
+
+                async def run_job():
+                    claimed = await store.claim_analysis_job("test-worker", lease_seconds=60)
+                    self.assertEqual(report_id, claimed["report_id"])
+                    self.assertTrue(await srv._run_analysis_job(report_id, claimed["request"]))
+                    payload = await store.read_report_payload(report_id)
+                    fields = await store.get_report_fields(
+                        report_id,
+                        fields=["deployment_method", "deployment_confidence", "deployment_signals"],
                     )
-                    self.assertEqual(200, response.status_code, response.text)
-                    report_id = response.json()["id"]
+                    return payload, fields
 
-                    async def run_job():
-                        claimed = await store.claim_analysis_job("test-worker", lease_seconds=60)
-                        self.assertEqual(report_id, claimed["report_id"])
-                        self.assertTrue(await srv._run_analysis_job(report_id, claimed["request"]))
-                        payload = await store.read_report_payload(report_id)
-                        fields = await store.get_report_fields(
-                            report_id,
-                            fields=["deployment_method", "deployment_confidence", "deployment_signals"],
-                        )
-                        await store.delete_report(report_id)
-                        return payload, fields
+                payload, fields = asyncio.run(run_job())
+                overview = client.get(f"/api/reports/{report_id}/overview")
+                status = client.get(f"/api/reports/{report_id}/status")
+                self.assertEqual(200, overview.status_code, overview.text)
+                self.assertEqual(200, status.status_code, status.text)
+                asyncio.run(store.delete_report(report_id))
+        return {"payload": payload, "fields": fields,
+                "overview": overview.json(), "status": status.json()}
 
-                    payload, fields = asyncio.run(run_job())
-
+    def test_archive_upload_saves_the_deployment_that_scoring_used(self):
+        for anonymize in (True, False):
+            with self.subTest(anonymize=anonymize):
+                result = self._upload_and_analyze("kubernetes", anonymize)
+                payload, fields = result["payload"], result["fields"]
                 self.assertEqual("Kubernetes Operator", payload["deployment_method"])
                 self.assertIn("collector:kube-metadata", payload["deployment_signals"])
                 self.assertEqual("Kubernetes Operator", fields["deployment_method"])
                 self.assertIn("collector:kube-metadata", str(fields["deployment_signals"]))
                 emitted = {r["checker_id"] for r in payload["recommendations"]}
                 self.assertNotIn("maxMemorySettings", emitted)
+
+    def test_archive_upload_without_evidence_saves_unknown_not_linux(self):
+        result = self._upload_and_analyze("none", anonymize=True)
+        payload, fields = result["payload"], result["fields"]
+        self.assertEqual("Unknown", payload["deployment_method"])
+        self.assertEqual(
+            {"deployment_method": "Unknown", "deployment_confidence": None, "deployment_signals": None},
+            {k: fields[k] for k in ("deployment_method", "deployment_confidence", "deployment_signals")},
+        )
+        for body in (result["overview"], result["status"]):
+            self.assertEqual("Unknown", body["deployment_method"])
+            self.assertIsNone(body["deployment_confidence"])
+        self.assertEqual("not_assessed", result["overview"]["memory_ceiling_assessment"]["status"])
+        emitted = {r["checker_id"] for r in payload["recommendations"]}
+        self.assertNotIn("maxMemorySettings", emitted)
+        self.assertIn("consistentMaxMemory", emitted)
+
+    def test_archive_upload_of_helios_report_is_not_compared_to_host_ram(self):
+        result = self._upload_and_analyze("helios_kube", anonymize=True)
+        self.assertEqual("Helios Cloud Portal", result["fields"]["deployment_method"])
+        self.assertEqual("Helios Cloud Portal", result["overview"]["deployment_method"])
+        self.assertEqual("not_assessed", result["overview"]["memory_ceiling_assessment"]["status"])
+        emitted = {r["checker_id"] for r in result["payload"]["recommendations"]}
+        self.assertNotIn("maxMemorySettings", emitted)
+
+    def test_archive_upload_of_self_managed_report_keeps_the_ceiling_check(self):
+        result = self._upload_and_analyze("self_managed", anonymize=True)
+        self.assertEqual("Linux (sdb-deploy)", result["fields"]["deployment_method"])
+        self.assertEqual("assessed", result["overview"]["memory_ceiling_assessment"]["status"])
+        emitted = {r["checker_id"] for r in result["payload"]["recommendations"]}
+        self.assertIn("maxMemorySettings", emitted)
 
 
 if __name__ == "__main__":

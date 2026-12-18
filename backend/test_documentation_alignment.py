@@ -217,8 +217,44 @@ class CheckerAlignmentTests(unittest.TestCase):
         self.assertIn("reclamationStalled", {f["checker_id"] for f in self_managed})
         self.assertNotIn("reclamationStalled", {f["checker_id"] for f in kubernetes})
 
+    def test_host_ram_ceiling_runs_only_on_evidenced_self_managed_linux(self):
+        def report(method):
+            base = {
+                "cluster_overhead": {"used_disk_bytes": 100, "unreferenced_blobs_bytes": 90},
+                "nodes": [{
+                    "hostname": "leaf-1",
+                    "show_variables": {"maximum_memory": 99_000, "maximum_table_memory": 95_000,
+                                       "maximum_memory_mb": 95_000},
+                    "metrics": {"memory": {"total_mb": 100_000, "used_pct": 85.0}},
+                }],
+            }
+            if method is not None:
+                base["deployment_method"] = method
+            return base
+
+        def emitted(method):
+            findings = []
+            for check in ("_check_versions_license_and_max_memory",
+                          "_check_cluster_memory_usage", "_check_reclamation_stalled"):
+                findings.extend(_findings_for(report(method), check))
+            return findings
+
+        linux = emitted("Linux (sdb-deploy)")
+        self.assertIn("maxMemorySettings", {f["checker_id"] for f in linux})
+        self.assertIn("reclamationStalled", {f["checker_id"] for f in linux})
+        for method in ("Helios Cloud Portal", "Docker Dev Image", "Unknown", None):
+            with self.subTest(method=method):
+                findings = emitted(method)
+                ids = {f["checker_id"] for f in findings}
+                self.assertNotIn("maxMemorySettings", ids)
+                self.assertNotIn("reclamationStalled", ids)
+                usage = [f for f in findings if f["checker_id"] == "clusterMemoryUsage"]
+                self.assertEqual(1, len(usage))
+                self.assertNotIn("ratio", usage[0]["evidence"])
+
     def test_maximum_table_memory_must_stay_below_91_percent(self):
         report = {
+            "deployment_method": "Linux (sdb-deploy)",
             "nodes": [{
                 "hostname": "leaf-1",
                 "show_variables": {

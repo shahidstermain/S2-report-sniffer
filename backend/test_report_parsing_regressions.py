@@ -415,17 +415,41 @@ def write_memory_fixture(report: Path, layout: str) -> Path:
     return report
 
 
-def write_max_memory_fixture(report: Path, *, kubernetes: bool) -> Path:
-    """One leaf whose maximum_memory (95,000 MB) exceeds the self-managed ceiling for 100,000 MB host RAM."""
+PS_HEADER = "USER PID %CPU %MEM VSZ RSS TTY STAT START TIME COMMAND\n"
+MAX_MEMORY_DEPLOYMENTS = ("self_managed", "kubernetes", "helios_hostname", "helios_kube", "docker", "none")
+
+
+def write_max_memory_fixture(report: Path, *, deployment: str) -> Path:
+    """Two leaves on 100,000 MB host RAM with unequal maximum_memory.
+
+    ``leaf-1`` (95,000 MB) exceeds the self-managed ceiling; ``leaf-2`` is
+    60,000 MB so consistentMaxMemory always fires. ``deployment`` picks the
+    evidence written: ``self_managed`` (index.json from ``sdb-report collect``),
+    ``kubernetes`` (kube-metadata), ``helios_hostname``, ``helios_kube`` (both),
+    ``docker`` (dockerd in ps), or ``none``.
+    """
+    if deployment not in MAX_MEMORY_DEPLOYMENTS:
+        raise ValueError(deployment)
     (report / "globalInfo").mkdir(parents=True)
-    if kubernetes:
+    if deployment in ("kubernetes", "helios_kube"):
         (report / "kube-metadata").mkdir()
-    node = report / "leaf-1-LEAF"
-    node.mkdir()
-    (node / "free_stdout").write_text(free_stdout(100000, 20000))
-    (node / "showVariables.json").write_text(json.dumps([{"rows": [
-        {"Variable_name": "maximum_memory", "Value": "95000"},
-    ]}]))
+        (report / "kube-metadata" / "showPods.json").write_text("{}")
+    if deployment == "self_managed":
+        (report / "index.json").write_text(json.dumps({
+            "hosts": {}, "generatedBy": "collect --host leaf-1 --host leaf-2",
+        }))
+    prefix = "helios-" if deployment.startswith("helios") else ""
+    for name, max_memory in (("leaf-1", "95000"), ("leaf-2", "60000")):
+        node = report / f"{prefix}{name}-LEAF"
+        node.mkdir()
+        (node / "free_stdout").write_text(free_stdout(100000, 20000))
+        (node / "showVariables.json").write_text(json.dumps([{"rows": [
+            {"Variable_name": "maximum_memory", "Value": max_memory},
+        ]}]))
+        if deployment == "docker":
+            (node / "ps_stdout").write_text(
+                PS_HEADER + "root 1 0.0 0.1 100 100 ? Ssl 10:00 0:01 /usr/bin/dockerd -H fd://\n"
+            )
     return report
 
 
@@ -513,7 +537,7 @@ class TestMemoryProvenance(unittest.TestCase):
     def test_kubernetes_evidence_is_available_before_scoring(self):
         root = Path(tempfile.mkdtemp(prefix="s2rs_mem_k8s_"))
         parsed = parse_report_directory(
-            str(write_max_memory_fixture(root / "report", kubernetes=True)), "k8s"
+            str(write_max_memory_fixture(root / "report", deployment="kubernetes")), "k8s"
         )
         self.assertEqual(parsed["deployment_method"], "Kubernetes Operator")
         emitted = {f["checker_id"] for f in parsed["recommendations"]}
@@ -614,10 +638,62 @@ class TestMemoryProvenance(unittest.TestCase):
     def test_self_managed_maximum_memory_is_still_checked_against_host_ram(self):
         root = Path(tempfile.mkdtemp(prefix="s2rs_mem_linux_"))
         parsed = parse_report_directory(
-            str(write_max_memory_fixture(root / "report", kubernetes=False)), "linux"
+            str(write_max_memory_fixture(root / "report", deployment="self_managed")), "linux"
         )
+        self.assertEqual("Linux (sdb-deploy)", parsed["deployment_method"])
+        self.assertEqual(["sdb-report:collect"], parsed["deployment_signals"])
+        self.assertEqual("assessed", parsed["memory_ceiling_assessment"]["status"])
         emitted = {f["checker_id"] for f in parsed["recommendations"]}
         self.assertIn("maxMemorySettings", emitted)
+        self.assertIn("consistentMaxMemory", emitted)
+
+
+class TestDeploymentMemoryCeiling(unittest.TestCase):
+    """Host `free` is the memory capacity only on evidenced self-managed Linux."""
+
+    EXPECTED = {
+        "kubernetes": ("Kubernetes Operator", "collector:kube-metadata"),
+        "helios_hostname": ("Helios Cloud Portal", "hostname:helios"),
+        "helios_kube": ("Helios Cloud Portal", "collector:kube-metadata"),
+        "docker": ("Docker Dev Image", "process:docker"),
+    }
+
+    def _parse(self, deployment: str) -> dict:
+        root = Path(tempfile.mkdtemp(prefix=f"s2rs_deploy_{deployment}_"))
+        return parse_report_directory(
+            str(write_max_memory_fixture(root / "report", deployment=deployment)), deployment
+        )
+
+    def test_container_deployments_leave_the_host_ram_ceiling_unassessed(self):
+        for deployment, (method, signal) in self.EXPECTED.items():
+            with self.subTest(deployment=deployment):
+                parsed = self._parse(deployment)
+                self.assertEqual(method, parsed["deployment_method"])
+                self.assertIn(signal, parsed["deployment_signals"])
+                assessment = parsed["memory_ceiling_assessment"]
+                self.assertEqual("not_assessed", assessment["status"])
+                self.assertEqual(method, assessment["deployment_method"])
+                emitted = {f["checker_id"] for f in parsed["recommendations"]}
+                self.assertNotIn("maxMemorySettings", emitted)
+                self.assertIn("consistentMaxMemory", emitted)
+
+    def test_helios_hostname_with_kube_metadata_keeps_both_signals(self):
+        parsed = self._parse("helios_kube")
+        self.assertIn("hostname:helios", parsed["deployment_signals"])
+        self.assertIn("collector:kube-metadata", parsed["deployment_signals"])
+
+    def test_no_deployment_evidence_is_unknown_and_unassessed(self):
+        parsed = self._parse("none")
+        self.assertEqual("Unknown", parsed["deployment_method"])
+        self.assertIsNone(parsed["deployment_confidence"])
+        self.assertEqual([], parsed["deployment_signals"])
+        assessment = parsed["memory_ceiling_assessment"]
+        self.assertEqual("not_assessed", assessment["status"])
+        self.assertEqual("Unknown", assessment["deployment_method"])
+        emitted = {f["checker_id"] for f in parsed["recommendations"]}
+        self.assertNotIn("maxMemorySettings", emitted)
+        self.assertIn("consistentMaxMemory", emitted)
+        self.assertNotIn("Linux", json.dumps(parsed["recommendations"]))
 
 
 if __name__ == "__main__":

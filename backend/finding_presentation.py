@@ -60,7 +60,7 @@ REPLICATION_TLS_CRITERION = _TLS_TEXT
 AUDIT_RETENTION_CRITERION = _AUDIT_TEXT
 
 # Before memory provenance, host `free` RAM could land in engine memory fields,
-# and on Kubernetes maximum_memory was compared with host RAM.
+# and on Kubernetes, Helios, and Docker maximum_memory was compared with host RAM.
 _MEMORY_PRESSURE_THRESHOLDS = {
     "memoryUtilizationCritical": 90.0,
     "memoryUtilizationWarning": 80.0,
@@ -72,9 +72,10 @@ HOST_MEMORY_NOTE = (
     "this saved finding scored host memory (`free`) as SingleStore engine "
     "memory. The stored score was not recomputed."
 )
-KUBERNETES_HOST_RAM_NOTE = (
+_CONTAINER_DEPLOYMENT_MARKERS = ("kubernetes", "operator", "helios", "docker")
+CONTAINER_HOST_RAM_NOTE = (
     "this saved finding compared the setting with host memory (`free`), which "
-    "is not the Kubernetes pod memory limit. The stored score was not recomputed."
+    "is not the pod or container memory limit. The stored score was not recomputed."
 )
 _CORRECTED_NOTE = "corrected on read. The stored score was not recomputed."
 
@@ -193,7 +194,9 @@ class _HostMemoryEvidence:
                     if pct is not None:
                         self.row_pcts.append(pct)
         deployment = str(payload.get("deployment_method") or "").lower()
-        self.kubernetes = "kubernetes" in deployment or "operator" in deployment
+        # Saved `Linux (sdb-deploy)` may be the old no-evidence default, so only
+        # positively detected container deployments are labelled.
+        self.container = any(marker in deployment for marker in _CONTAINER_DEPLOYMENT_MARKERS)
 
     def _row_from_host(self, row: dict) -> bool:
         if "engine_memory_source" in row:
@@ -229,8 +232,8 @@ class _HostMemoryEvidence:
                 return HOST_MEMORY_NOTE
             return None
         if checker_id == _MAX_MEMORY_ID and "RAM=" in evidence:
-            if self.kubernetes or _LEGACY_OPERATOR_FORMULA in evidence:
-                return KUBERNETES_HOST_RAM_NOTE
+            if self.container or _LEGACY_OPERATOR_FORMULA in evidence:
+                return CONTAINER_HOST_RAM_NOTE
         return None
 
 

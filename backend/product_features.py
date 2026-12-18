@@ -116,6 +116,14 @@ _LOCAL_SOURCE_PATH_KEYS = {
     "import_source_path",
     "report_root",
 }
+# Values come from the fixed vocabulary in parsers.infer_deployment_method, not
+# the report. The signal "hostname:helios" would otherwise alias "helios" as a host.
+_DEPLOYMENT_LABEL_KEYS = {
+    "deployment_method",
+    "deployment_confidence",
+    "deployment_signals",
+    "memory_ceiling_assessment",
+}
 # Parser-owned tracelog fields. Values are timestamps, severity tokens, roles,
 # or ports, so they cannot carry a hostname. message/hostname/source can.
 _TRACELOG_COPY_KEYS = {"timestamp", "severity", "role", "node_port"}
@@ -428,6 +436,8 @@ def _collect_text_host_aliases(
 ) -> None:
     if isinstance(value, dict):
         for child_key, child in value.items():
+            if child_key in _DEPLOYMENT_LABEL_KEYS:
+                continue
             if isinstance(child_key, str):
                 _register_text_host_aliases(
                     child_key,
@@ -824,6 +834,9 @@ def anonymize_report(payload: dict[str, Any], *, log_rows=None, write_timeline=N
             cleaned_dict = {}
             for child_key, child_value in value.items():
                 if str(child_key) in _LOCAL_SOURCE_PATH_KEYS:
+                    continue
+                if child_key in _DEPLOYMENT_LABEL_KEYS:
+                    cleaned_dict[child_key] = child_value
                     continue
                 cleaned_key = (
                     replace_string(child_key)

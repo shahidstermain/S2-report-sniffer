@@ -1513,11 +1513,12 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
         result["blobs_referenced_delta"] = {}
         result["cluster_overhead"] = {}
 
-    # Deployment-specific checks (host RAM vs Kubernetes) need this before scoring.
+    # Host-RAM memory checks depend on the deployment, so infer it before scoring.
     deployment = infer_deployment_method(result["nodes"], result.get("cluster_overview", {}), report_root)
     result["deployment_method"] = deployment.get("method")
     result["deployment_confidence"] = deployment.get("confidence")
     result["deployment_signals"] = deployment.get("signals")
+    result["memory_ceiling_assessment"] = memory_ceiling_assessment(result["deployment_method"])
 
     # Generate recommendations (with incident clusters)
     result["recommendations"], result["incident_clusters"] = generate_recommendations_with_clusters(result)
@@ -2386,19 +2387,43 @@ def build_alloc_memory_overview(nodes: list) -> dict:
     }
 
 
+SELF_MANAGED_DEPLOYMENT = "Linux (sdb-deploy)"
+UNKNOWN_DEPLOYMENT = "Unknown"
+
+
+def _sdb_report_command(report_root: str | None) -> str:
+    """The sdb-report subcommand that built the report, from index.json ``generatedBy``."""
+    if not report_root:
+        return ""
+    index = parse_json_file(report_root, "index.json")
+    generated_by = index.get("generatedBy") if isinstance(index, dict) else None
+    parts = str(generated_by or "").split()
+    return parts[0].lower() if parts else ""
+
+
 def infer_deployment_method(
     nodes: list,
     cluster_overview: dict,
     report_root: str | None = None,
 ) -> dict:
+    """Deployment from report evidence; ``Unknown`` with no confidence when there is none.
+
+    ``sdb-report collect`` (Toolbox over SSH) is the only self-managed evidence.
+    ``collect-local`` runs on every host, including Kubernetes pods, so it is not.
+    """
     signals = []
-    method = "Linux (sdb-deploy)"
-    confidence = "low"
+    method = None
+    confidence = None
+    command = _sdb_report_command(report_root)
 
     if report_root and os.path.isdir(os.path.join(report_root, "kube-metadata")):
         method = "Kubernetes Operator"
         confidence = "high"
         signals.append("collector:kube-metadata")
+    if command == "collect-kube":
+        method = "Kubernetes Operator"
+        confidence = "high"
+        signals.append("sdb-report:collect-kube")
 
     for node in nodes or []:
         hostname = (node.get("hostname") or "").lower()
@@ -2408,7 +2433,7 @@ def infer_deployment_method(
             signals.append("hostname:helios")
             break
 
-    if method == "Linux (sdb-deploy)":
+    if method is None:
         for node in nodes or []:
             procs = (node.get("ps") or (node.get("metrics", {}) or {}).get("ps") or [])
             for proc in procs:
@@ -2423,8 +2448,13 @@ def infer_deployment_method(
                     confidence = "medium"
                     signals.append("process:docker")
                     break
-            if method != "Linux (sdb-deploy)":
+            if method is not None:
                 break
+
+    if method is None and command == "collect":
+        method = SELF_MANAGED_DEPLOYMENT
+        confidence = "medium"
+        signals.append("sdb-report:collect")
 
     uniq_signals = []
     seen = set()
@@ -2433,7 +2463,28 @@ def infer_deployment_method(
             seen.add(s)
             uniq_signals.append(s)
 
-    return {"method": method, "confidence": confidence, "signals": uniq_signals[:10]}
+    return {"method": method or UNKNOWN_DEPLOYMENT, "confidence": confidence, "signals": uniq_signals[:10]}
+
+
+def host_ram_is_memory_capacity(deployment_method: str | None) -> bool:
+    """Host ``free`` RAM is the engine's memory capacity only on evidenced self-managed Linux.
+
+    Kubernetes, Helios, and Docker cap memory at a pod or container limit the
+    report does not carry; with no deployment evidence the limit is unknown.
+    """
+    return str(deployment_method or "").strip().lower() == SELF_MANAGED_DEPLOYMENT.lower()
+
+
+def memory_ceiling_assessment(deployment_method: str | None) -> dict:
+    """Whether maximum_memory / maximum_table_memory were compared with host RAM."""
+    method = deployment_method or UNKNOWN_DEPLOYMENT
+    if host_ram_is_memory_capacity(method):
+        return {"status": "assessed", "deployment_method": method, "reason": None}
+    if method == UNKNOWN_DEPLOYMENT:
+        reason = "no deployment evidence in the report, so host free is not known to be the memory limit"
+    else:
+        reason = "host free is not the pod or container memory limit"
+    return {"status": "not_assessed", "deployment_method": method, "reason": reason}
 
 
 def parse_partitions(node_path: str) -> dict:

@@ -519,6 +519,7 @@ from parsers import (
     parse_report_directory,
     parse_sparse_report_file,
     infer_deployment_method,
+    memory_ceiling_assessment,
     _normalize_archive_exception,
     ensure_supported_archive_format,
     search_all_trace_logs,
@@ -1628,6 +1629,8 @@ async def _parse_report_background(
             "deployment_method": deployment_method,
             "deployment_confidence": deployment_confidence,
             "deployment_signals": deployment_signals,
+            "memory_ceiling_assessment": parsed.get("memory_ceiling_assessment")
+            or memory_ceiling_assessment(deployment_method),
             "progress": {
                 "stage": "complete", "pct": 100,
                 "message": f"Analysis complete. {parsed.get('raw_node_count', 0)} nodes, {timeline_count} tracelog entries, {len(recs)} recommendations",
@@ -1661,7 +1664,7 @@ async def _parse_report_background(
             "cluster_risk_score": cluster_risk_score,
             "deployment_method": deployment_method,
             "deployment_confidence": deployment_confidence,
-            "deployment_signals": ",".join(deployment_signals) if isinstance(deployment_signals, list) else (deployment_signals if deployment_signals else None),
+            "deployment_signals": (",".join(deployment_signals) if isinstance(deployment_signals, list) else deployment_signals) or None,
             "progress_json": json.dumps(update_doc["progress"]),
         })
 
@@ -1887,6 +1890,7 @@ async def get_report_overview(report_id: str):
         "deployment_method": payload.get("deployment_method"),
         "deployment_confidence": payload.get("deployment_confidence"),
         "deployment_signals": payload.get("deployment_signals"),
+        "memory_ceiling_assessment": payload.get("memory_ceiling_assessment"),
         "log_count": payload.get("log_count", 0),
         "progress": payload.get("progress", {}),
         "cluster_layout": resolve_partition_layout(payload),

@@ -193,6 +193,7 @@ def test_max_memory_flags_above_documented_ceiling():
     total_mb = 128 * 1024
     max_mem_mb = total_mb  # 100% of RAM — above max(0.91*RAM, RAM-10GB)
     report = {
+        "deployment_method": "Linux (sdb-deploy)",
         "nodes": [
             {
                 "hostname": "leaf-large",
