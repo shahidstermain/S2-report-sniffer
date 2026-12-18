@@ -29,6 +29,7 @@ from report_coverage import (
 
 TEST_DATA_DIR = tempfile.mkdtemp(prefix="s2rs_cov_test_")
 with patch.dict("os.environ", {"S2RS_DATA_DIR": TEST_DATA_DIR}):
+    import server
     from server import _parse_report_background
 
 TRACELOG_LINE = "2026-12-01 10:00:00.000 INFO: Server started\n"
@@ -244,21 +245,19 @@ class MissingInputFindingTests(unittest.TestCase):
 
 class PersistedCoverageTests(unittest.TestCase):
     def test_worker_saves_collector_coverage(self):
-        from server import store
-
         report_id = str(uuid.uuid4())
         with tempfile.TemporaryDirectory() as temp_dir:
             report = write_coverage_fixture(Path(temp_dir) / "report")
 
             async def analyze():
-                await store.create_report_stub(report_id, "coverage", 1, "directory")
+                await server.store.create_report_stub(report_id, "coverage", 1, "directory")
                 await _parse_report_background(report_id, str(report), 1, anonymize=True, report_name="coverage")
-                return await store.read_report_payload(report_id)
+                return await server.store.read_report_payload(report_id)
 
             try:
                 payload = asyncio.run(analyze())
             finally:
-                asyncio.run(store.delete_report(report_id))
+                asyncio.run(server.store.delete_report(report_id))
         coverage = payload["collector_coverage"]
         self.assertEqual(CAPTURED_EMPTY, coverage["backup_history"]["status"])
         self.assertEqual(PARTIAL, coverage["show_variables"]["status"])

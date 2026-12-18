@@ -71,6 +71,55 @@ def build_collector_coverage(node_statuses: list[dict]) -> dict:
     return coverage
 
 
+UNASSESSED = "unassessed"
+ASSESSED = "assessed"
+LEGACY_UNKNOWN = "legacy_unknown"
+ASSESSMENT_STATUSES = (UNASSESSED, PARTIAL, ASSESSED, LEGACY_UNKNOWN)
+# Statuses only a fresh analysis can record; anything else on a saved report is legacy.
+RECORDED_ASSESSMENT_STATUSES = frozenset({UNASSESSED, PARTIAL, ASSESSED})
+
+# A full assessment needs these; the same set as server._health_coverage's critical collectors.
+REQUIRED_COLLECTORS = ("mv_nodes", "cluster_status", "show_variables", "processlist", "tracelogs")
+SCORE_BEARING_SEVERITIES = frozenset({"critical", "warning"})
+
+
+def has_score_bearing_findings(recommendations: list[dict]) -> bool:
+    """Whether any finding lowers the Finding Severity Index (info findings do not)."""
+    return any(
+        isinstance(rec, dict) and rec.get("severity") in SCORE_BEARING_SEVERITIES
+        for rec in recommendations or []
+    )
+
+
+def assess_coverage(coverage: dict, recommendations: list[dict]) -> str:
+    """How much of the score-bearing check set had evidence in this report.
+
+    ``assessed`` needs every required collector available or captured empty.
+    ``partial`` means some collector was evaluated, or a score-bearing finding
+    shows that some check ran, but coverage is incomplete. ``unassessed``
+    means neither.
+    """
+    statuses = {
+        name: entry.get("status")
+        for name, entry in (coverage if isinstance(coverage, dict) else {}).items()
+        if isinstance(entry, dict)
+    }
+    if all(statuses.get(name) in EVALUATED_STATUSES for name in REQUIRED_COLLECTORS):
+        return ASSESSED
+    evaluated = EVALUATED_STATUSES | {PARTIAL}
+    if any(status in evaluated for status in statuses.values()):
+        return PARTIAL
+    if has_score_bearing_findings(recommendations):
+        return PARTIAL
+    return UNASSESSED
+
+
+def report_assessment_status(report: dict) -> str:
+    """Saved assessment status; reports analyzed before it existed are ``legacy_unknown``."""
+    status = report.get("assessment_status")
+    return status if status in RECORDED_ASSESSMENT_STATUSES else LEGACY_UNKNOWN
+
+
 def collector_status(report: dict, name: str) -> str | None:
     """Saved status of one collector, or ``None`` when coverage was not recorded."""
     coverage = report.get("collector_coverage")

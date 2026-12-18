@@ -33,8 +33,14 @@ from local_ai import LocalAiDisabled, LocalAiService
 from archive_security import find_escaping_symlink
 from disk_reclamation import build_disk_intelligence
 from health_scoring import (
+    assessed_health_metrics,
     compute_health_metrics as _compute_health_metrics,
     health_grade as _health_grade,
+)
+from report_coverage import (
+    RECORDED_ASSESSMENT_STATUSES,
+    assess_coverage,
+    report_assessment_status,
 )
 from services.analysis_jobs import AnalysisJobRunner
 from services.isolated_parser import parse_archive_isolated, process_isolation_enabled
@@ -99,6 +105,11 @@ def _resolve_health_metrics(
     raw_score = payload.get("health_score")
     raw_grade = payload.get("health_grade")
     raw_risk = payload.get("cluster_risk_score")
+
+    # A fresh analysis stored null on purpose (not enough evidence); recomputing
+    # from findings here would turn "not scored" into 100/A.
+    if raw_score is None and payload.get("assessment_status") in RECORDED_ASSESSMENT_STATUSES:
+        return None, None, None
 
     if raw_score is not None:
         try:
@@ -1520,7 +1531,8 @@ async def _parse_report_background(
             return False
 
         recs = parsed.get("recommendations", [])
-        health_score, health_grade, cluster_risk_score = _compute_health_metrics(recs)
+        assessment_status = assess_coverage(parsed.get("collector_coverage") or {}, recs)
+        health_score, health_grade, cluster_risk_score = assessed_health_metrics(recs, assessment_status)
 
         overview = parsed.get("cluster_overview", {})
         logs = parsed.pop("logs", [])
@@ -1579,6 +1591,7 @@ async def _parse_report_background(
             "parse_warnings": parsed.get("parse_warnings", []),
             "node_count": parsed.get("raw_node_count", 0),
             "version": overview.get("version"),
+            "assessment_status": assessment_status,
             "health_score": health_score,
             "health_grade": health_grade,
             "recommendation_count": len(recs),
@@ -1772,6 +1785,7 @@ async def list_reports():
                 row["health_score"] = hs
                 row["health_grade"] = hg
                 row["cluster_risk_score"] = crs
+                row["assessment_status"] = None
                 continue
             try:
                 payload = await store.read_report_payload(row["id"])
@@ -1780,6 +1794,7 @@ async def list_reports():
                     row["health_score"] = hs
                     row["health_grade"] = hg
                     row["cluster_risk_score"] = crs
+                    row["assessment_status"] = report_assessment_status(payload)
                 dx = (payload or {}).get("extended_diagnostics") or {}
                 row["diagnostics_ready"] = _primary_diagnostics_populated(dx)
             except Exception:
@@ -1879,6 +1894,7 @@ async def get_report_overview(report_id: str):
         "report_name": payload.get("report_name"),
         "uploaded_at": payload.get("uploaded_at"),
         "status": payload.get("status"),
+        "assessment_status": report_assessment_status(payload),
         "health_score": hs,
         "health_grade": hg,
         "cluster_risk_score": crs,
@@ -2067,6 +2083,7 @@ async def get_report_triage(report_id: str):
     return {
         "report_id": report_id,
         "report_name": payload.get("report_name"),
+        "assessment_status": report_assessment_status(payload),
         "health_score": hs,
         "health_grade": hg,
         "summary": {
@@ -2530,6 +2547,7 @@ async def get_report_recommendations(report_id: str):
         health_score, health_grade, cluster_risk_score = _resolve_health_metrics(payload)
     return {
         "recommendations": enriched,
+        "assessment_status": report_assessment_status(payload),
         "health_score": health_score,
         "health_grade": health_grade,
         "cluster_risk_score": cluster_risk_score,
