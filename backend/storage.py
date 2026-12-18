@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from bounded_cache import BoundedLRUCache
+from glean_correlator import invalidate_report_cache
 from processing_lifecycle import release_progress_state
 from search_guard import InvalidLogPattern, compile_log_pattern
 from validators import MAX_LOG_SEARCH_WINDOW
@@ -703,6 +704,7 @@ class LocalReportStore(ReportStore):
         deleted = await asyncio.to_thread(self._retry_locked, _delete_row)
         if deleted:
             self._payload_cache.pop(report_id, None)
+            invalidate_report_cache(report_id)
         cleanup_errors: list[str] = []
         try:
             if report_dir.exists():
