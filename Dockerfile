@@ -7,6 +7,9 @@ ENV PYTHONUNBUFFERED=1
 ENV S2RS_DATA_DIR=/data
 ENV S2RS_ENABLE_CLOUD_EXTENSIONS=0
 ENV S2RS_LOCAL_AI_ENABLED=0
+# Explicit opt-in: the container must listen on all interfaces to be reachable
+# through published ports. gunicorn_conf.py defaults to loopback otherwise.
+ENV BIND=0.0.0.0:8000
 
 RUN useradd -m -u 10001 appuser
 

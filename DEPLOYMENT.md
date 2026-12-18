@@ -54,7 +54,8 @@ To test the integrated production setup locally:
    cd ../backend
    source venv/bin/activate
    # Explicitly set the UI directory if needed, or rely on the default relative path
-   S2RS_UI_DIR=../frontend/build uvicorn server:app --host 0.0.0.0 --port 8000
+   # Loopback only. Use --host 0.0.0.0 (or gunicorn with BIND=0.0.0.0:8000) only behind a trusted network boundary.
+   S2RS_UI_DIR=../frontend/build uvicorn server:app --host 127.0.0.1 --port 8000
    ```
 3. **Verify**
    - Navigate to `http://localhost:8000/`. It should immediately redirect to `http://localhost:8000/ui/`.
