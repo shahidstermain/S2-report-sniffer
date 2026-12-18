@@ -358,5 +358,53 @@ class CheckerAlignmentTests(unittest.TestCase):
                 self.assertIsInstance(findings, list)
 
 
+def _thp_node(host: str, enabled: str, defrag: str) -> dict:
+    thp = {"enabled": enabled, "defrag": defrag}
+    if not defrag:
+        del thp["defrag"]
+    return {"hostname": host, "os_checks": {"thp": thp}}
+
+
+class HostCheckAlignmentTests(unittest.TestCase):
+    """D1c: host checks follow System Requirements and Recommendations."""
+
+    def test_thp_madvise_is_within_the_toolbox_criterion(self):
+        findings = _findings_for(
+            {"nodes": [_thp_node(
+                "leaf-1",
+                "always [madvise] never",
+                "always defer defer+madvise [madvise] never",
+            )]},
+            "_check_preinstall_kernel_memory_network",
+        )
+        self.assertNotIn("transparentHugepage", {f["checker_id"] for f in findings})
+
+    def test_thp_outside_never_or_madvise_is_flagged(self):
+        for enabled, defrag in (
+            ("[always] madvise never", "always defer defer+madvise madvise [never]"),
+            ("always madvise [never]", "always defer [defer+madvise] madvise never"),
+        ):
+            with self.subTest(enabled=enabled, defrag=defrag):
+                findings = _findings_for(
+                    {"nodes": [_thp_node("leaf-1", enabled, defrag)]},
+                    "_check_preinstall_kernel_memory_network",
+                )
+                thp = [f for f in findings if f["checker_id"] == "transparentHugepage"]
+                self.assertEqual(1, len(thp))
+                self.assertIn("[never]", thp[0]["remediation"])
+
+    def test_thp_with_only_one_readable_setting_is_unknown(self):
+        findings = _findings_for(
+            {"nodes": [_thp_node("leaf-1", "always madvise [never]", "")]},
+            "_check_preinstall_kernel_memory_network",
+        )
+        self.assertNotIn("transparentHugepage", {f["checker_id"] for f in findings})
+
+    def test_thp_grounding_separates_recommendation_from_toolbox_criterion(self):
+        criterion = get_grounding("transparentHugepage")["criterion"]
+        self.assertIn("[never] or [madvise]", criterion)
+        self.assertIn("recommends disabling THP", criterion)
+
+
 if __name__ == "__main__":
     unittest.main()

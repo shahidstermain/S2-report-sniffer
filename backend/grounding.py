@@ -98,8 +98,10 @@ GROUNDING: dict[str, dict] = {
     # ── Host / OS configuration (Toolbox host checkers, SYSREQ) ──────
     "transparentHugepage": _g(
         DOCUMENTED, SYSREQ,
-        "THP enabled/defrag must read [never] or [madvise] on every node; "
-        "SingleStore Toolbox 'transparentHugepage' checker.",
+        "SingleStore recommends disabling THP ([never]) at boot on every node. "
+        "Sniffer flags a node only when the Toolbox 'transparentHugepage' "
+        "criterion fails: enabled and defrag must each read [never] or "
+        "[madvise]. A missing or unreadable setting is unknown.",
     ),
     "maxOpenFiles": _g(
         DOCUMENTED, SYSREQ,

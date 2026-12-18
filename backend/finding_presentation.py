@@ -3,14 +3,18 @@
 Fresh analyses no longer emit these findings. Reports saved before those changes
 still contain them. ``project_saved_findings`` returns a copy that replaces the
 legacy replication TLS and audit-retention wording, and labels memory findings
-scored against host RAM. It does not mutate the payload it is given and never
-changes scores.
+scored against host RAM and host-check findings scored with criteria that no
+longer apply. It does not mutate the payload it is given and never changes
+scores.
 """
 
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any
+
+from parsers import THP_TOOLBOX_ACCEPTED, thp_selected_value
 
 _TLS_ID = "sdbHCReplicationTlsOnly"
 _AUDIT_ID = "sdbHCAuditlogRetentionPeriod"
@@ -126,7 +130,8 @@ def project_saved_findings(payload: dict) -> dict:
     if isinstance(recommendations, list):
         host_memory = _HostMemoryEvidence(payload)
         projected["recommendations"] = [
-            host_memory.label(_project_finding(item)) for item in recommendations
+            _label_host_check(host_memory.label(_project_finding(item)))
+            for item in recommendations
         ]
     clusters = payload.get("incident_clusters")
     if isinstance(clusters, list):
@@ -235,6 +240,42 @@ class _HostMemoryEvidence:
             if self.container or _LEGACY_OPERATOR_FORMULA in evidence:
                 return CONTAINER_HOST_RAM_NOTE
         return None
+
+
+_NOT_RECOMPUTED = "The stored score was not recomputed."
+_THP_EVIDENCE = re.compile(r"^enabled=(?P<enabled>.*?) defrag=(?P<defrag>.*)$")
+
+
+def _thp_within_toolbox_criterion(finding: dict) -> bool:
+    match = _THP_EVIDENCE.match(str(finding.get("evidence") or "").strip())
+    if not match:
+        return False
+    values = (thp_selected_value(match["enabled"]), thp_selected_value(match["defrag"]))
+    return all(v in THP_TOOLBOX_ACCEPTED for v in values) and "madvise" in values
+
+
+# (checker ID, legacy-evidence predicate, note) for host checks whose criteria
+# changed in D1c. The saved wording stays as stored; only a label is added.
+_HOST_CHECK_RULES = (
+    (
+        "transparentHugepage",
+        _thp_within_toolbox_criterion,
+        "this saved finding flagged THP set to [madvise], which the Toolbox "
+        f"transparentHugepage criterion accepts. {_NOT_RECOMPUTED}",
+    ),
+)
+
+
+def _label_host_check(finding: Any) -> Any:
+    if not isinstance(finding, dict) or finding.get("historical_note"):
+        return finding
+    checker_id = str(finding.get("checker_id") or "")
+    for rule_id, is_legacy, note in _HOST_CHECK_RULES:
+        if rule_id == checker_id and is_legacy(finding):
+            finding["historical_advice"] = True
+            finding["historical_note"] = note
+            break
+    return finding
 
 
 def _as_dict(value: Any) -> dict:

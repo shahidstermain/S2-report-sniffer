@@ -30,6 +30,7 @@ from archive_security import (
     validate_member_size,
     validate_zip_info,
 )
+from grounding import SYSREQ as SYSTEM_REQUIREMENTS_URL
 from storage_retention import max_timeline_rows
 
 logger = logging.getLogger(__name__)
@@ -1875,6 +1876,27 @@ def parse_top(node_path: str) -> dict:
     return result
 
 
+# Toolbox `transparentHugepage`: enabled and defrag must each read [never] or
+# [madvise]. The documented recommendation is still to disable THP ([never]).
+THP_TOOLBOX_ACCEPTED = ("never", "madvise")
+
+
+def thp_selected_value(raw) -> str | None:
+    """The bracketed selection in a THP sysfs file, or None when unreadable."""
+    m = re.search(r"\[([^\]\s]+)\]", str(raw or ""))
+    return m.group(1).lower() if m else None
+
+
+def thp_status(active, active_defrag) -> str:
+    """`disabled`, `madvise`, `enabled` (outside the Toolbox criterion) or `unknown`."""
+    known = [str(v).lower() for v in (active, active_defrag) if v and str(v).lower() != "unknown"]
+    if any(v not in THP_TOOLBOX_ACCEPTED for v in known):
+        return "enabled"
+    if len(known) < 2:
+        return "unknown"
+    return "disabled" if known == ["never", "never"] else "madvise"
+
+
 def parse_thp(node_path: str) -> dict:
     thp_dir = os.path.join(node_path, "transparentHugepage")
     if not os.path.isdir(thp_dir):
@@ -1893,14 +1915,10 @@ def parse_thp(node_path: str) -> dict:
             content = content.strip()
             result[f] = content
             if f == "enabled":
-                # Parse [never] / [always] / [madvise]
-                m = re.search(r'\[(\w+)\]', content)
-                result["active"] = m.group(1) if m else "unknown"
+                result["active"] = thp_selected_value(content) or "unknown"
             elif f == "defrag":
-                # Parse [never] / [always] / [madvise]
-                m = re.search(r'\[(\w+)\]', content)
-                result["active_defrag"] = m.group(1) if m else "unknown"
-    result["status"] = "disabled" if result.get("active") == "never" and result.get("active_defrag") == "never" else "enabled"
+                result["active_defrag"] = thp_selected_value(content) or "unknown"
+    result["status"] = thp_status(result.get("active"), result.get("active_defrag"))
     return result
 
 
@@ -6042,7 +6060,7 @@ def build_config_health(nodes: list) -> dict:
     health = {"os_checks": [], "variable_consistency": {}, "license": None}
 
     # Aggregate OS checks
-    thp_status = {}
+    thp_by_host = {}
     sysctl_checks = {}
     process_limits_checks = {}
 
@@ -6052,7 +6070,7 @@ def build_config_health(nodes: list) -> dict:
         hostname = node["hostname"]
         # THP
         thp = node.get("os_checks", {}).get("thp", {})
-        thp_status[hostname] = thp.get("status", "unknown")
+        thp_by_host[hostname] = thp.get("status", "unknown")
 
         # Sysctl
         for param, check in node.get("os_checks", {}).get("sysctl", {}).items():
@@ -6074,20 +6092,23 @@ def build_config_health(nodes: list) -> dict:
     # Build OS checks list
     # THP check — parse_thp() returns status=unknown when the collector
     # directory is missing. That sentinel is not evidence THP is enabled.
-    thp_failures = [h for h, s in thp_status.items() if s == "enabled"]
-    thp_unknown = [h for h, s in thp_status.items() if s == "unknown"]
+    thp_failures = [h for h, s in thp_by_host.items() if s == "enabled"]
+    thp_measured = [h for h, s in thp_by_host.items() if s in ("disabled", "madvise")]
     if thp_failures:
         thp_detail = f"THP enabled on: {', '.join(thp_failures)}"
-    elif thp_unknown and not any(s == "disabled" for s in thp_status.values()):
+        thp_check_status = "fail"
+    elif not thp_measured:
         thp_detail = "THP collector unavailable; status unknown"
+        thp_check_status = "unknown"
     else:
-        thp_detail = "THP disabled on all measured nodes"
+        thp_detail = "THP enabled and defrag read [never] or [madvise] on all measured nodes"
+        thp_check_status = "pass"
     health["os_checks"].append({
         "name": "Transparent Huge Pages",
-        "status": "fail" if thp_failures else "pass",
-        "severity": "critical" if thp_failures else "pass",
+        "status": thp_check_status,
+        "severity": {"fail": "critical", "unknown": "unknown"}.get(thp_check_status, "pass"),
         "detail": thp_detail,
-        "doc_link": "https://docs.singlestore.com/db/v9.0/setup/before-you-start/system-requirements/",
+        "doc_link": SYSTEM_REQUIREMENTS_URL,
         "remediation": "echo never > /sys/kernel/mm/transparent_hugepage/enabled and persist in rc.local / tuned profile."
     })
 
@@ -6179,7 +6200,7 @@ def generate_recommendations(report: dict) -> list:
                 description="THP causes latency spikes and memory fragmentation for SingleStore. This is a critical production configuration issue.",
                 evidence=check["detail"],
                 remediation="echo never > /sys/kernel/mm/transparent_hugepage/enabled and persist in rc.local / tuned profile.",
-                doc_link="https://docs.singlestore.com/db/v9.0/setup/before-you-start/system-requirements/",
+                doc_link=SYSTEM_REQUIREMENTS_URL,
                 related_views=["transparentHugepage"], nodes=[],
             )
 

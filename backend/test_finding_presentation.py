@@ -420,5 +420,77 @@ class ProjectHostMemoryFindingsTests(unittest.TestCase):
         self.assertNotIn("historical_advice", by_id[3])
 
 
+def _host_finding(finding_id, checker_id, severity, title, description, evidence, remediation, risk=50):
+    return {
+        "id": finding_id,
+        "checker_id": checker_id,
+        "severity": severity,
+        "category": "Environment",
+        "title": title,
+        "description": description,
+        "evidence": evidence,
+        "remediation": remediation,
+        "risk_score": risk,
+        "nodes": ["leaf-1"],
+        "triage": {"priority": 2, "recommended_action": remediation},
+    }
+
+
+def _host_payload(*findings):
+    return {
+        "health_score": 72,
+        "health_grade": "C",
+        "cluster_risk_score": 28,
+        "recommendations": list(findings),
+    }
+
+
+class ProjectHostCheckFindingsTests(unittest.TestCase):
+    """D1c: saved host-check findings scored with criteria that changed."""
+
+    def _assert_labelled_without_rescoring(self, payload, labelled_ids, phrase):
+        original = copy.deepcopy(payload)
+        projected = project_saved_findings(payload)
+        self.assertEqual(original, payload)
+        self.assertEqual((72, "C", 28), (
+            projected["health_score"], projected["health_grade"], projected["cluster_risk_score"]
+        ))
+        by_id = {row["id"]: row for row in projected["recommendations"]}
+        for saved in original["recommendations"]:
+            row = by_id[saved["id"]]
+            for key in ("id", "checker_id", "severity", "title", "description",
+                        "evidence", "remediation", "risk_score", "nodes", "triage"):
+                self.assertEqual(saved[key], row[key])
+            if saved["id"] in labelled_ids:
+                self.assertTrue(row["historical_advice"], saved["checker_id"])
+                self.assertIn(phrase, row["historical_note"])
+                self.assertIn("stored score was not recomputed", row["historical_note"])
+            else:
+                self.assertNotIn("historical_advice", row)
+        self.assertEqual(projected, project_saved_findings(projected))
+        return by_id
+
+    def test_saved_thp_finding_on_madvise_is_labelled(self):
+        payload = _host_payload(
+            _host_finding(
+                1, "transparentHugepage", "critical",
+                "Transparent Huge Pages enabled on leaf-1",
+                "THP causes memory latency jitter and is unsupported for production SingleStore tuning.",
+                "enabled=always [madvise] never defrag=always defer defer+madvise [madvise] never",
+                "Set enabled and defrag to [never] and persist via rc.local or tuned profile.",
+                90,
+            ),
+            _host_finding(
+                2, "transparentHugepage", "critical",
+                "Transparent Huge Pages enabled on leaf-2",
+                "THP causes memory latency jitter and is unsupported for production SingleStore tuning.",
+                "enabled=[always] madvise never defrag=always defer defer+madvise madvise [never]",
+                "Set enabled and defrag to [never] and persist via rc.local or tuned profile.",
+                90,
+            ),
+        )
+        self._assert_labelled_without_rescoring(payload, {1}, "[madvise]")
+
+
 if __name__ == "__main__":
     unittest.main()

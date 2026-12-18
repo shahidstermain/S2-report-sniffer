@@ -603,9 +603,20 @@ class TestBuildConfigHealth(unittest.TestCase):
         }]
         health = build_config_health(nodes)
         thp = next(c for c in health["os_checks"] if c["name"] == "Transparent Huge Pages")
-        self.assertEqual(thp["status"], "pass")
+        self.assertEqual(thp["status"], "unknown")
         self.assertNotIn("THP enabled", thp["detail"])
         self.assertIn("unknown", thp["detail"].lower())
+
+    def test_madvise_thp_passes_the_toolbox_criterion(self):
+        nodes = [{
+            "hostname": "leaf-1",
+            "os_checks": {"thp": {"status": "madvise", "active": "madvise", "active_defrag": "never"}},
+        }]
+        health = build_config_health(nodes)
+        thp = next(c for c in health["os_checks"] if c["name"] == "Transparent Huge Pages")
+        self.assertEqual(thp["status"], "pass")
+        self.assertIn("[never] or [madvise]", thp["detail"])
+        self.assertIn("system-requirements-and-recommendations", thp["doc_link"])
 
     def test_enabled_thp_status_still_fails(self):
         """Measured THP enabled must still fail config health."""
@@ -623,6 +634,35 @@ class TestBuildConfigHealth(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = parse_thp(tmp)
         self.assertEqual(result, {"status": "unknown"})
+
+    def _parse_thp_files(self, files: dict) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            thp_dir = os.path.join(tmp, "transparentHugepage")
+            os.makedirs(thp_dir)
+            for name, content in files.items():
+                with open(os.path.join(thp_dir, name), "w") as f:
+                    f.write(content)
+            return parse_thp(tmp)
+
+    def test_parse_thp_status_follows_the_toolbox_criterion(self):
+        cases = (
+            ({"enabled": "always madvise [never]\n", "defrag": "always defer defer+madvise madvise [never]\n"}, "disabled"),
+            ({"enabled": "always [madvise] never\n", "defrag": "always defer defer+madvise [madvise] never\n"}, "madvise"),
+            ({"enabled": "always madvise [never]\n", "defrag": "always defer [defer+madvise] madvise never\n"}, "enabled"),
+            ({"enabled": "[always] madvise never\n"}, "enabled"),
+            ({"enabled": "always madvise [never]\n"}, "unknown"),
+            ({}, "unknown"),
+        )
+        for files, expected in cases:
+            with self.subTest(files=files):
+                self.assertEqual(expected, self._parse_thp_files(files)["status"])
+
+    def test_parse_thp_keeps_compound_defrag_values(self):
+        result = self._parse_thp_files({
+            "enabled": "always madvise [never]\n",
+            "defrag": "always defer [defer+madvise] madvise never\n",
+        })
+        self.assertEqual("defer+madvise", result["active_defrag"])
 
 
 class TestParsingHelpers(unittest.TestCase):
