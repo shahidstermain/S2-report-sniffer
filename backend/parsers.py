@@ -6408,7 +6408,7 @@ def generate_recommendations(report: dict) -> list:
                 title="Open files limit (nofile) too low",
                 description="SingleStore requires high file descriptor limits. Insufficient limits cause failures under load, especially for columnstore workloads.",
                 evidence=check["detail"],
-                remediation='Add "memsql soft nofile 1000000" and "memsql hard nofile 1000000" to /etc/security/limits.conf and restart memsqld.',
+                remediation='Add "memsql soft nofile 1024000" and "memsql hard nofile 1024000" to /etc/security/limits.conf and restart memsqld.',
                 doc_link=SYSTEM_REQUIREMENTS_URL,
                 related_views=["memsqldProcessLimits", "securityLimits"], nodes=[],
             )

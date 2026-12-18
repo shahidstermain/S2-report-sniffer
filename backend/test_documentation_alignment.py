@@ -714,6 +714,9 @@ class HostCheckAlignmentTests(unittest.TestCase):
             recs = generate_recommendations(report)
         rule = [r for r in recs if r["title"] == "Open files limit (nofile) too low"]
         self.assertEqual(get_grounding("maxOpenFiles")["source"], rule[0]["doc_link"])
+        self.assertIn("nofile 1024000", rule[0]["remediation"])
+        self.assertNotIn("1000000", rule[0]["remediation"])
+        self.assertIn("1024000", get_grounding("maxOpenFiles")["criterion"])
 
     def test_thp_grounding_separates_recommendation_from_toolbox_criterion(self):
         criterion = get_grounding("transparentHugepage")["criterion"]
