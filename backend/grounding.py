@@ -119,8 +119,9 @@ GROUNDING: dict[str, dict] = {
     ),
     "minFreeKbytes": _g(
         DOCUMENTED, SYSREQ,
-        "vm.min_free_kbytes should be 1% of system RAM or 4 GB, whichever is "
-        "smaller (Toolbox 'minFreeKbytes').",
+        "vm.min_free_kbytes should be at least 1% of system RAM or 4 GB, "
+        "whichever is smaller (Toolbox 'minFreeKbytes'). Sniffer takes RAM "
+        "from host `free`; without it the setting is unassessed.",
     ),
     "vmMaxMapCount": _g(
         DOCUMENTED, SYSREQ,

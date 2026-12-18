@@ -400,6 +400,40 @@ class HostCheckAlignmentTests(unittest.TestCase):
         )
         self.assertNotIn("transparentHugepage", {f["checker_id"] for f in findings})
 
+    def _min_free_findings(self, min_free_kbytes, memory):
+        node = {
+            "hostname": "leaf-1",
+            "metrics": {"memory": memory, "sys_info": {"vm.min_free_kbytes": min_free_kbytes}},
+        }
+        return [
+            f for f in _findings_for({"nodes": [node]}, "_check_missing_checkers")
+            if f["checker_id"] == "minFreeKbytes"
+        ]
+
+    def test_min_free_kbytes_floor_is_one_percent_of_small_host_ram(self):
+        # 8 GiB host: 1% of RAM is 83886 kB, below the old fixed 153600 kB.
+        self.assertEqual([], self._min_free_findings("100000", {"total_mb": 8192}))
+        low = self._min_free_findings("80000", {"total_mb": 8192})
+        self.assertEqual(1, len(low))
+        self.assertIn("recommended_min=83886", low[0]["evidence"])
+        self.assertIn("vm.min_free_kbytes=83886", low[0]["remediation"])
+        self.assertNotIn("153600", low[0]["evidence"] + low[0]["remediation"])
+
+    def test_min_free_kbytes_floor_caps_at_4_gb_on_large_hosts(self):
+        # 512 GiB host: 1% of RAM exceeds 4 GB, so the floor is 4194304 kB.
+        low = self._min_free_findings("200000", {"total_mb": 524288})
+        self.assertEqual(1, len(low))
+        self.assertIn("recommended_min=4194304", low[0]["evidence"])
+        self.assertEqual([], self._min_free_findings("4194304", {"total_mb": 524288}))
+
+    def test_min_free_kbytes_is_unassessed_without_host_ram(self):
+        self.assertEqual([], self._min_free_findings("1000", {}))
+
+    def test_min_free_kbytes_grounding_states_the_documented_floor(self):
+        criterion = get_grounding("minFreeKbytes")["criterion"]
+        self.assertIn("1% of system RAM or 4 GB, whichever is smaller", criterion)
+        self.assertIn("unassessed", criterion)
+
     def test_thp_grounding_separates_recommendation_from_toolbox_criterion(self):
         criterion = get_grounding("transparentHugepage")["criterion"]
         self.assertIn("[never] or [madvise]", criterion)

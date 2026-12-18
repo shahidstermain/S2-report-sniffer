@@ -7,7 +7,12 @@ from datetime import datetime, timezone
 
 import units
 from grounding import get_grounding, resolve_doc_link
-from parsers import host_ram_is_memory_capacity, thp_selected_value, thp_status
+from parsers import (
+    host_ram_is_memory_capacity,
+    min_free_kbytes_floor,
+    thp_selected_value,
+    thp_status,
+)
 
 
 SEVERITY_WEIGHT = {"critical": 85, "warning": 55, "info": 20}
@@ -537,16 +542,21 @@ class _CheckerState:
             sys_info = metrics.get("sys_info", {})
             mem = metrics.get("memory", {})
 
-            min_free = sys_info.get("vm.min_free_kbytes")
-            if min_free and str(min_free).isdigit() and int(min_free) < 153600:
+            min_free = str(sys_info.get("vm.min_free_kbytes") or "").strip()
+            ram_mb = mem.get("total_mb")
+            min_free_floor = min_free_kbytes_floor(ram_mb)
+            if min_free.isdigit() and min_free_floor is not None and int(min_free) < min_free_floor:
                 self._add(
                     checker_id="minFreeKbytes",
                     severity="warning",
                     category="Pre-installation",
                     title="vm.min_free_kbytes is too low",
                     description="A low min_free_kbytes can cause memory allocation stalls.",
-                    evidence=f"Node {host} has {min_free} (Recommended: 153600+)",
-                    remediation="sysctl -w vm.min_free_kbytes=153600",
+                    evidence=(
+                        f"vm.min_free_kbytes={min_free} recommended_min={min_free_floor} "
+                        f"(1% of RAM={ram_mb} MB, capped at 4 GB)"
+                    ),
+                    remediation=f"sysctl -w vm.min_free_kbytes={min_free_floor}",
                     confidence=0.9,
                     nodes=[host],
                     tags={"os-config", "memory"}

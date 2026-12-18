@@ -30,6 +30,8 @@ from parsers import (
     parse_uptime,
     parse_thp,
     parse_sysctl_checks,
+    assess_min_free_kbytes,
+    min_free_kbytes_floor,
     classify_dmesg_events,
     get_critical_log_patterns,
     get_dmesg_patterns,
@@ -656,6 +658,37 @@ class TestBuildConfigHealth(unittest.TestCase):
         for files, expected in cases:
             with self.subTest(files=files):
                 self.assertEqual(expected, self._parse_thp_files(files)["status"])
+
+    def _parse_sysctl(self, text: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "sysctl"))
+            with open(os.path.join(tmp, "sysctl", "sysctl_stdout"), "w") as f:
+                f.write(text)
+            return parse_sysctl_checks(tmp)
+
+    def test_min_free_kbytes_floor_is_one_percent_of_ram_capped_at_4_gb(self):
+        self.assertEqual(83886, min_free_kbytes_floor(8192))
+        self.assertEqual(4194304, min_free_kbytes_floor(524288))
+        for unknown in (None, 0, "", "bad"):
+            self.assertIsNone(min_free_kbytes_floor(unknown))
+
+    def test_sysctl_min_free_kbytes_is_not_judged_against_a_fixed_floor(self):
+        checks = self._parse_sysctl("vm.min_free_kbytes = 100000\n")
+        self.assertEqual("not_assessed", checks["vm.min_free_kbytes"]["status"])
+        assess_min_free_kbytes(checks, {"total_mb": 8192})
+        self.assertEqual("pass", checks["vm.min_free_kbytes"]["status"])
+        self.assertEqual(83886, checks["vm.min_free_kbytes"]["recommended_min"])
+        assess_min_free_kbytes(checks, {"total_mb": 524288})
+        self.assertEqual("fail", checks["vm.min_free_kbytes"]["status"])
+        assess_min_free_kbytes(checks, {})
+        self.assertEqual("not_assessed", checks["vm.min_free_kbytes"]["status"])
+        self.assertIsNone(checks["vm.min_free_kbytes"]["recommended_min"])
+
+    def test_config_health_skips_unassessed_sysctl_values(self):
+        checks = self._parse_sysctl("vm.min_free_kbytes = 100000\n")
+        health = build_config_health([{"hostname": "leaf-1", "os_checks": {"sysctl": checks}}])
+        names = {c["name"] for c in health["os_checks"]}
+        self.assertNotIn("sysctl vm.min_free_kbytes", names)
 
     def test_parse_thp_keeps_compound_defrag_values(self):
         result = self._parse_thp_files({

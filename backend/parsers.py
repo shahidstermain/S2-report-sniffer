@@ -1596,6 +1596,7 @@ def parse_node_directory(
     node["os_checks"]["thp"] = parse_thp(node_path)
     node["os_checks"]["sysctl"] = parse_sysctl_checks(node_path)
     sysctl_data = node["os_checks"].get("sysctl", {})
+    assess_min_free_kbytes(sysctl_data, node["metrics"]["memory"])
     cgroup_info = parse_cgroup_info(node_path)
     node["os_checks"]["cgroup_info"] = cgroup_info
     ssl_perm = parse_ssl_files_and_datadir_permissions(node_path)
@@ -1935,7 +1936,8 @@ def parse_sysctl_checks(node_path: str) -> dict:
         "net.core.rmem_max": {"min": 8388608, "severity": "warning"},
         "vm.overcommit_memory": {"min": 0, "max": 0, "severity": "warning"},
         "vm.overcommit_ratio": {"min": 90, "max": 90, "severity": "warning"},
-        "vm.min_free_kbytes": {"min": 153600, "severity": "warning"},
+        # The documented floor depends on host RAM; see assess_min_free_kbytes().
+        "vm.min_free_kbytes": {},
         "kernel.sched_rt_runtime_us": {"min": 950000, "severity": "warning"},
     }
     for line in content.split('\n'):
@@ -1948,7 +1950,7 @@ def parse_sysctl_checks(node_path: str) -> dict:
                     checks[param] = {
                         "value": val,
                         "numeric": safe_int(val),
-                        "status": "pass",
+                        "status": "pass" if rules else "not_assessed",
                     }
                     if "min" in rules and safe_int(val) < rules["min"]:
                         checks[param]["status"] = "fail"
@@ -1957,6 +1959,39 @@ def parse_sysctl_checks(node_path: str) -> dict:
                         checks[param]["status"] = "warn"
                         checks[param]["severity"] = rules["severity"]
     return checks
+
+
+MIN_FREE_KBYTES_CAP = 4 * 1024 * 1024
+
+
+def min_free_kbytes_floor(total_mb) -> int | None:
+    """Documented vm.min_free_kbytes floor: 1% of host RAM or 4 GB, whichever is smaller."""
+    if isinstance(total_mb, bool):
+        return None
+    try:
+        ram_mb = float(total_mb)
+    except (TypeError, ValueError):
+        return None
+    if ram_mb <= 0:
+        return None
+    return min(int(ram_mb * 1024 * 0.01), MIN_FREE_KBYTES_CAP)
+
+
+def assess_min_free_kbytes(sysctl_checks: dict, memory: dict) -> None:
+    """Judge vm.min_free_kbytes against host RAM from `free`; unknown RAM stays unassessed."""
+    entry = sysctl_checks.get("vm.min_free_kbytes")
+    if not isinstance(entry, dict):
+        return
+    floor = min_free_kbytes_floor((memory or {}).get("total_mb"))
+    entry["recommended_min"] = floor
+    entry.pop("severity", None)
+    if floor is None or not str(entry.get("value", "")).strip().isdigit():
+        entry["status"] = "not_assessed"
+    elif int(entry["value"]) < floor:
+        entry["status"] = "fail"
+        entry["severity"] = "warning"
+    else:
+        entry["status"] = "pass"
 
 
 def _parse_cgroup_byte_value(raw: str) -> int | None:
@@ -6074,6 +6109,8 @@ def build_config_health(nodes: list) -> dict:
 
         # Sysctl
         for param, check in node.get("os_checks", {}).get("sysctl", {}).items():
+            if check.get("status") == "not_assessed":
+                continue
             if param not in sysctl_checks:
                 sysctl_checks[param] = {}
             sysctl_checks[param][hostname] = check

@@ -263,6 +263,14 @@ _HOST_CHECK_RULES = (
         "this saved finding flagged THP set to [madvise], which the Toolbox "
         f"transparentHugepage criterion accepts. {_NOT_RECOMPUTED}",
     ),
+    (
+        "minFreeKbytes",
+        lambda f: "(Recommended: 153600+)" in str(f.get("evidence") or "")
+        or _exact(f.get("remediation"), "sysctl -w vm.min_free_kbytes=153600"),
+        "this saved finding compared vm.min_free_kbytes with a fixed 153600 kB "
+        "floor instead of the documented 1% of system RAM or 4 GB, whichever "
+        f"is smaller. {_NOT_RECOMPUTED}",
+    ),
 )
 
 

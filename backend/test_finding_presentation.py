@@ -491,6 +491,25 @@ class ProjectHostCheckFindingsTests(unittest.TestCase):
         )
         self._assert_labelled_without_rescoring(payload, {1}, "[madvise]")
 
+    def test_saved_min_free_kbytes_finding_on_fixed_floor_is_labelled(self):
+        payload = _host_payload(
+            _host_finding(
+                1, "minFreeKbytes", "warning",
+                "vm.min_free_kbytes is too low",
+                "A low min_free_kbytes can cause memory allocation stalls.",
+                "Node leaf-1 has 100000 (Recommended: 153600+)",
+                "sysctl -w vm.min_free_kbytes=153600",
+            ),
+            _host_finding(
+                2, "minFreeKbytes", "warning",
+                "vm.min_free_kbytes is too low",
+                "A low min_free_kbytes can cause memory allocation stalls.",
+                "vm.min_free_kbytes=80000 recommended_min=83886 (1% of RAM=8192 MB, capped at 4 GB)",
+                "sysctl -w vm.min_free_kbytes=83886",
+            ),
+        )
+        self._assert_labelled_without_rescoring(payload, {1}, "1% of system RAM or 4 GB")
+
 
 if __name__ == "__main__":
     unittest.main()
