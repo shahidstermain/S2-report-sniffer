@@ -134,7 +134,6 @@ a = Analysis(
         'aiohappyeyeballs',
         'aiosignal',
         'attrs',
-        'fsspec',
         'packaging',
         'rpds',
         'propcache',

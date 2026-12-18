@@ -10,7 +10,9 @@ S2 Report Sniffer is a **local-first, offline diagnostic tool** for SingleStore 
 
 **Core flow:** Upload archive → `server.py` validates & extracts → `parsers.py` walks the directory tree → `superchecker.py` scores findings → `storage.py` persists to SQLite → React UI renders dashboard.
 
-**Important: upload is asynchronous.** The upload endpoint returns as soon as the report is *accepted*; parsing/scoring then continues in a tracked `asyncio` background task (`server.py::_background_tasks` / `_run_analysis_job`). The SQLite row sits in a `processing` state until the job finishes. On desktop, `processing_lifecycle.py` installs restart/cancellation recovery guards so a row is never stuck in `processing` forever (installed by `desktop_entry.py` before uvicorn accepts requests). Frontend polls `getReportStatus` to watch this.
+**Important: upload is asynchronous and durable.** The upload endpoint stores the report stub, enqueues a row in the `analysis_jobs` SQLite table (`store.enqueue_analysis_job`), and returns once the report is *accepted*. It does not start a fire-and-forget parsing task. `services/analysis_jobs.py` (`AnalysisJobRunner`) runs a bounded worker pool (`S2RS_ANALYSIS_WORKERS`, clamped to 1-4, default 1). Each worker claims a job transactionally (`claim_analysis_job`), holds a lease (`lease_expires_at`, renewed with `renew_analysis_job`), and runs `server.py::_run_analysis_job`, which calls `_parse_report_background`. A worker that no longer owns the lease does not finish the job. The report row sits in `processing` until the job finishes. Frontend polls `getReportStatus` to watch this.
+
+Restart recovery is installed on desktop only: `desktop_entry.py` calls `processing_lifecycle.install_processing_lifecycle_guards` before uvicorn accepts requests. That runs `recover_interrupted_reports` for rows orphaned by a prior process and wraps `_parse_report_background` so cancellation or timeout writes a terminal `error` status. `_track_background_task` (`server.py`) tracks only process-lifecycle tasks (startup storage maintenance and exit signalling), never upload parsing.
 
 ---
 

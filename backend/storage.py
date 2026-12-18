@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from bounded_cache import BoundedLRUCache
+from processing_lifecycle import release_progress_state
 from validators import MAX_LOG_SEARCH_WINDOW
 
 logger = logging.getLogger(__name__)
@@ -671,6 +672,8 @@ class LocalReportStore(ReportStore):
         return superseded
 
     async def delete_report(self, report_id: str) -> bool:
+        # Drop progress-coalescing state so a deleted report leaves no residue.
+        release_progress_state(report_id)
         payload_path = self._report_payload_path(report_id)
         report_dir = payload_path.parent
 

@@ -220,6 +220,14 @@ def test_parse_background_persists_payload_before_ready_status():
     assert write_idx < ready_idx
 
 
+@pytest.fixture(autouse=True)
+def _isolate_progress_state():
+    # The progress-coalescing map is module-level; keep tests independent.
+    lifecycle._last_progress_write.clear()
+    yield
+    lifecycle._last_progress_write.clear()
+
+
 def test_progress_updates_are_coalesced_but_terminal_status_is_never_skipped(monkeypatch):
     store = FakeStore()
     times = iter([100.0, 100.1])
@@ -325,3 +333,16 @@ def test_installation_is_idempotent():
     wrapped_parser = server_module._parse_report_background
     lifecycle.install_parser_guard(server_module, timeout_s=0)
     assert server_module._parse_report_background is wrapped_parser
+
+
+def test_deleting_report_mid_processing_releases_progress_state(tmp_path):
+    store = LocalReportStore(tmp_path / "data")
+    report_id = "00000000-0000-0000-0000-00000000d001"
+    asyncio.run(store.create_report_stub(report_id, "Mid-processing", 1, "directory"))
+    lifecycle.install_progress_write_coalescing(store, min_interval_s=60.0)
+
+    asyncio.run(store.update_report_fields(report_id, {"progress_json": json.dumps({"pct": 40})}))
+    assert report_id in lifecycle._last_progress_write
+
+    assert asyncio.run(store.delete_report(report_id)) is True
+    assert report_id not in lifecycle._last_progress_write

@@ -2079,7 +2079,6 @@ def build_ai_export_json(payload: dict[str, Any], report_id: str = "") -> dict[s
     # Workload contention & processlist
     processlist = overview.get("processlist") or []
     blocked_queries = overview.get("blocked_queries") or []
-    wm = normalized.get("workload_management") or overview.get("workload_management") or []
     query_analysis = normalized.get("query_analysis") if isinstance(normalized.get("query_analysis"), dict) else {}
 
     active_queries: list[dict[str, Any]] = []

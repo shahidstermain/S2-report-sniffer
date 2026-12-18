@@ -40,6 +40,9 @@ _DEFAULT_PROGRESS_WRITE_INTERVAL_S = 0.75
 _DEFAULT_PROCESSING_TIMEOUT_S = 4 * 60 * 60
 _TERMINAL_STATUSES = frozenset({"ready", "error"})
 _monotonic = time.monotonic
+# Last accepted progress-only write per report id. Module-level so that deleting
+# a report can drop its entry via ``release_progress_state``.
+_last_progress_write: dict[str, float] = {}
 
 
 def _positive_float_env(name: str, default: float) -> float:
@@ -211,6 +214,11 @@ async def recover_interrupted_reports(store: Any) -> int:
     return handled
 
 
+def release_progress_state(report_id: str) -> None:
+    """Forget coalescing state for a report that is being deleted."""
+    _last_progress_write.pop(report_id, None)
+
+
 def install_progress_write_coalescing(
     store: Any,
     *,
@@ -230,7 +238,6 @@ def install_progress_write_coalescing(
         else max(0.0, float(min_interval_s))
     )
     original_update = store.update_report_fields
-    last_progress_write: dict[str, float] = {}
 
     async def coalesced_update(report_id: str, fields: dict[str, Any]) -> None:
         field_names = set(fields)
@@ -239,13 +246,13 @@ def install_progress_write_coalescing(
 
         if progress_only and interval > 0:
             now = _monotonic()
-            previous = last_progress_write.get(report_id)
+            previous = _last_progress_write.get(report_id)
             if previous is not None and now - previous < interval:
                 return
-            last_progress_write[report_id] = now
+            _last_progress_write[report_id] = now
 
         if terminal:
-            last_progress_write.pop(report_id, None)
+            _last_progress_write.pop(report_id, None)
 
         await original_update(report_id, fields)
 
