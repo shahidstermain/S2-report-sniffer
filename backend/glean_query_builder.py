@@ -1,11 +1,12 @@
 """Anonymized fingerprints and schema-driven arguments for local Glean MCP.
 
 The outbound query is built only from fields the live ``search`` inputSchema
-declares. Recency windows are applied later, when result timestamps come back.
+declares. No inline operators (such as ``app:`` or ``updated:``) are invented.
 """
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
@@ -15,9 +16,11 @@ _VERSION_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 _CHECKER_RE = re.compile(r"[^A-Za-z0-9_.-]")
 _CASE_ID_RE = re.compile(r"^[0-9]{1,10}$")
 _QUERY_FIELDS = ("query", "q", "text", "prompt", "keywords")
-_BLOCKED_FIELDS = frozenset(
-    {"updated", "app", "after", "before", "url", "command", "token", "authorization", "args"}
-)
+_BLOCKED_FIELDS = frozenset({"before", "url", "command", "token", "authorization", "args"})
+_ALLOWED_APPS = frozenset({"zendesk", "slack"})
+_APP_RECENCY_DAYS: dict[str, int] = {"zendesk": 90, "slack": 30}
+_MAX_NUM_RESULTS = 8
+_USER_GOAL = "Find relevant Zendesk cases and Slack threads for anonymized cluster issue fingerprints"
 _SENSITIVE_STRING_KEYS = frozenset(
     {
         "sample",
@@ -173,6 +176,24 @@ def _is_string_schema(spec: object) -> bool:
     return isinstance(kind, list) and "string" in kind
 
 
+def _is_int_schema(spec: object) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    kind = spec.get("type")
+    if kind in ("integer", "number"):
+        return True
+    return isinstance(kind, list) and any(item in ("integer", "number") for item in kind)
+
+
+def _is_bool_schema(spec: object) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    kind = spec.get("type")
+    if kind == "boolean":
+        return True
+    return isinstance(kind, list) and "boolean" in kind
+
+
 def _keyword_text(fingerprint: dict[str, Any], case_id: str | None) -> str:
     parts: list[str] = []
     version = str(fingerprint.get("version") or "").strip()
@@ -186,6 +207,11 @@ def _keyword_text(fingerprint: dict[str, Any], case_id: str | None) -> str:
             parts.append(title)
     if case_id and "app:" not in case_id and "updated:" not in case_id:
         parts.append(case_id)
+    if not parts:
+        for checker in (fingerprint.get("checker_ids") or [])[:5]:
+            text = str(checker or "").strip()
+            if text and "app:" not in text and "updated:" not in text:
+                parts.append(text)
     return " ".join(parts)
 
 
@@ -214,6 +240,10 @@ def build_tool_arguments(
     input_schema: dict[str, Any] | None,
     fingerprint: dict[str, Any],
     case_id: str | None,
+    *,
+    app: str | None = None,
+    num_results: int = _MAX_NUM_RESULTS,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Map the fingerprint onto the live search inputSchema and nothing else."""
     schema = input_schema if isinstance(input_schema, dict) else {}
@@ -225,6 +255,26 @@ def build_tool_arguments(
             if name in properties and name not in _BLOCKED_FIELDS and _is_string_schema(properties.get(name)):
                 arguments[name] = keywords
                 break
+    if "_user_goal" in properties and _is_string_schema(properties.get("_user_goal")):
+        arguments["_user_goal"] = _USER_GOAL
+    normalized_app = (app or "").strip().lower()
+    if normalized_app in _ALLOWED_APPS:
+        if "app" in properties and _is_string_schema(properties.get("app")):
+            arguments["app"] = normalized_app
+        moment = now or datetime.now(timezone.utc)
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        days = _APP_RECENCY_DAYS[normalized_app]
+        cutoff = (moment - timedelta(days=days)).strftime("%Y-%m-%d")
+        if "after" in properties and _is_string_schema(properties.get("after")):
+            arguments["after"] = cutoff
+        elif "updated" in properties and _is_string_schema(properties.get("updated")):
+            arguments["updated"] = "past_month" if days <= 30 else cutoff
+    if "num_results" in properties and _is_int_schema(properties.get("num_results")):
+        capped = max(1, min(int(num_results), _MAX_NUM_RESULTS))
+        arguments["num_results"] = capped
+    if "sort_by_recency" in properties and _is_bool_schema(properties.get("sort_by_recency")):
+        arguments["sort_by_recency"] = True
     for name, value in _map_structured(properties, fingerprint, case_id).items():
         if name not in arguments and name not in _QUERY_FIELDS:
             arguments[name] = value

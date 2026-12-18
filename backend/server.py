@@ -3063,6 +3063,25 @@ def _open_glean_client(settings: dict[str, Any]) -> GleanMcpClient | StdioGleanM
     return StdioGleanMcpClient(command, args)
 
 
+def _merge_glean_results(results: list[dict[str, Any]], *, had_error: bool = False) -> dict[str, Any]:
+    if len(results) == 1 and not had_error:
+        return results[0]
+    blocks: list[Any] = []
+    is_error = had_error
+    for item in results:
+        if item.get("isError"):
+            is_error = True
+        content = item.get("content")
+        if isinstance(content, list):
+            blocks.extend(content)
+        elif isinstance(item.get("text"), str):
+            blocks.append({"type": "text", "text": item["text"]})
+    merged: dict[str, Any] = {"content": blocks}
+    if is_error:
+        merged["isError"] = True
+    return merged
+
+
 async def _run_glean_search(
     settings: dict[str, Any], fingerprint: dict[str, Any], case_id: str | None
 ) -> dict[str, Any]:
@@ -3070,7 +3089,21 @@ async def _run_glean_search(
     if client is None:
         raise GleanMcpError("not_configured", "Glean MCP is not configured")
     async with client:
-        return await client.call_search(lambda schema: build_tool_arguments(schema, fingerprint, case_id))
+        first = await client.call_search(
+            lambda schema: build_tool_arguments(schema, fingerprint, case_id, app="zendesk")
+        )
+        props = client.search_schema.get("properties")
+        if not isinstance(props, dict) or "app" not in props:
+            return first
+        try:
+            second = await client.call_search(
+                lambda schema: build_tool_arguments(schema, fingerprint, case_id, app="slack")
+            )
+        except GleanMcpAuthError:
+            raise
+        except GleanMcpError:
+            return _merge_glean_results([first], had_error=True)
+        return _merge_glean_results([first, second])
 
 
 @api_router.get("/glean/status")

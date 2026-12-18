@@ -1,8 +1,9 @@
 """Local Glean MCP client.
 
 Streamable HTTP only. Loopback, or one https subdomain of glean.com under
-``/mcp``. SSE is rejected. The bearer token is read from the environment or
-the macOS Keychain and is never written to settings, logs, or error text.
+``/mcp``. POST replies may be JSON or text/event-stream; standalone GET /sse
+is never opened. The bearer token is read from the environment or the macOS
+Keychain and is never written to settings, logs, or error text.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ import json
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -32,6 +34,7 @@ _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _EXACT_TOOL = "search"
 _MAX_STDIO_BYTES = 1024 * 1024
 _MAX_STDIO_SKIPPED_MESSAGES = 256
+_STDIO_SHUTDOWN_TIMEOUT = 2.0
 _MAX_HTTP_BYTES = 1024 * 1024
 _MAX_SSE_EVENTS = 256
 _TOKEN_RE = re.compile(r"Bearer\s+\S+", re.IGNORECASE)
@@ -287,6 +290,11 @@ class _McpSession:
         self._next_id = 1
         self._session_id: str | None = None
         self._search_schema: dict[str, Any] = {}
+        self._tools_cache: list[dict[str, Any]] | None = None
+
+    @property
+    def search_schema(self) -> dict[str, Any]:
+        return dict(self._search_schema)
 
     async def _post(self, message: dict[str, Any]) -> dict[str, Any] | None:
         raise NotImplementedError
@@ -323,13 +331,14 @@ class _McpSession:
         search = next((tool for tool in found if tool.get("name") == _EXACT_TOOL), None)
         schema = search.get("inputSchema") if isinstance(search, dict) else None
         self._search_schema = schema if isinstance(schema, dict) else {}
+        self._tools_cache = found
         return found
 
     async def call_search(
         self,
         arguments_or_builder: dict[str, Any] | Callable[[dict[str, Any]], dict[str, Any]],
     ) -> dict[str, Any]:
-        tools = await self.list_tools()
+        tools = self._tools_cache if self._tools_cache is not None else await self.list_tools()
         if _EXACT_TOOL not in callable_tool_names(tools):
             raise GleanMcpError("tool_unavailable", "The search tool is not available")
         if callable(arguments_or_builder):
@@ -542,6 +551,22 @@ class GleanMcpClient(_McpSession):
         return body if isinstance(body, dict) else None
 
 
+def _signal_process_group(proc: asyncio.subprocess.Process, pgid: int | None, sig: int) -> None:
+    if pgid is not None:
+        try:
+            os.killpg(pgid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
 class StdioGleanMcpClient(_McpSession):
     """stdio MCP session. Constructed only from the environment, never from PUT."""
 
@@ -559,15 +584,45 @@ class StdioGleanMcpClient(_McpSession):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             limit=_MAX_STDIO_BYTES + 1,
+            start_new_session=(os.name == "posix"),
         )
         return self
 
-    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
+    async def close(self) -> None:
         proc = self._proc
         self._proc = None
-        if proc is not None and proc.returncode is None:
-            proc.kill()
-            await proc.wait()
+        if proc is None:
+            return
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+        pgid = proc.pid if os.name == "posix" else None
+        if proc.returncode is None:
+            _signal_process_group(proc, pgid, signal.SIGTERM)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=_STDIO_SHUTDOWN_TIMEOUT)
+            except asyncio.TimeoutError:
+                _signal_process_group(proc, pgid, signal.SIGKILL)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    pass
+        if pgid is not None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            try:
+                transport.close()
+            except OSError:
+                pass
+
+    async def __aexit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        await self.close()
         return False
 
     async def _post(self, message: dict[str, Any]) -> dict[str, Any] | None:

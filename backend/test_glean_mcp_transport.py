@@ -5,8 +5,10 @@ The stdio test starts a small fake MCP server as a real subprocess. No Glean hos
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 import httpx
@@ -216,3 +218,51 @@ def test_host_rules_accept_instance_be_host_and_ipv6_loopback():
     for url in ("https://glean.com/mcp/x", "https://developers.glean.com/mcp", "https://a.glean.com.evil.net/mcp/x"):
         with pytest.raises(GleanConfigError):
             validate_mcp_endpoint(url)
+
+
+def test_stdio_shutdown_kills_grandchild_holding_stdout_open(tmp_path):
+    """Simulates npx -> child holding stdout open and ignoring SIGTERM."""
+    if os.name != "posix":
+        pytest.skip("POSIX process group test")
+    pid_file = tmp_path / "grandchild.pid"
+    wrapper = tmp_path / "parent_with_grandchild.py"
+    wrapper.write_text(
+        "import json, os, signal, subprocess, sys\n"
+        f"pid_file = {str(pid_file)!r}\n"
+        "child = subprocess.Popen(\n"
+        "    [sys.executable, '-c',\n"
+        "     'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'],\n"
+        "    stdout=sys.stdout,\n"
+        "    stderr=subprocess.DEVNULL,\n"
+        ")\n"
+        "open(pid_file, 'w', encoding='utf-8').write(str(child.pid))\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if 'id' not in msg:\n"
+        "        continue\n"
+        "    method = msg.get('method')\n"
+        "    if method == 'initialize':\n"
+        "        res = {'protocolVersion': '2025-06-18', 'capabilities': {}}\n"
+        "    elif method == 'tools/list':\n"
+        "        res = {'tools': [{'name': 'search', 'inputSchema': {'type': 'object', 'properties': {}}}]}\n"
+        "    else:\n"
+        "        res = {'content': []}\n"
+        "    sys.stdout.write(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': res}) + '\\n')\n"
+        "    sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+
+    async def run():
+        client = StdioGleanMcpClient(sys.executable, [str(wrapper)])
+        await client.__aenter__()
+        tools = await client.list_tools()
+        assert [tool["name"] for tool in tools] == ["search"]
+        started = time.monotonic()
+        await client.__aexit__(None, None, None)
+        return time.monotonic() - started
+
+    elapsed = asyncio.run(run())
+    assert elapsed < 3.0
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    with pytest.raises(ProcessLookupError):
+        os.kill(grandchild_pid, 0)

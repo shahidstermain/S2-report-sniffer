@@ -1,6 +1,7 @@
 """Fingerprint and schema-driven argument tests. No query operators are invented."""
 
 import json
+from datetime import datetime, timezone
 
 import pytest
 
@@ -87,3 +88,57 @@ def test_arguments_come_from_input_schema_without_query_operators():
     assert "leaf-1.internal" not in blob
     assert "salesdb" not in blob
     assert "acme-prod-report" not in blob
+
+
+def test_live_schema_maps_user_goal_app_recency_and_caps_num_results():
+    live_schema = {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string"},
+            "_user_goal": {"type": "string"},
+            "app": {"type": "string"},
+            "after": {"type": "string"},
+            "updated": {"type": "string"},
+            "num_results": {"type": "integer"},
+            "sort_by_recency": {"type": "boolean"},
+        },
+        "required": ["query", "_user_goal"],
+    }
+    now = datetime(2026, 12, 19, tzinfo=timezone.utc)
+    fingerprint = build_fingerprint(REPORT)
+
+    zd_args = build_tool_arguments(live_schema, fingerprint, "123456", app="zendesk", num_results=50, now=now)
+    assert zd_args["_user_goal"]
+    assert zd_args["app"] == "zendesk"
+    assert zd_args["after"] == "2026-09-20"
+    assert "updated" not in zd_args
+    assert zd_args["num_results"] == 8
+    assert zd_args["sort_by_recency"] is True
+    assert "app:" not in zd_args["query"]
+    assert "updated:" not in zd_args["query"]
+
+    sl_args = build_tool_arguments(live_schema, fingerprint, None, app="slack", num_results=5, now=now)
+    assert sl_args["app"] == "slack"
+    assert sl_args["after"] == "2026-11-19"
+    assert sl_args["num_results"] == 5
+    assert sl_args["sort_by_recency"] is True
+
+    ignored = build_tool_arguments(live_schema, fingerprint, None, app="gdrive", now=now)
+    assert "app" not in ignored
+    assert "after" not in ignored
+
+    updated_only_schema = {
+        "type": "object",
+        "properties": {"query": {"type": "string"}, "app": {"type": "string"}, "updated": {"type": "string"}},
+    }
+    fallback_args = build_tool_arguments(updated_only_schema, fingerprint, None, app="slack", now=now)
+    assert fallback_args["app"] == "slack"
+    assert fallback_args["updated"] == "past_month"
+
+
+def test_checker_ids_supply_query_when_version_and_patterns_are_absent():
+    schema = {"type": "object", "properties": {"query": {"type": "string"}, "_user_goal": {"type": "string"}}}
+    fp = build_fingerprint({"recommendations": [{"checker_id": "vmOvercommit"}]})
+    args = build_tool_arguments(schema, fp, None)
+    assert args["query"] == "vmOvercommit"
+    assert args["_user_goal"]

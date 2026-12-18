@@ -86,3 +86,78 @@ def test_json_and_toon_fixtures_parse():
     assert parsed_toon["items"][0]["url"] == "https://example.com/t/2"
     assert parsed_toon["items"][0]["source_type"] == "slack"
     assert parsed_toon["items"][0]["timestamp"] == "2026-12-11T00:00:00Z"
+
+
+def test_markdown_reply_parses_zendesk_slack_and_rejects_malformed_links():
+    md = (
+        "# Search Results (4 items, more available)\n\n"
+        "---\n\n"
+        "## 1. Leaf OOM on 8.9.1\n"
+        "**Status:** open • **Priority:** P1 • **Created:** 2026-12-10T00:00:00Z • **Updated:** 2026-12-15T12:00:00Z\n"
+        "**Link:** https://support.example.com/tickets/101\n"
+        "- app: zendesk\n"
+        "- type: ticket\n"
+        "> Apply the memory limit workaround until upgrade.\n"
+        "> Confirmed on two leaf nodes.\n\n"
+        "---\n\n"
+        "## 2. Slack triage thread\n"
+        "**Created:** 2026-12-12T08:30:00Z\n"
+        "**Link:** https://chat.example.com/archives/thread/202\n"
+        "- app: slack\n"
+        "> Seeing similar OOM pattern in staging.\n\n"
+        "---\n\n"
+        "## 3. Unsafe link item\n"
+        "**Status:** solved • **Created:** 2026-12-14T00:00:00Z\n"
+        "**Link:** https://user:secret@support.example.com/tickets/303\n"
+        "- app: zendesk\n"
+        "> Link with userinfo must be dropped.\n\n"
+        "---\n\n"
+        "## 4. Non-zendesk jira item\n"
+        "**Status:** open • **Priority:** P0 • **Created:** 2026-12-15T00:00:00Z\n"
+        "**Link:** https://issues.example.com/browse/ENG-99\n"
+        "- app: jira\n"
+        "> Should not appear in zendesk or slack groups.\n"
+    )
+    parsed = parse_mcp_output({"content": [{"type": "text", "text": md}]})
+    assert parsed["parsed"] is True
+    assert len(parsed["items"]) == 4
+
+    unsafe = next(item for item in parsed["items"] if item["title"] == "Unsafe link item")
+    assert unsafe["url"] == ""
+
+    result = correlate(parsed["items"], raw_text=parsed["raw_text"], now=NOW)
+    assert len(result["zendesk"]) == 2
+    assert len(result["slack"]) == 1
+    assert result["zendesk"][0]["title"] == "Leaf OOM on 8.9.1"
+    assert result["zendesk"][0]["url"] == "https://support.example.com/tickets/101"
+    assert "workaround" in result["zendesk"][0]["snippet"]
+    assert result["slack"][0]["url"] == "https://chat.example.com/archives/thread/202"
+    assert len(result["critical_flags"]) == 1
+    assert result["critical_flags"][0]["priority"] == "P1"
+    assert len(result["workaround_flags"]) == 1
+
+
+def test_markdown_rejects_non_https_links():
+    md = (
+        "## 1. Plain http\n"
+        "**Link:** http://support.example.com/tickets/1\n"
+        "- app: zendesk\n\n"
+        "## 2. Javascript scheme\n"
+        "**Link:** javascript:alert(1)\n"
+        "- app: slack\n"
+    )
+    parsed = parse_mcp_output({"content": [{"type": "text", "text": md}]})
+    assert parsed["parsed"] is True
+    assert all(item["url"] == "" for item in parsed["items"])
+
+
+def test_multi_block_content_combines_zendesk_and_slack():
+    zd = "## 1. Ticket A\n**Link:** https://support.example.com/t/1\n- app: zendesk\n"
+    sl = "## 1. Thread B\n**Link:** https://chat.example.com/t/2\n- app: slack\n"
+    parsed = parse_mcp_output(
+        {"content": [{"type": "text", "text": zd}, {"type": "text", "text": sl}]}
+    )
+    assert parsed["parsed"] is True
+    result = correlate(parsed["items"], raw_text=parsed["raw_text"], now=NOW)
+    assert len(result["zendesk"]) == 1
+    assert len(result["slack"]) == 1

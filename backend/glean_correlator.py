@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
+from urllib.parse import urlsplit
 
 from bounded_cache import BoundedLRUCache
 
@@ -29,6 +30,11 @@ _CACHE_BYTES = 2 * 1024 * 1024
 _OPEN_STATES = frozenset({"open", "pending", "new", "hold", "active"})
 _WORKAROUND_RE = re.compile(r"\bworkarounds?\b", re.IGNORECASE)
 _TOON_HEADER_RE = re.compile(r"^(?:[A-Za-z0-9_]+)?\[\d+\]\{([^{}]+)\}:\s*$")
+_MD_HEADING_RE = re.compile(r"^##\s+\d+\.\s+(.+?)\s*$", re.MULTILINE)
+_MD_BOLD_FIELD_RE = re.compile(r"\*\*([A-Za-z][A-Za-z0-9 _-]{0,30}):\*\*\s*(.+)")
+_MD_BULLET_META_RE = re.compile(r"^\s*-\s+([A-Za-z][A-Za-z0-9 _-]{0,30}):\s*(.+?)\s*$")
+_MD_LINK_RE = re.compile(r"^\[[^\]]*\]\(([^)]+)\)$")
+_SNIPPET_LIMIT = 500
 _KV_KEYS = ("title", "url", "snippet", "timestamp", "source_type", "priority", "status")
 
 
@@ -177,6 +183,96 @@ def _items_from_toon(text: str) -> list[dict[str, str]]:
     return items
 
 
+def _safe_https_url(value: str) -> str:
+    """Accept only https URLs with a hostname and no userinfo or whitespace."""
+    candidate = value.strip()
+    if not candidate:
+        return ""
+    md_match = _MD_LINK_RE.match(candidate)
+    if md_match is not None:
+        candidate = md_match.group(1).strip()
+    if candidate.startswith("<") and candidate.endswith(">"):
+        candidate = candidate[1:-1].strip()
+    if any(ch.isspace() or ord(ch) < 32 for ch in candidate):
+        return ""
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return ""
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return ""
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return ""
+    return candidate
+
+
+def _parse_markdown_section(title: str, body: str) -> dict[str, str] | None:
+    fields: dict[str, str] = {}
+    quote_lines: list[str] = []
+    for raw_line in body.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped == "---":
+            continue
+        if stripped.startswith(">"):
+            quoted = stripped[1:].strip()
+            if quoted:
+                quote_lines.append(quoted)
+            continue
+        bullet = _MD_BULLET_META_RE.match(raw_line)
+        if bullet is not None:
+            key = bullet.group(1).strip().lower().replace(" ", "_")
+            value = bullet.group(2).strip()
+            if value and key not in fields:
+                fields[key] = value
+            continue
+        if "**" in stripped:
+            for segment in re.split(r"\s*[•|]\s*", stripped):
+                bold = _MD_BOLD_FIELD_RE.search(segment.strip())
+                if bold is None:
+                    continue
+                key = bold.group(1).strip().lower().replace(" ", "_")
+                value = bold.group(2).strip()
+                if value and key not in fields:
+                    fields[key] = value
+    clean_title = title.strip()
+    url = _safe_https_url(fields.get("link") or fields.get("url") or "")
+    if not clean_title and not url:
+        return None
+    snippet = " ".join(quote_lines)[:_SNIPPET_LIMIT]
+    source_type = (fields.get("app") or fields.get("source") or fields.get("source_type") or "").strip().lower()
+    timestamp = (
+        fields.get("updated")
+        or fields.get("updated_at")
+        or fields.get("created")
+        or fields.get("created_at")
+        or fields.get("date")
+        or ""
+    ).strip()
+    return {
+        "title": clean_title,
+        "url": url,
+        "snippet": snippet,
+        "timestamp": timestamp,
+        "source_type": source_type,
+        "priority": (fields.get("priority") or "").strip(),
+        "status": (fields.get("status") or fields.get("state") or "").strip(),
+    }
+
+
+def _items_from_markdown(text: str) -> list[dict[str, str]]:
+    matches = list(_MD_HEADING_RE.finditer(text))
+    if not matches:
+        return []
+    items: list[dict[str, str]] = []
+    for index, match in enumerate(matches):
+        start = match.end()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        item = _parse_markdown_section(match.group(1), text[start:end])
+        if item is not None:
+            items.append(item)
+    return items
+
+
 def _items_from_key_values(text: str) -> list[dict[str, str]]:
     blocks = re.split(r"\n\s*\n", text)
     items: list[dict[str, str]] = []
@@ -194,11 +290,7 @@ def _items_from_key_values(text: str) -> list[dict[str, str]]:
     return items
 
 
-def _extract_items(payload: object, text: str) -> list[dict[str, str]]:
-    if isinstance(payload, (dict, list)):
-        direct = _items_from_json(payload)
-        if direct:
-            return direct
+def _extract_from_text(text: str) -> list[dict[str, str]]:
     stripped = text.strip()
     if stripped.startswith("{") or stripped.startswith("["):
         try:
@@ -212,9 +304,28 @@ def _extract_items(payload: object, text: str) -> list[dict[str, str]]:
     toon = _items_from_toon(text)
     if toon:
         return toon
+    markdown = _items_from_markdown(text)
+    if markdown:
+        return markdown
     if re.search(r"(?m)^(title|url|source_type)\s*:", text, re.IGNORECASE):
         return _items_from_key_values(text)
     return []
+
+
+def _extract_items(payload: object, text: str) -> list[dict[str, str]]:
+    if isinstance(payload, (dict, list)):
+        direct = _items_from_json(payload)
+        if direct:
+            return direct
+    if isinstance(payload, dict) and isinstance(payload.get("content"), list) and len(payload["content"]) > 1:
+        combined: list[dict[str, str]] = []
+        for block in payload["content"]:
+            block_text = block.get("text") if isinstance(block, dict) else (block if isinstance(block, str) else "")
+            if isinstance(block_text, str) and block_text.strip():
+                combined.extend(_extract_from_text(block_text))
+        if combined:
+            return combined
+    return _extract_from_text(text)
 
 
 def parse_mcp_output(payload: object) -> dict[str, Any]:
@@ -312,6 +423,8 @@ def correlate(
                 continue
             seen_urls.add(url)
         source = _source(item)
+        if source not in {"slack", "zendesk"}:
+            continue
         when = _parse_time(item.get("timestamp") or "")
         if not _inside_source_window(source, when, moment):
             continue
