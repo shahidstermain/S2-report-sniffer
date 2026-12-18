@@ -26,20 +26,20 @@ Turn large `sdb-report` bundles into a focused investigation workspace—locally
 
 | Platform | Package | Download |
 |---|---|---|
-| **macOS — Apple Silicon** | M1, M2, M3, M4 (`S2 Report Sniffer-1.2.20-arm64.dmg`) | **[Download v1.2.20](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.20)** |
+| **macOS — Apple Silicon** | M1, M2, M3, M4 (`S2 Report Sniffer-1.2.21-arm64.dmg`) | **[Download v1.2.21](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.21)** |
 
 > [!NOTE]
 > Current releases target Apple Silicon Macs only and are unsigned community builds. Control-click the app and choose **Open** on first launch. Verify the DMG against the `SHA256SUMS-mac-arm64` file attached to the release.
 
-### What's new in 1.2.20
+### What's new in 1.2.21
 
-- **Dashboard content restored:** pagination, duplicate replacement, and the anonymization option from 1.2.18 are back in the build.
-- **Safer defaults:** local path imports need `S2RS_IMPORT_ALLOWED_PATHS`, log-search regex is bounded, and the backend listens on `127.0.0.1` unless `BIND` is set.
-- **Anonymization is opt-in:** "Anonymise cluster report" is off by default for each upload and import.
+- **Opt-in local Glean MCP enrichment:** query related Zendesk cases and Slack threads from the recommendations view using anonymized issue fingerprints and an optional case ID. Off by default.
+- **Streamable HTTP and stdio support:** supports `application/json` and `text/event-stream` POST replies (loopback or `https://<subdomain>.glean.com/mcp/...`) plus environment-configured stdio MCP bridges.
+- **Ephemeral live context:** results stay in a bounded in-memory cache cleared on report delete and are never saved to `report.json`, SQLite, or exports.
 
-Caveats: packaged-app folder imports work from Downloads, Desktop, and Documents. Other folders need `S2RS_IMPORT_ALLOWED_PATHS`. Reports imported before 1.2.18 keep 50 backup-history rows until imported again.
+Caveats: packaged-app folder imports work from Downloads, Desktop, and Documents. Other folders need `S2RS_IMPORT_ALLOWED_PATHS`. Glean enrichment is off by default and requires a user-supplied token or stdio bridge.
 
-See the [v1.2.20 release notes](docs/releases/v1.2.20.md) and [all releases](https://github.com/shahidstermain/S2-report-sniffer/releases) for checksums and previous versions.
+See the [v1.2.21 release notes](docs/releases/v1.2.21.md) and [all releases](https://github.com/shahidstermain/S2-report-sniffer/releases) for checksums and previous versions.
 
 ## Why it exists
 

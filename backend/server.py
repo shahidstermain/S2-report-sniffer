@@ -2,7 +2,7 @@
 import asyncio
 from collections import deque
 from contextlib import ExitStack, asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
 import ipaddress
@@ -59,6 +59,25 @@ from storage_retention import (
     max_timeline_rows,
     scrub_report_heavy_artifacts,
     sweep_stale_temp_dirs,
+)
+from glean_correlator import cache_get, cache_put, correlate, make_cache_key, parse_mcp_output
+from glean_mcp_client import (
+    GleanConfigError,
+    GleanMcpAuthError,
+    GleanMcpClient,
+    GleanMcpError,
+    GleanSettingsStore,
+    StdioGleanMcpClient,
+    merge_config,
+    public_status,
+    stdio_invocation_from_env,
+)
+from glean_query_builder import (
+    CaseIdError,
+    build_fingerprint,
+    build_tool_arguments,
+    fingerprint_hash,
+    normalize_case_id,
 )
 
 _UPLOAD_RATE_LIMIT = 10
@@ -715,6 +734,7 @@ store = build_store()
 settings_base_dir = getattr(store, "base_dir", Path.home() / ".s2-report-sniffer")
 telemetry = TelemetryStore(settings_base_dir)
 auto_update_settings = AutoUpdateSettingsStore(settings_base_dir)
+glean_settings = GleanSettingsStore(settings_base_dir)
 logger.info(f"Storage base_dir={getattr(store, 'base_dir', None)} db_path={getattr(store, 'db_path', None)}")
 
 
@@ -2990,6 +3010,187 @@ async def update_telemetry_settings(request: Request):
 async def get_local_telemetry_events(limit: int = Query(100, ge=1, le=1000)):
     """Inspect local allowlisted events. Nothing is uploaded externally."""
     return {"events": telemetry.read_events(limit), "external_delivery": False}
+
+
+_GLEAN_BUDGET_SECONDS = 45.0
+_GLEAN_RAW_TEXT_LIMIT = 16_000
+
+
+def _glean_envelope(report_id: str, *, status: str, error: str | None, **extra: Any) -> dict[str, Any]:
+    now = datetime.now(timezone.utc)
+    body: dict[str, Any] = {
+        "report_id": report_id,
+        "mode": "anonymized",
+        "cached": False,
+        "fetched_at": now.isoformat(),
+        "expires_at": (now + timedelta(minutes=15)).isoformat(),
+        "status": status,
+        "critical_flags": [],
+        "summary": "",
+        "zendesk": [],
+        "slack": [],
+        "parsed": False,
+        "raw_text": "",
+        "error": error,
+    }
+    body.update(extra)
+    return body
+
+
+async def _read_small_json(request: Request, limit: int = 8192) -> dict[str, Any]:
+    raw = await request.body()
+    if len(raw) > limit:
+        raise HTTPException(400, {"error": "body_too_large", "message": "Request body is too large"})
+    if not raw.strip():
+        return {}
+    try:
+        body = json.loads(raw)
+    except json.JSONDecodeError:
+        raise HTTPException(400, {"error": "invalid_json", "message": "Request body must be JSON"})
+    if not isinstance(body, dict):
+        raise HTTPException(400, {"error": "invalid_json", "message": "Request body must be a JSON object"})
+    return body
+
+
+def _open_glean_client(settings: dict[str, Any]) -> GleanMcpClient | StdioGleanMcpClient | None:
+    """HTTP when the saved URL is enabled. stdio only from the process environment."""
+    if settings.get("enabled") and settings.get("url"):
+        return GleanMcpClient(str(settings["url"]))
+    stdio = stdio_invocation_from_env()
+    if stdio is None:
+        return None
+    command, args = stdio
+    return StdioGleanMcpClient(command, args)
+
+
+def _merge_glean_results(results: list[dict[str, Any]], *, had_error: bool = False) -> dict[str, Any]:
+    if len(results) == 1 and not had_error:
+        return results[0]
+    blocks: list[Any] = []
+    is_error = had_error
+    for item in results:
+        if item.get("isError"):
+            is_error = True
+        content = item.get("content")
+        if isinstance(content, list):
+            blocks.extend(content)
+        elif isinstance(item.get("text"), str):
+            blocks.append({"type": "text", "text": item["text"]})
+    merged: dict[str, Any] = {"content": blocks}
+    if is_error:
+        merged["isError"] = True
+    return merged
+
+
+async def _run_glean_search(
+    settings: dict[str, Any], fingerprint: dict[str, Any], case_id: str | None
+) -> dict[str, Any]:
+    client = _open_glean_client(settings)
+    if client is None:
+        raise GleanMcpError("not_configured", "Glean MCP is not configured")
+    async with client:
+        first = await client.call_search(
+            lambda schema: build_tool_arguments(schema, fingerprint, case_id, app="zendesk")
+        )
+        props = client.search_schema.get("properties")
+        if not isinstance(props, dict) or "app" not in props:
+            return first
+        try:
+            second = await client.call_search(
+                lambda schema: build_tool_arguments(schema, fingerprint, case_id, app="slack")
+            )
+        except GleanMcpAuthError:
+            raise
+        except GleanMcpError:
+            return _merge_glean_results([first], had_error=True)
+        return _merge_glean_results([first, second])
+
+
+@api_router.get("/glean/status")
+async def glean_status():
+    """Configuration only. This route does not open a connection or return the URL."""
+    return public_status(glean_settings.load())
+
+
+@api_router.put("/glean/config")
+async def update_glean_config(request: Request):
+    body = await _read_small_json(request)
+    try:
+        saved = glean_settings.save(merge_config(glean_settings.load(), body))
+    except GleanConfigError as exc:
+        raise HTTPException(400, {"error": "invalid_glean_config", "message": str(exc)})
+    audit.log(
+        action="glean_config_update",
+        resource="settings",
+        resource_id="glean-mcp",
+        result="success",
+        details={"enabled": saved["enabled"]},
+    )
+    return public_status(saved)
+
+
+@api_router.post("/glean/reports/{report_id}/enrich")
+async def enrich_report_with_glean(report_id: str, request: Request):
+    """Read-only Glean lookup. The saved report and its health score stay untouched."""
+    try:
+        validate_report_id(report_id)
+    except ValidationError as exc:
+        raise HTTPException(400, exc.message)
+    if not isinstance(store, LocalReportStore):
+        raise HTTPException(501, "Glean enrichment requires local report storage")
+    payload = await store.read_report_payload(report_id)
+    if payload is None:
+        raise HTTPException(404, "Report not found")
+    body = await _read_small_json(request)
+    try:
+        case_id = normalize_case_id(body.get("case_id"))
+    except CaseIdError as exc:
+        raise HTTPException(400, {"error": "invalid_case_id", "message": str(exc)})
+    refresh = body.get("refresh") is True
+    mode = body.get("mode")
+    if mode not in (None, "", "anonymized"):
+        raise HTTPException(400, {"error": "unsupported_mode", "message": "Only anonymized Glean checks are supported"})
+    fingerprint = build_fingerprint(payload)
+    key = make_cache_key(report_id, case_id, fingerprint_hash(fingerprint))
+    if not refresh:
+        cached = cache_get(key)
+        if cached is not None:
+            return {**cached, "cached": True}
+    try:
+        result = await asyncio.wait_for(
+            _run_glean_search(glean_settings.load(), fingerprint, case_id),
+            timeout=_GLEAN_BUDGET_SECONDS,
+        )
+    except GleanMcpAuthError:
+        raise HTTPException(401, {"error": "auth_required", "message": "Glean sign-in is required"})
+    except asyncio.TimeoutError:
+        return _glean_envelope(report_id, status="unavailable", error="The Glean check timed out.")
+    except GleanMcpError as exc:
+        logger.info("Glean enrich unavailable (%s)", exc.code)
+        return _glean_envelope(report_id, status="unavailable", error=exc.message)
+    parsed = parse_mcp_output(result)
+    grouped = correlate(parsed["items"], raw_text=parsed["raw_text"])
+    status = "partial" if result.get("isError") else "ok"
+    envelope = _glean_envelope(
+        report_id,
+        status=status,
+        error="The Glean response was incomplete." if status == "partial" else None,
+        critical_flags=grouped["critical_flags"],
+        summary=grouped["summary"],
+        zendesk=grouped["zendesk"],
+        slack=grouped["slack"],
+        parsed=parsed["parsed"],
+        raw_text=grouped["raw_text"][:_GLEAN_RAW_TEXT_LIMIT],
+    )
+    cache_put(report_id, key, envelope)
+    audit.log(
+        action="glean_enrich",
+        resource="report",
+        resource_id=report_id,
+        result="success",
+        details={"status": status},
+    )
+    return envelope
 
 
 @api_router.get("/")
