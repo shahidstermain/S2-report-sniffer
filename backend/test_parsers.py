@@ -730,6 +730,31 @@ class TestBuildConfigHealth(unittest.TestCase):
                 f.write(text)
             return parse_sysctl_checks(tmp)
 
+    def _nofile_check(self, *limits):
+        nodes = [
+            {"hostname": f"leaf-{i}", "config": {"process_limits": pl}}
+            for i, pl in enumerate(limits, start=1)
+        ]
+        health = build_config_health(nodes)
+        return next(c for c in health["os_checks"] if c["name"] == "Open Files Limit (nofile)")
+
+    def test_nofile_is_unknown_without_the_process_limits_collector(self):
+        for limits in ({}, {"raw": "", "open_files_soft": 0, "open_files_hard": 0}):
+            with self.subTest(limits=limits):
+                check = self._nofile_check(limits)
+                self.assertEqual("unknown", check["status"])
+                self.assertEqual("unknown", check["severity"])
+                self.assertIn("unknown", check["detail"])
+
+    def test_nofile_judges_only_measured_nodes(self):
+        check = self._nofile_check({"open_files_soft": 1024000}, {})
+        self.assertEqual("pass", check["status"])
+        self.assertIn("measured", check["detail"])
+        self.assertIn("leaf-2", check["detail"])
+        low = self._nofile_check({"open_files_soft": 1024}, {})
+        self.assertEqual(("fail", "critical"), (low["status"], low["severity"]))
+        self.assertIn("leaf-1=1024", low["detail"])
+
     def test_sched_rt_runtime_is_not_a_sysctl_check(self):
         checks = self._parse_sysctl("kernel.sched_rt_runtime_us = 900000\nvm.swappiness = 1\n")
         self.assertNotIn("kernel.sched_rt_runtime_us", checks)

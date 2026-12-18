@@ -6216,12 +6216,26 @@ def build_config_health(nodes: list) -> dict:
         })
 
     # Process limits
-    low_nofile = {h: v for h, v in process_limits_checks.items() if 0 < v < 1024000}
+    # open_files_soft is 0 when memsqldProcessLimits is missing or has no nofile line.
+    measured_nofile = {h: v for h, v in process_limits_checks.items() if v > 0}
+    unmeasured_nofile = sorted(h for h in process_limits_checks if h not in measured_nofile)
+    low_nofile = {h: v for h, v in measured_nofile.items() if v < 1024000}
+    if low_nofile:
+        nofile_status = "fail"
+        nofile_detail = f"Low nofile on: {', '.join(f'{h}={v}' for h, v in low_nofile.items())}"
+    elif not measured_nofile:
+        nofile_status = "unknown"
+        nofile_detail = "memsqldProcessLimits collector unavailable; nofile unknown"
+    else:
+        nofile_status = "pass"
+        nofile_detail = "nofile >= 1,024,000 on all measured nodes"
+        if unmeasured_nofile:
+            nofile_detail += f" (not measured: {', '.join(unmeasured_nofile)})"
     health["os_checks"].append({
         "name": "Open Files Limit (nofile)",
-        "status": "fail" if low_nofile else "pass",
-        "severity": "critical" if low_nofile else "pass",
-        "detail": f"Low nofile on: {', '.join(f'{h}={v}' for h,v in low_nofile.items())}" if low_nofile else "nofile >= 1,024,000 on all nodes",
+        "status": nofile_status,
+        "severity": {"fail": "critical", "unknown": "unknown"}.get(nofile_status, "pass"),
+        "detail": nofile_detail,
         "doc_link": SYSTEM_REQUIREMENTS_URL,
         "remediation": 'Add "memsql soft nofile 1024000" and "memsql hard nofile 1024000" to /etc/security/limits.conf and restart memsqld.'
     })
