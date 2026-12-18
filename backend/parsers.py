@@ -2212,11 +2212,11 @@ def parse_process_limits(node_path: str) -> dict:
                     elif len(nums) == 1:
                         result["open_files_soft"] = nums[0]
                         result["open_files_hard"] = nums[0]
-                elif line.startswith('Max nice priority'):
+                elif line.lstrip().startswith('Max nice priority'):
                     # RLIMIT_NICE: the nice ceiling is 20 minus this value, so nice -10 reads 30.
                     values = [
                         p if p == "unlimited" else safe_int(p)
-                        for p in line[len('Max nice priority'):].split()
+                        for p in line.lstrip()[len('Max nice priority'):].split()
                         if p.isdigit() or p == "unlimited"
                     ]
                     if len(values) >= 2:

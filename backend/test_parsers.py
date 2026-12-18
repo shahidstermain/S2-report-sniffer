@@ -723,6 +723,9 @@ class TestBuildConfigHealth(unittest.TestCase):
         absent = self._parse_limits(header + "Max open files            1024                 4096                 files\n")
         self.assertNotIn("nice_priority_soft", absent)
 
+        indented = self._parse_limits("  " + header + "  Max nice priority         30                   30                   \n")
+        self.assertEqual((30, 30), (indented["nice_priority_soft"], indented["nice_priority_hard"]))
+
     def _parse_sysctl(self, text: str) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             os.makedirs(os.path.join(tmp, "sysctl"))
