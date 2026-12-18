@@ -179,3 +179,52 @@ def test_rehydrate_rejects_anonymized_reports_without_mutating_payload(
     assert "customer-leaf-01" not in persisted_blob
     assert "10.23.45.67" not in persisted_blob
     assert payload["privacy"]["anonymized"] is True
+
+
+def test_storage_hydration_never_exposes_raw_schema_under_concurrency(tmp_path, monkeypatch):
+    store = LocalReportStore(tmp_path / "data")
+    asyncio.run(store.create_report_stub(REPORT_ID, "Anonymized Report", 1, "directory"))
+    seeded = {
+        "id": REPORT_ID,
+        "report_name": "Anonymized Report",
+        "privacy": {"anonymized": True},
+        "nodes": [
+            {
+                "hostname": "NODE_1",
+                "information_schema_tables": [
+                    {
+                        "TABLE_SCHEMA": "customer_pii_db",
+                        "TABLE_NAME": "users",
+                        "TABLE_TYPE": "BASE TABLE",
+                        "STORAGE_TYPE": "COLUMNSTORE",
+                    }
+                ],
+            }
+        ],
+    }
+    asyncio.run(store.write_report_payload(REPORT_ID, seeded))
+    pre_call_cached = store._payload_cache.get(REPORT_ID).payload
+    pre_call_snapshot = json.loads(json.dumps(pre_call_cached))
+
+    original_write = store.write_report_payload
+
+    async def slow_write(report_id, payload):
+        await asyncio.sleep(0.05)
+        await original_write(report_id, payload)
+
+    monkeypatch.setattr(store, "write_report_payload", slow_write)
+
+    async def run_pair():
+        return await asyncio.gather(
+            server.get_report_storage(REPORT_ID),
+            server.get_report_storage(REPORT_ID),
+        )
+
+    with patch.object(server, "store", store):
+        first, second = asyncio.run(run_pair())
+
+    for response in (first, second):
+        assert "customer_pii_db" not in json.dumps(response, default=str)
+    assert "customer_pii_db" not in json.dumps(store._payload_cache.get(REPORT_ID).payload)
+    assert pre_call_cached == pre_call_snapshot
+    assert "table_storage" not in pre_call_cached

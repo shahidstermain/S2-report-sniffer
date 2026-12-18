@@ -3,7 +3,11 @@ import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell, CartesianGrid, LabelList,
 } from "recharts";
 import InfoHint from "../InfoHint";
+import DataPagination from "../DataPagination";
 import { asRowList } from "@/lib/utils";
+import { usePagination } from "@/hooks/usePagination";
+
+const DATABASES_PER_PAGE = 15;
 
 const COLORS = {
   bar: "#820DDF",
@@ -59,7 +63,7 @@ export function buildDatabaseDiskChartData(usageRows) {
     .sort((a, b) => b._bytes - a._bytes);
 
   const totalBytes = rows.reduce((sum, row) => sum + row._bytes, 0);
-  const chartData = rows.slice(0, 15).map((row) => ({
+  const chartData = rows.map((row) => ({
     ...row,
     _pct: totalBytes > 0 ? (row._bytes / totalBytes) * 100 : 0,
   }));
@@ -107,6 +111,9 @@ export default function DatabaseDiskChart({ databaseDiskUsage }) {
     if (!usageRows.length) return { chartData: [], totalBytes: 0 };
     return buildDatabaseDiskChartData(usageRows);
   }, [usageRows]);
+  const { page, pageSize, total, pageItems, setPage } = usePagination(chartData, {
+    initialPageSize: DATABASES_PER_PAGE,
+  });
 
   if (!chartData.length) {
     return (
@@ -128,7 +135,7 @@ export default function DatabaseDiskChart({ databaseDiskUsage }) {
             <InfoHint label="database storage chart" content="Top databases by parsed disk footprint. Bar color reflects each database's share of total database storage in the report." />
           </div>
           <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
-            Top 15 databases by disk footprint on the cluster
+            Databases by disk footprint on the cluster, largest first
           </p>
         </div>
         <span className="text-[11px] tabular-nums" style={{ color: "var(--text-muted)" }}>
@@ -136,10 +143,10 @@ export default function DatabaseDiskChart({ databaseDiskUsage }) {
         </span>
       </div>
 
-      <div style={{ height: Math.max(250, chartData.length * 28), width: "100%" }}>
+      <div style={{ height: Math.max(250, pageItems.length * 28), width: "100%" }}>
         <ResponsiveContainer width="100%" height="100%">
           <BarChart
-            data={chartData}
+            data={pageItems}
             layout="vertical"
             margin={{ top: 5, right: 30, left: 120, bottom: 5 }}
           >
@@ -157,7 +164,7 @@ export default function DatabaseDiskChart({ databaseDiskUsage }) {
             />
             <Tooltip content={<CustomTooltip />} cursor={{ fill: "var(--border-default)", fillOpacity: 0.2 }} />
             <Bar dataKey="_bytes" name="Disk Usage" radius={[0, 3, 3, 0]} barSize={18}>
-              {chartData.map((entry, i) => (
+              {pageItems.map((entry, i) => (
                 <Cell key={i} fill={colorForPct(entry._pct)} />
               ))}
               <LabelList
@@ -170,6 +177,16 @@ export default function DatabaseDiskChart({ databaseDiskUsage }) {
           </BarChart>
         </ResponsiveContainer>
       </div>
+
+      <DataPagination
+        page={page}
+        pageSize={pageSize}
+        total={total}
+        onPageChange={setPage}
+        itemLabel="databases"
+        label="Database storage pages"
+        testIdPrefix="database-disk"
+      />
 
       {chartData.length > 0 && chartData[0]._pct > 50 && (
         <div

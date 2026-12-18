@@ -10,7 +10,9 @@ S2 Report Sniffer is a **local-first, offline diagnostic tool** for SingleStore 
 
 **Core flow:** Upload archive → `server.py` validates & extracts → `parsers.py` walks the directory tree → `superchecker.py` scores findings → `storage.py` persists to SQLite → React UI renders dashboard.
 
-**Important: upload is asynchronous.** The upload endpoint returns as soon as the report is *accepted*; parsing/scoring then continues in a tracked `asyncio` background task (`server.py::_background_tasks` / `_run_analysis_job`). The SQLite row sits in a `processing` state until the job finishes. On desktop, `processing_lifecycle.py` installs restart/cancellation recovery guards so a row is never stuck in `processing` forever (installed by `desktop_entry.py` before uvicorn accepts requests). Frontend polls `getReportStatus` to watch this.
+**Important: upload is asynchronous and durable.** The upload endpoint stores the report stub, enqueues a row in the `analysis_jobs` SQLite table (`store.enqueue_analysis_job`), and returns once the report is *accepted*. It does not start a fire-and-forget parsing task. `services/analysis_jobs.py` (`AnalysisJobRunner`) runs a bounded worker pool (`S2RS_ANALYSIS_WORKERS`, clamped to 1-4, default 1). Each worker claims a job transactionally (`claim_analysis_job`), holds a lease (`lease_expires_at`, renewed with `renew_analysis_job`), and runs `server.py::_run_analysis_job`, which calls `_parse_report_background`. A worker that no longer owns the lease does not finish the job. The report row sits in `processing` until the job finishes. Frontend polls `getReportStatus` to watch this.
+
+Restart recovery is installed on desktop only: `desktop_entry.py` calls `processing_lifecycle.install_processing_lifecycle_guards` before uvicorn accepts requests. That runs `recover_interrupted_reports` for rows orphaned by a prior process and wraps `_parse_report_background` so cancellation or timeout writes a terminal `error` status. `_track_background_task` (`server.py`) tracks only process-lifecycle tasks (startup storage maintenance and exit signalling), never upload parsing.
 
 ---
 
@@ -174,7 +176,7 @@ UUIDs (`[a-f0-9]{8}-...-[a-f0-9]{12}`). Validated by `validators.validate_report
 - Rate limit: 10 uploads/minute per IP (`_RateLimitMiddleware`).
 - Accepted MIME/extensions: `.zip`, `.tar.gz`, `.tgz`, `.tar`, `.gz`.
 - Multipart field name: `file` (legacy alias `report` also accepted).
-- Duplicate replacement: uploads and file imports store a SHA-256 `content_fingerprint` (directory imports use the resolved path). When the new analysis reaches `ready`, `store.supersede_duplicate_reports()` deletes older reports with the same fingerprint; a failed re-analysis keeps the previous one. Responses list `replaces_report_ids`. Opt out with `replace_duplicates=false` (upload query param / import body field).
+- Duplicate replacement: uploads and file imports store a SHA-256 `content_fingerprint` (directory imports use the resolved path). When the new analysis reaches `ready`, `store.supersede_duplicate_reports()` deletes older reports with the same fingerprint; a failed re-analysis keeps the previous one. Responses list `replaces_report_ids`. Responses also carry `duplicate_detected`, `duplicate_of` (id/report_name/status/uploaded_at), `replace_duplicates`, and `will_replace_duplicates` so the UI can notify at submission time (detection runs even with `replace_duplicates=false`, which still stores no fingerprint). Opt out with `replace_duplicates=false` (upload query param / import body field).
 
 ---
 
@@ -272,6 +274,8 @@ UUIDs (`[a-f0-9]{8}-...-[a-f0-9]{12}`). Validated by `validators.validate_report
 | `S2RS_MAX_TIMELINE_KEEP_MB` | `512` | Per-report size cap on `tracelogs.sqlite` (`0` disables) |
 | `S2RS_MAX_RETAINED_GB` | `4.0` | Store-wide cap on retained heavy report artifacts (`extracted/` + `tracelogs.sqlite`); evicts oldest first while preserving `report.json` and `logs.jsonl` |
 | `S2RS_DISABLE_GZIP` | unset | Set to `1` to disable GZip middleware (used in tests) |
+| `S2RS_IMPORT_ALLOWED_PATHS` | unset | `os.pathsep`-separated folders that `/api/reports/import` may read. Unset means local path imports return 403 |
+| `S2RS_ALLOW_UNRESTRICTED_IMPORT` | unset | Set to `1` to restore the cwd and repo-root import default when the allowlist is unset (explicit opt-in) |
 | `S2RS_LOG_ROUTES` | unset | Set to `1` to log all registered routes at startup |
 | `S2RS_ENABLE_CLOUD_EXTENSIONS` | off | Enable optional Hostinger routes |
 | `VITE_BACKEND_URL` | `` (empty) | Frontend: override backend origin for non-integrated deployments |

@@ -1,8 +1,10 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { Loader2 } from "lucide-react";
 import { getReportQueries } from "@/lib/api";
-import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { asRowList } from "@/lib/utils";
+import DataPagination from "@/components/DataPagination";
+import ExpandableText from "@/components/ExpandableText";
+import { usePagination } from "@/hooks/usePagination";
 import InfoHint from "./InfoHint";
 import QueryTracerPanel from "./QueryTracerPanel";
 import QueryTracePicker from "./QueryTracePicker";
@@ -112,8 +114,8 @@ export default function WorkloadQueries({ reportId, initialTraceId = null }) {
       {tab === "queries" && <QueriesTable queries={queries} onTrace={openTrace} />}
       {tab === "patterns" && <QueryPatternsPanel analysis={queryAnalysis} onTrace={openTrace} />}
       {tab === "alloc" && <AllocMemoryView allocMemory={allocMemory} />}
-      {tab === "processlist" && <GenericTable rows={processlist} onTrace={openTrace} />}
-      {tab === "blocked" && <GenericTable rows={blocked} title="Blocked Queries" emptyMsg="No blocked queries — no lock contention detected" onTrace={openTrace} />}
+      {tab === "processlist" && <GenericTable rows={processlist} onTrace={openTrace} testIdPrefix="processlist-table" />}
+      {tab === "blocked" && <GenericTable rows={blocked} emptyMsg="No blocked queries — no lock contention detected" onTrace={openTrace} testIdPrefix="blocked-table" />}
       {tab === "pools" && <ResourcePoolsView pools={resourcePools} />}
       {tab === "workload" && <WLMTable rows={wm} />}
     </div>
@@ -131,6 +133,7 @@ function formatBytes(bytes) {
 function AllocMemoryView({ allocMemory }) {
   const perNode = allocMemory?.per_node || [];
   const totals = allocMemory?.totals || [];
+  const totalsPager = usePagination(totals, { initialPageSize: 8 });
 
   if (perNode.length === 0 && totals.length === 0) {
     return (
@@ -157,13 +160,26 @@ function AllocMemoryView({ allocMemory }) {
               Cluster Totals
             </p>
             <div className="space-y-2">
-              {totals.slice(0, 8).map((item) => (
-                <div key={item.metric} className="flex items-center justify-between border px-3 py-2" style={{ borderColor: "var(--ss-divider)" }}>
-                  <span className="text-[11px] font-mono">{item.metric}</span>
-                  <span className="text-[11px] font-mono font-bold">{formatBytes(item.value)}</span>
+              {totalsPager.pageItems.map((item) => (
+                <div key={item.metric} className="flex items-center justify-between gap-3 border px-3 py-2" style={{ borderColor: "var(--ss-divider)" }}>
+                  <span className="text-[11px] font-mono break-all min-w-0">{item.metric}</span>
+                  <span className="text-[11px] font-mono font-bold shrink-0">{formatBytes(item.value)}</span>
                 </div>
               ))}
             </div>
+            {totals.length > 0 && (
+              <DataPagination
+                page={totalsPager.page}
+                pageSize={totalsPager.pageSize}
+                total={totalsPager.total}
+                onPageChange={totalsPager.setPage}
+                onPageSizeChange={totalsPager.setPageSize}
+                pageSizeOptions={[8, 25, 50, 100]}
+                itemLabel="metrics"
+                label="Alloc cluster totals pagination"
+                testIdPrefix="alloc-totals"
+              />
+            )}
           </div>
           <div className="min-w-0">
             <p className="text-[10px] uppercase tracking-widest font-bold mb-2" style={{ color: "var(--ss-mid-gray)" }}>
@@ -183,10 +199,10 @@ function AllocMemoryView({ allocMemory }) {
                     </div>
                   </div>
                   <div className="space-y-1">
-                    {node.top_metrics.map((metric) => (
+                    {(node.top_metrics || []).map((metric) => (
                       <div key={`${node.hostname}-${metric.metric}`} className="flex items-center justify-between text-[10px] font-mono">
-                        <span className="truncate pr-3 min-w-0" title={metric.metric}>{metric.metric}</span>
-                        <span className="font-bold">{formatBytes(metric.value)}</span>
+                        <span className="break-all pr-3 min-w-0" title={metric.metric}>{metric.metric}</span>
+                        <span className="font-bold shrink-0">{formatBytes(metric.value)}</span>
                       </div>
                     ))}
                   </div>
@@ -201,10 +217,7 @@ function AllocMemoryView({ allocMemory }) {
 }
 
 function QueriesTable({ queries, onTrace }) {
-  const [page, setPage] = useState(0);
-  const pageSize = 50;
-  const paginated = queries.slice(page * pageSize, (page + 1) * pageSize);
-  const totalPages = Math.ceil(queries.length / pageSize);
+  const pager = usePagination(queries, { initialPageSize: 50 });
 
   return (
     <div className="border" style={{ borderColor: "var(--ss-divider)", background: "var(--ss-white)" }}>
@@ -220,29 +233,24 @@ function QueriesTable({ queries, onTrace }) {
             </tr>
           </thead>
           <tbody>
-            {paginated.map((q, i) => (
-              <tr key={i}>
-                <td className="text-zinc-400">{page * pageSize + i + 1}</td>
-                <td className="text-[11px] truncate max-w-[200px]" title={q.ACTIVITY_NAME}>
-                  {q.ACTIVITY_NAME || "—"}
+            {pager.pageItems.map((q, i) => (
+              <tr key={pager.startIndex + i}>
+                <td className="text-zinc-400 align-top">{pager.startIndex + i + 1}</td>
+                <td className="text-[11px] max-w-[240px] align-top">
+                  <ExpandableText text={q.ACTIVITY_NAME} maxChars={60} label="activity name" />
                 </td>
-                <td>
-                  <TooltipProvider>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <div className="text-[11px] font-mono truncate max-w-[500px] cursor-help" style={{ color: "var(--ss-black)" }}>
-                          {(q.QUERY_TEXT || "—").substring(0, 120)}
-                        </div>
-                      </TooltipTrigger>
-                      <TooltipContent side="bottom" className="max-w-[600px] p-3 rounded-none">
-                        <pre className="text-[10px] font-mono whitespace-pre-wrap break-all">{q.QUERY_TEXT || "—"}</pre>
-                      </TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
+                <td className="text-[11px] align-top" style={{ color: "var(--ss-black)" }}>
+                  <ExpandableText
+                    text={q.QUERY_TEXT}
+                    maxChars={120}
+                    mono
+                    label="query text"
+                    testId={`query-text-${pager.startIndex + i}`}
+                  />
                 </td>
-                <td className="text-[11px]">
+                <td className="text-[11px] align-top">
                   {q.PLAN_WARNINGS ? (
-                    <span className="status-warning">{q.PLAN_WARNINGS.substring(0, 80)}</span>
+                    <ExpandableText text={q.PLAN_WARNINGS} maxChars={80} label="plan warnings" className="status-warning" />
                   ) : "—"}
                 </td>
                 {onTrace && (
@@ -265,24 +273,45 @@ function QueriesTable({ queries, onTrace }) {
           </tbody>
         </table>
       </div>
-      {totalPages > 1 && (
-        <div className="flex items-center justify-between px-4 py-2 border-t" style={{ borderColor: "var(--ss-divider)" }}>
-          <span className="text-xs" style={{ color: "var(--ss-mid-gray)" }}>
-            Page {page + 1} of {totalPages} ({queries.length} queries)
-          </span>
-          <div className="flex gap-1">
-            <button onClick={() => setPage(Math.max(0, page - 1))} disabled={page === 0}
-              className="text-[10px] uppercase font-bold px-2 py-1 border bg-white disabled:opacity-30" style={{ borderColor: "var(--ss-divider)" }}>Prev</button>
-            <button onClick={() => setPage(Math.min(totalPages - 1, page + 1))} disabled={page >= totalPages - 1}
-              className="text-[10px] uppercase font-bold px-2 py-1 border bg-white disabled:opacity-30" style={{ borderColor: "var(--ss-divider)" }}>Next</button>
-          </div>
-        </div>
+      {queries.length > 0 && (
+        <DataPagination
+          page={pager.page}
+          pageSize={pager.pageSize}
+          total={pager.total}
+          onPageChange={pager.setPage}
+          onPageSizeChange={pager.setPageSize}
+          itemLabel="queries"
+          label="Queries pagination"
+          testIdPrefix="queries"
+        />
       )}
     </div>
   );
 }
 
-function GenericTable({ rows, emptyMsg = "No data", onTrace }) {
+function cellText(value) {
+  if (value == null || value === "") return "";
+  if (typeof value === "object") return JSON.stringify(value);
+  return String(value);
+}
+
+function GenericTable({ rows, emptyMsg = "No data", onTrace, testIdPrefix = "generic-table" }) {
+  const cols = useMemo(() => {
+    const keys = [];
+    const seen = new Set();
+    for (const row of rows || []) {
+      if (!row || typeof row !== "object") continue;
+      for (const key of Object.keys(row)) {
+        if (!seen.has(key)) {
+          seen.add(key);
+          keys.push(key);
+        }
+      }
+    }
+    return keys;
+  }, [rows]);
+  const pager = usePagination(rows, { initialPageSize: 50 });
+
   if (!rows || rows.length === 0) {
     return (
       <div className="border p-8 text-center" style={{ borderColor: "var(--ss-divider)", background: "var(--ss-white)" }}>
@@ -290,8 +319,6 @@ function GenericTable({ rows, emptyMsg = "No data", onTrace }) {
       </div>
     );
   }
-  const cols = Object.keys(rows[0]).slice(0, 10);
-
   const buildTraceSelector = (row) => {
     const pick = (...keys) => {
       for (const key of keys) {
@@ -309,19 +336,19 @@ function GenericTable({ rows, emptyMsg = "No data", onTrace }) {
   return (
     <div className="border" style={{ borderColor: "var(--ss-divider)", background: "var(--ss-white)" }}>
       <div className="overflow-x-auto max-h-[500px] overflow-y-auto">
-        <table className="w-full dense-table">
+        <table className="w-full dense-table" data-testid={testIdPrefix}>
           <thead className="sticky top-0">
             <tr>
-              {cols.map(c => <th key={c} className="text-left">{c}</th>)}
+              {cols.map(c => <th key={c} className="text-left whitespace-nowrap">{c}</th>)}
               {onTrace && <th className="text-left w-20">Trace</th>}
             </tr>
           </thead>
           <tbody>
-            {rows.slice(0, 100).map((row, i) => (
-              <tr key={i}>
+            {pager.pageItems.map((row, i) => (
+              <tr key={pager.startIndex + i}>
                 {cols.map(c => (
-                  <td key={c} className="text-[11px] truncate max-w-[200px]" title={String(row[c] || "")}>
-                    {String(row[c] || "—")}
+                  <td key={c} className="text-[11px] align-top min-w-[80px] max-w-[360px]">
+                    <ExpandableText text={cellText(row?.[c])} maxChars={80} label={c} />
                   </td>
                 ))}
                 {onTrace && (
@@ -341,6 +368,16 @@ function GenericTable({ rows, emptyMsg = "No data", onTrace }) {
           </tbody>
         </table>
       </div>
+      <DataPagination
+        page={pager.page}
+        pageSize={pager.pageSize}
+        total={pager.total}
+        onPageChange={pager.setPage}
+        onPageSizeChange={pager.setPageSize}
+        itemLabel="rows"
+        label={`${testIdPrefix} pagination`}
+        testIdPrefix={testIdPrefix}
+      />
     </div>
   );
 }
@@ -437,6 +474,37 @@ function ResourcePoolsView({ pools }) {
   );
 }
 
+function PatternSection({ title, rows, count, renderRow, testIdPrefix }) {
+  const pager = usePagination(rows, { initialPageSize: 25 });
+  if (!(count > 0)) return null;
+  return (
+    <div className="surface-card p-4">
+      <h3 className="text-sm font-semibold mb-3">{title}</h3>
+      <div className="space-y-2">
+        {pager.pageItems.map((row, i) => (
+          <div key={pager.startIndex + i} className="text-xs font-mono p-2 border" style={{ borderColor: "var(--ss-divider)" }}>
+            {renderRow(row)}
+          </div>
+        ))}
+      </div>
+      {rows.length > 0 && (
+        <DataPagination
+          page={pager.page}
+          pageSize={pager.pageSize}
+          total={pager.total}
+          onPageChange={pager.setPage}
+          onPageSizeChange={pager.setPageSize}
+          itemLabel="entries"
+          label={`${title} pagination`}
+          testIdPrefix={testIdPrefix}
+          note={count > rows.length ? `${count.toLocaleString()} detected; ${rows.length.toLocaleString()} included in the report payload` : undefined}
+          className="mt-2 px-0"
+        />
+      )}
+    </div>
+  );
+}
+
 function QueryPatternsPanel({ analysis, onTrace }) {
   const summary = analysis?.summary || {};
   const longRunning = analysis?.long_running || [];
@@ -457,21 +525,6 @@ function QueryPatternsPanel({ analysis, onTrace }) {
     );
   }
 
-  const Section = ({ title, rows, count, renderRow }) => (
-    count > 0 ? (
-      <div className="surface-card p-4">
-        <h3 className="text-sm font-semibold mb-3">{title}</h3>
-        <div className="space-y-2">
-          {rows.map((row, i) => (
-            <div key={i} className="text-xs font-mono p-2 border" style={{ borderColor: "var(--ss-divider)" }}>
-              {renderRow(row)}
-            </div>
-          ))}
-        </div>
-      </div>
-    ) : null
-  );
-
   return (
     <div className="space-y-4">
       <div className="grid grid-cols-3 gap-px bg-border">
@@ -487,7 +540,8 @@ function QueryPatternsPanel({ analysis, onTrace }) {
         ))}
       </div>
 
-      <Section
+      <PatternSection
+        testIdPrefix="patterns-long-running"
         title={`Long-running queries (${longRunningCount})`}
         rows={longRunning}
         count={longRunningCount}
@@ -496,7 +550,11 @@ function QueryPatternsPanel({ analysis, onTrace }) {
             <span className="font-bold">{r.time_sec}s</span>
             <span className="mx-2" style={{ color: "var(--ss-mid-gray)" }}>|</span>
             {r.user}@{r.host} · {r.db || "—"}
-            {r.query_preview && <div className="mt-1 truncate" style={{ color: "var(--ss-mid-gray)" }}>{r.query_preview}</div>}
+            {r.query_preview && (
+              <div className="mt-1" style={{ color: "var(--ss-mid-gray)" }}>
+                <ExpandableText text={r.query_preview} maxChars={200} mono label="query preview" />
+              </div>
+            )}
             {onTrace && r.query_preview && (
               <button
                 type="button"
@@ -511,7 +569,8 @@ function QueryPatternsPanel({ analysis, onTrace }) {
         )}
       />
 
-      <Section
+      <PatternSection
+        testIdPrefix="patterns-runaway"
         title={`Long-running query patterns (>5 min) (${runawayCount})`}
         rows={runaway}
         count={runawayCount}
@@ -519,7 +578,9 @@ function QueryPatternsPanel({ analysis, onTrace }) {
           <>
             <span className="font-bold">{r.occurrences}×</span>
             <span className="mx-2" style={{ color: "var(--ss-mid-gray)" }}>max {r.max_time_sec}s</span>
-            <div className="mt-1 truncate" style={{ color: "var(--ss-mid-gray)" }}>{r.fingerprint}</div>
+            <div className="mt-1" style={{ color: "var(--ss-mid-gray)" }}>
+              <ExpandableText text={r.fingerprint} maxChars={200} mono label="query fingerprint" />
+            </div>
             {onTrace && r.fingerprint && (
               <button
                 type="button"
@@ -534,7 +595,8 @@ function QueryPatternsPanel({ analysis, onTrace }) {
         )}
       />
 
-      <Section
+      <PatternSection
+        testIdPrefix="patterns-lock-holders"
         title={`Sleeping lock holders (${lockHolderCount})`}
         rows={locks}
         count={lockHolderCount}
@@ -543,7 +605,11 @@ function QueryPatternsPanel({ analysis, onTrace }) {
             <span className="font-bold">{r.time_sec}s</span>
             <span className="mx-2" style={{ color: "var(--ss-mid-gray)" }}>|</span>
             {r.user} · {r.db || "—"} · {r.state || "sleep"}
-            {r.query_preview && <div className="mt-1 truncate" style={{ color: "var(--ss-mid-gray)" }}>{r.query_preview}</div>}
+            {r.query_preview && (
+              <div className="mt-1" style={{ color: "var(--ss-mid-gray)" }}>
+                <ExpandableText text={r.query_preview} maxChars={200} mono label="query preview" />
+              </div>
+            )}
             {onTrace && r.query_preview && (
               <button
                 type="button"

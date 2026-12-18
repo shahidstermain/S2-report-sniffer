@@ -12,6 +12,23 @@ S2 Report Sniffer helps Support Engineers investigate SingleStore cluster issues
 
 The application is designed for offline and air-gapped environments. Cluster Report data stays on the machine unless the user explicitly exports or shares it.
 
+## Current version: 1.2.20
+
+Download `S2 Report Sniffer-1.2.20-arm64.dmg` (Apple Silicon) from the [v1.2.20 release](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.20) and verify it against `SHA256SUMS-mac-arm64`. To update, quit the app, install the new DMG over the existing copy, and relaunch. Saved reports stay in `S2RS_DATA_DIR`.
+
+What changed in 1.2.20:
+
+1. The 1.2.18 dashboard content is restored: tables page through every row, the report list loads every saved report, and submitting a duplicate Cluster Report replaces the earlier analysis when the new one is ready.
+2. "Anonymise cluster report" is off by default. Turn it on per upload or import.
+3. Local folder imports are limited to the allowlist. The packaged app allows Downloads, Desktop, and Documents by default. Other folders need `S2RS_IMPORT_ALLOWED_PATHS`. Your home folder, `~/.ssh`, `~/.aws`, `~/Library`, and system folders are never included.
+4. Log-search regex keywords are limited to 200 characters. A regex search that runs too long returns an error instead of hanging.
+
+Caveats:
+
+- Packaged-app imports from folders outside Downloads, Desktop, and Documents are refused until `S2RS_IMPORT_ALLOWED_PATHS` lists the folder.
+- Parser memory caps are unchanged. Large reports still sample tracelogs, and the UI says so.
+- Reports imported before 1.2.18 keep only 50 backup-history rows until they are imported again.
+
 ## Generate a Cluster Report
 
 For a full cluster, use SingleStore Toolbox:
@@ -32,7 +49,7 @@ Unless an output path is specified, `sdb-report` writes a compressed report arch
 
 1. Launch the desktop application.
 2. Upload a SingleStore Cluster Report (`.zip`, `.tar.gz`, `.tgz`, `.tar`, or `.gz`) or import an extracted report directory.
-3. Keep anonymization enabled unless identifiable values are required for the investigation.
+3. Anonymization is off by default; enable it before upload when the Cluster Report will be shared or must not retain identifiers.
 4. Wait for processing to complete.
 5. Open the Cluster Report dashboard and review:
    - Overview

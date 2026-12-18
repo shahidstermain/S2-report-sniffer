@@ -14,6 +14,7 @@ import zipfile
 import tempfile
 import shutil
 import logging
+import time
 from pathlib import Path
 from datetime import datetime, timezone
 from collections import defaultdict, deque
@@ -21,6 +22,12 @@ from contextlib import closing, nullcontext
 from itertools import islice
 
 import units
+from search_guard import (
+    REGEX_SEARCH_BUDGET_S,
+    InvalidLogPattern,
+    RegexSearchTimeout,
+    compile_log_pattern,
+)
 from archive_security import (
     ArchiveLimits,
     path_is_within_root,
@@ -257,6 +264,45 @@ def _parse_timestamp(value) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+_UNPARSED_TS_SENTINEL = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _log_entry_sort_key(entry: dict) -> tuple:
+    """Chronological sort key for a tracelog entry; unparseable timestamps sort first."""
+    raw = entry.get("timestamp", "")
+    dt = _parse_timestamp(raw)
+    return (dt is not None, dt or _UNPARSED_TS_SENTINEL, str(raw or ""))
+
+
+def _fair_log_sample(per_node_logs: list[list], cap: int) -> list:
+    """Merge per-node tracelogs, keeping the newest entries of every node.
+
+    When the combined volume exceeds ``cap``, each node gets an equal share of
+    the budget (unused share from quieter nodes is redistributed), so a node is
+    never dropped just because it was parsed earlier than a noisier one.
+    """
+    total = sum(len(logs) for logs in per_node_logs)
+    if total <= cap:
+        merged = [entry for logs in per_node_logs for entry in logs]
+        merged.sort(key=_log_entry_sort_key)
+        return merged
+    order = sorted(range(len(per_node_logs)), key=lambda i: len(per_node_logs[i]))
+    quotas = [0] * len(per_node_logs)
+    remaining = cap
+    for position, idx in enumerate(order):
+        share = remaining // (len(order) - position)
+        quotas[idx] = min(len(per_node_logs[idx]), share)
+        remaining -= quotas[idx]
+    merged = []
+    for idx, logs in enumerate(per_node_logs):
+        if quotas[idx] <= 0:
+            continue
+        newest = sorted(logs, key=_log_entry_sort_key)[-quotas[idx]:]
+        merged.extend(newest)
+    merged.sort(key=_log_entry_sort_key)
+    return merged
 
 
 def _hour_bucket(value) -> str:
@@ -1327,7 +1373,7 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
     node_dirs.sort(key=lambda item: (_centralized_source_priority(item[2]), item[1]))
     result["raw_node_count"] = len(node_dirs)
 
-    all_logs = []
+    per_node_logs: list[list] = []
     # Centralized data collectors (first node that has it, usually MA)
     centralized = {}
     centralized_sources: dict = {}
@@ -1372,10 +1418,10 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
                 centralized[key] = node_info[key]
                 centralized_sources[key] = node_path
 
-        all_logs.extend(node_info.get("trace_logs", []))
-        # Trim during collection to prevent unbounded memory growth
-        if len(all_logs) > MAX_RAW_LOGS:
-            all_logs = all_logs[-MAX_RAW_LOGS:]
+        per_node_logs.append(node_info.get("trace_logs") or [])
+
+    all_logs = _fair_log_sample(per_node_logs, MAX_RAW_LOGS)
+    per_node_logs = []
 
     # Per-node parsing caps table_statistics at the display limit; skew and disk
     # analytics need the full partition census, so re-read it once from the node
@@ -1480,7 +1526,6 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
         result["users"] = _cap_rows(centralized["users"], MAX_USERS_ROWS)
 
     # Process logs — persist last 5k; summary reflects the indexed subset so Explorer totals match.
-    all_logs.sort(key=lambda x: x.get("timestamp", ""))
     result["logs"] = all_logs[-5000:]
     result["log_summary"] = build_log_summary(result["logs"])
     if len(all_logs) > len(result["logs"]):
@@ -2781,7 +2826,8 @@ def parse_json_file(node_path: str, filename: str, *, retain_all: bool = False):
             logger.debug("parser: ignoring non-fatal error", exc_info=exc)
         with open(fpath) as f:
             return json.load(f)
-    except Exception:
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not parse collector JSON %s: %s", filename, exc)
         return None
 
 
@@ -3217,6 +3263,7 @@ def search_trace_logs_raw(
     context_lines: int = 2,
     start_time: datetime | None = None,
     end_time: datetime | None = None,
+    deadline: float | None = None,
 ) -> dict:
     """
     Ripgrep-style search across ALL tracelog files (compressed + uncompressed).
@@ -3232,6 +3279,9 @@ def search_trace_logs_raw(
         case_sensitive: If True, case-sensitive search
         max_results: Maximum number of matching lines to return
         context_lines: Number of context lines before/after each match
+        deadline: Monotonic time after which a regex search aborts with
+            RegexSearchTimeout. Ignored for literal searches. None starts a
+            fresh budget.
     """
     logs_dir = os.path.join(node_path, "memsqlTracelogs")
     if not os.path.isdir(logs_dir):
@@ -3239,15 +3289,11 @@ def search_trace_logs_raw(
     if not path_is_within_root(logs_dir, node_path):
         return {"matches": [], "total": 0, "files_searched": 0}
 
-    # Build search pattern
-    flags = 0 if case_sensitive else re.IGNORECASE
     try:
-        if regex:
-            pattern = re.compile(keyword, flags)
-        else:
-            escaped = re.escape(keyword)
-            pattern = re.compile(escaped, flags)
-    except re.error:
+        pattern = compile_log_pattern(
+            keyword, regex_mode=regex, case_sensitive=case_sensitive, deadline=deadline,
+        )
+    except InvalidLogPattern:
         return {"matches": [], "total": 0, "files_searched": 0, "error": "Invalid regex pattern"}
 
     matches = []
@@ -3321,6 +3367,10 @@ def search_trace_logs_raw(
                     if len(matches) >= max_results:
                         matches = matches[:max_results]
                         break
+        except RegexSearchTimeout:
+            # Must not be swallowed by the lossy-parser guard below: a timed-out
+            # regex should fail the request, not return silently partial results.
+            raise
         except Exception as exc:
             logger.debug("parser: ignoring non-fatal error", exc_info=exc)
 
@@ -3366,6 +3416,11 @@ def search_all_trace_logs(extracted_root: str, keyword: str, **kwargs) -> dict:
     node_dirs = [p for p in root_path.iterdir() if p.is_dir() and (p / "memsqlTracelogs").is_dir()]
     if node_filter:
         node_dirs = [p for p in node_dirs if node_filter in p.name]
+
+    # One wall-clock budget shared by every node so a slow regex cannot
+    # multiply its limit by the number of nodes.
+    if kwargs.get("regex"):
+        kwargs["deadline"] = time.monotonic() + REGEX_SEARCH_BUDGET_S
 
     for node_path in sorted(node_dirs):
         res = search_trace_logs_raw(
@@ -6775,7 +6830,12 @@ def generate_recommendations_with_clusters(report: dict) -> tuple:
         from superchecker import run_superchecker_with_clusters
         return run_superchecker_with_clusters(report)
     except Exception as exc:
-        logger.debug("parser: ignoring non-fatal error", exc_info=exc)
+        logger.warning("SuperChecker failed; falling back to legacy recommendation rules", exc_info=exc)
+        if not isinstance(report.get("parse_warnings"), list):
+            report["parse_warnings"] = []
+        report["parse_warnings"].append(
+            "SuperChecker failed; findings come from the reduced legacy rule set."
+        )
 
     return generate_recommendations(report), []
 

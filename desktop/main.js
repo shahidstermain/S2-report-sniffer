@@ -103,6 +103,24 @@ function getFreePort() {
   });
 }
 
+// Folders the packaged app may import Cluster Reports from when the user has not
+// set S2RS_IMPORT_ALLOWED_PATHS. Only these user folders are included: the home
+// directory itself, ~/.ssh, ~/.aws, ~/Library, and system paths are never added.
+const DEFAULT_IMPORT_FOLDERS = ["downloads", "desktop", "documents"];
+
+/**
+ * Returns the value for S2RS_IMPORT_ALLOWED_PATHS. An explicit, non-empty value
+ * in processEnv wins. Otherwise the default folders are joined with path.delimiter.
+ * getPath is injected (app.getPath in production) so the default is testable.
+ */
+function resolveImportAllowedPaths(processEnv, getPath) {
+  const explicit = processEnv.S2RS_IMPORT_ALLOWED_PATHS;
+  if (explicit && explicit.trim()) return explicit;
+  return DEFAULT_IMPORT_FOLDERS.map((name) => getPath(name))
+    .filter(Boolean)
+    .join(path.delimiter);
+}
+
 function formatBackendExit(proc) {
   if (!proc) return null;
   const code = proc.exitCode;
@@ -270,6 +288,7 @@ function startBackend(port) {
     S2RS_ENABLE_CLOUD_EXTENSIONS: "1",
     S2RS_ENVIRONMENT: app.isPackaged ? "production" : "development",
     S2RS_LOG_LEVEL: "info",
+    S2RS_IMPORT_ALLOWED_PATHS: resolveImportAllowedPaths(process.env, (name) => app.getPath(name)),
   };
 
   logInfo("BACKEND", `Spawning backend process`, { exePath, env: { ...env, PATH: "[redacted]" } });
@@ -977,6 +996,7 @@ app.on("quit", () => {
 if (typeof module !== "undefined") {
   module.exports = {
     formatBackendExit,
+    resolveImportAllowedPaths,
     waitForHealthy,
     waitForBackendExit,
     signalBackendTree,

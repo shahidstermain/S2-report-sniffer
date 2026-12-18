@@ -4,6 +4,9 @@ import {
 } from "recharts";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import { usePagination } from "@/hooks/usePagination";
+import DataPagination from "./DataPagination";
+import ExpandableText from "./ExpandableText";
 import InfoHint from "./InfoHint";
 
 type SeverityMeta = { label: string; color: string; z: number };
@@ -141,6 +144,11 @@ export default function MvEventsTimeline({ timeline }: MvEventsTimelineProps) {
     ),
     [points, activeNodes, hiddenSeverities],
   );
+
+  const tablePager = usePagination(filtered, {
+    initialPageSize: 100,
+    resetKey: `${activeNodes.join(",")}|${hiddenSeverities.join(",")}`,
+  });
 
   const scatterBySeverity = useMemo(() => {
     const groups: Record<string, any[]> = {};
@@ -348,10 +356,10 @@ export default function MvEventsTimeline({ timeline }: MvEventsTimelineProps) {
                 </tr>
               </thead>
               <tbody>
-                {filtered.slice(0, 400).map((row, i) => {
+                {tablePager.pageItems.map((row, i) => {
                   const meta = metaFor(row.severity || "UNKNOWN");
                   return (
-                    <tr key={`${row.event_time}-${row.node_id}-${i}`}>
+                    <tr key={`${row.event_time}-${row.node_id}-${tablePager.startIndex + i}`} data-testid="mv-events-row">
                       <td className="font-mono">{row.node_id}</td>
                       <td className="font-mono whitespace-nowrap">{row.event_time}</td>
                       <td>
@@ -364,19 +372,29 @@ export default function MvEventsTimeline({ timeline }: MvEventsTimelineProps) {
                         </span>
                       </td>
                       <td>{row.event_type}</td>
-                      <td className="max-w-md truncate" title={row.details}>{row.details}</td>
+                      <td className="max-w-md min-w-[12rem]">
+                        <ExpandableText text={row.details} maxChars={120} label="event details" testId="mv-events-details" />
+                      </td>
                     </tr>
                   );
                 })}
               </tbody>
             </table>
           </div>
+          {filtered.length > 0 && (
+            <DataPagination
+              page={tablePager.page}
+              pageSize={tablePager.pageSize}
+              total={tablePager.total}
+              onPageChange={tablePager.setPage}
+              onPageSizeChange={tablePager.setPageSize}
+              itemLabel="events"
+              label="MV_EVENTS table pagination"
+              testIdPrefix="mv-events"
+              note={timeline?.truncated ? "parser capped the stored MV_EVENTS rows" : undefined}
+            />
+          )}
         </div>
-        {filtered.length > 400 && (
-          <p className="text-[10px]" style={{ color: "var(--text-muted)" }}>
-            Showing first 400 of {filtered.length.toLocaleString()} filtered events.
-          </p>
-        )}
         {filtered.length === 0 && (
           <p className="text-[11px] italic" style={{ color: "var(--text-muted)" }}>
             No events match the current severity/node filters.

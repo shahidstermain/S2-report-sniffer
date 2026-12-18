@@ -1,12 +1,20 @@
 import { useState, useEffect, useRef } from "react";
 import { Loader2, Search, X } from "lucide-react";
 import { getReportLogs } from "@/lib/api";
-import { toast } from "sonner";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import InfoHint from "./InfoHint";
+import DataPagination from "./DataPagination";
 
 const SEVERITIES = ["ALL", "ERROR", "FATAL", "WARN", "INFO"];
+const PAGE_SIZE_OPTIONS = [50, 100, 250, 500];
+const DEFAULT_PAGE_SIZE = 100;
+
+function sampleNotice(timelineIndexed, total, parseTotal) {
+  if (timelineIndexed !== false) return "";
+  if (typeof parseTotal !== "number" || !Number.isFinite(parseTotal) || parseTotal <= total) return "";
+  return `Showing ${total.toLocaleString()} sampled of ${parseTotal.toLocaleString()} parsed tracelog entries`;
+}
 
 export default function LogExplorer({ reportId }) {
   return <ReportLogStream key={reportId} reportId={reportId} />;
@@ -16,7 +24,7 @@ function ReportLogStream({ reportId }) {
   const [logs, setLogs] = useState([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(0);
+  const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [appliedSearch, setAppliedSearch] = useState("");
@@ -26,12 +34,12 @@ function ReportLogStream({ reportId }) {
   const [nodeFilter, setNodeFilter] = useState("");
   const [logSummary, setLogSummary] = useState({});
   const [nodes, setNodes] = useState([]);
-  const [goToPageInput, setGoToPageInput] = useState("");
+  const [sampling, setSampling] = useState({ notice: "", indexedNote: "" });
   const searchRef = useRef(null);
 
   useEffect(() => {
     let cancelled = false;
-    const params = { page, page_size: 100 };
+    const params = { page, page_size: pageSize };
     if (appliedSearch) params.search = appliedSearch;
     if (severity !== "ALL") params.severity = severity === "ERRORS" ? "ERROR,FATAL" : severity;
     if (nodeFilter) {
@@ -42,9 +50,13 @@ function ReportLogStream({ reportId }) {
     setError("");
     getReportLogs(reportId, params).then(({ data }) => {
       if (cancelled) return;
+      const nextTotal = data.total || 0;
       setLogs(data.logs || []);
-      setTotal(data.total || 0);
-      setTotalPages(data.total_pages || 0);
+      setTotal(nextTotal);
+      setSampling({
+        notice: sampleNotice(data.timeline_indexed, nextTotal, data.log_summary?.parse_total),
+        indexedNote: typeof data.log_summary?.indexed_note === "string" ? data.log_summary.indexed_note : "",
+      });
       setLogSummary({ severity_counts: data.timeline_severity_counts || data.log_summary?.severity_counts || {} });
       const options = data.log_nodes || Object.keys(data.log_summary?.per_node || {})
         .map((hostname) => ({ hostname, role: "", port: "" }));
@@ -54,44 +66,27 @@ function ReportLogStream({ reportId }) {
       if (cancelled) return;
       setLogs([]);
       setTotal(0);
-      setTotalPages(0);
+      setSampling({ notice: "", indexedNote: "" });
       setError(err?.response?.data?.message || err?.message || "Failed to load tracelogs");
     }).finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
-  }, [reportId, appliedSearch, severity, nodeFilter, page]);
+  }, [reportId, appliedSearch, severity, nodeFilter, page, pageSize]);
 
   function changeSeverity(value) {
     setSeverity(value);
     setPage(1);
   }
 
-  useEffect(() => {
-    setGoToPageInput(String(page));
-  }, [page]);
-  
+  function changePageSize(size) {
+    setPageSize(size);
+    setPage(1);
+  }
+
   const handleSearch = (e) => {
     e.preventDefault();
     setAppliedSearch(search.trim());
     setPage(1);
   };
-
-  const handleGoToPage = (e) => {
-    e.preventDefault();
-    if (totalPages < 1) return;
-    const parsed = Number.parseInt(goToPageInput.trim(), 10);
-    if (!Number.isFinite(parsed)) {
-      toast.error("Enter a valid page number");
-      return;
-    }
-    const target = Math.min(Math.max(parsed, 1), totalPages);
-    if (target !== parsed) {
-      toast.message(`Jumped to page ${target} (valid range: 1–${totalPages})`);
-    }
-    setPage(target);
-  };
-
-  const pageButtonClass =
-    "text-[10px] uppercase font-bold px-2 py-1 border bg-white disabled:opacity-30 hover:bg-zinc-50";
 
   const logClass = (sev) => {
     switch ((sev || "").toUpperCase()) {
@@ -251,6 +246,11 @@ function ReportLogStream({ reportId }) {
       </div>
 
       {legacy && <p className="mb-3 text-xs text-muted-foreground">This saved report uses the older tracelog index. Import the original Cluster Report again to include its full timeline.</p>}
+      {(sampling.notice || sampling.indexedNote) && (
+        <p role="status" className="mb-3 text-xs font-medium" style={{ color: "var(--ss-warning)" }} data-testid="log-sample-notice">
+          {[sampling.notice, sampling.indexedNote].filter(Boolean).join(". ")}
+        </p>
+      )}
 
       {/* Log Lines */}
       <div className="border" style={{ borderColor: "var(--ss-divider)", background: "var(--ss-white)" }}>
@@ -276,7 +276,7 @@ function ReportLogStream({ reportId }) {
                   <span className={`w-12 flex-shrink-0 font-bold ${logClass(log.severity)}`}>
                     {log.severity}
                   </span>
-                  <span className="w-32 flex-shrink-0 text-zinc-400 truncate" title={log.hostname}>
+                  <span className="w-44 flex-shrink-0 pr-2 text-zinc-400 break-all">
                     [{log.role}] {log.hostname}{log.node_port ? `:${log.node_port}` : ""}
                   </span>
                   <span className="flex-1 break-all whitespace-pre-wrap">{renderMessage(log.message)}</span>
@@ -284,73 +284,18 @@ function ReportLogStream({ reportId }) {
               ))}
             </div>
 
-            {/* Pagination */}
-            <div className="flex flex-col gap-2 px-4 py-2 border-t sm:flex-row sm:items-center sm:justify-between" style={{ borderColor: "var(--ss-divider)" }}>
-              <span className="text-xs" style={{ color: "var(--ss-mid-gray)" }}>
-                Page {page} of {totalPages} ({total} total)
-              </span>
-              <div className="flex flex-wrap items-center gap-1">
-                <button
-                  onClick={() => setPage(1)}
-                  disabled={page <= 1}
-                  className={pageButtonClass}
-                  style={{ borderColor: "var(--ss-divider)" }}
-                  data-testid="log-first-page"
-                >
-                  First
-                </button>
-                <button
-                  onClick={() => setPage(page - 1)}
-                  disabled={page <= 1}
-                  className={pageButtonClass}
-                  style={{ borderColor: "var(--ss-divider)" }}
-                  data-testid="log-prev-page"
-                >
-                  Prev
-                </button>
-                <form onSubmit={handleGoToPage} className="flex items-center gap-1">
-                  <label htmlFor="log-go-to-page" className="sr-only">Go to page</label>
-                  <Input
-                    id="log-go-to-page"
-                    type="number"
-                    min={1}
-                    max={totalPages || 1}
-                    value={goToPageInput}
-                    onChange={(e) => setGoToPageInput(e.target.value)}
-                    className="h-7 w-14 rounded-none border-zinc-300 text-[11px] font-mono px-2 text-center"
-                    style={{ fontFamily: "JetBrains Mono, monospace" }}
-                    data-testid="log-go-to-page-input"
-                  />
-                  <button
-                    type="submit"
-                    disabled={totalPages < 1}
-                    className={pageButtonClass}
-                    style={{ borderColor: "var(--ss-divider)" }}
-                    data-testid="log-go-to-page-button"
-                  >
-                    Go
-                  </button>
-                </form>
-                <button
-                  onClick={() => setPage(page + 1)}
-                  disabled={page >= totalPages}
-                  className={pageButtonClass}
-                  style={{ borderColor: "var(--ss-divider)" }}
-                  data-testid="log-next-page"
-                >
-                  Next
-                </button>
-                <button
-                  onClick={() => setPage(totalPages)}
-                  disabled={page >= totalPages || totalPages < 1}
-                  className={pageButtonClass}
-                  style={{ borderColor: "var(--ss-divider)" }}
-                  data-testid="log-last-page"
-                >
-                  Last
-                </button>
-              </div>
-            </div>
+            <DataPagination
+              page={page}
+              pageSize={pageSize}
+              total={total}
+              onPageChange={setPage}
+              onPageSizeChange={changePageSize}
+              pageSizeOptions={PAGE_SIZE_OPTIONS}
+              itemLabel="entries"
+              label="Tracelog pages"
+              testIdPrefix="log"
+              note={sampling.notice || undefined}
+            />
           </>
         )}
       </div>

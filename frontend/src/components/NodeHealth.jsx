@@ -1,9 +1,12 @@
 import { useState, useEffect } from "react";
 import { AlertTriangle } from "lucide-react";
 import { getReportNodes } from "@/lib/api";
+import { nodeHealthCache } from "@/lib/nodeHealthCache";
 import { asRowList } from "@/lib/utils";
 import { formatMegabytes, formatNumber } from "@/lib/utils-sdb";
+import { usePagination } from "@/hooks/usePagination";
 import CpuHealthPanel from "./CpuHealthPanel";
+import DataPagination from "./DataPagination";
 
 /** Match a parsed node to an MV_NODES detail row without blank-IP wildcard joins. */
 export function matchNodeDetail(node, nodesDetail) {
@@ -22,11 +25,9 @@ export function matchNodeDetail(node, nodesDetail) {
   });
 }
 
-// In-memory cache by reportId to eliminate tab switching delays and prevent re-fetching
-const nodeDataCache = new Map();
-
+// Bounded in-memory cache by reportId (see lib/nodeHealthCache) avoids re-fetching on tab switches.
 export default function NodeHealth({ reportId, cpuHealth }) {
-  const cached = reportId ? nodeDataCache.get(reportId) : null;
+  const cached = reportId ? nodeHealthCache.get(reportId) : null;
   const [data, setData] = useState(cached || null);
   const [loading, setLoading] = useState(!cached);
   const [loadError, setLoadError] = useState(false);
@@ -34,7 +35,7 @@ export default function NodeHealth({ reportId, cpuHealth }) {
 
   useEffect(() => {
     let cancelled = false;
-    const existing = reportId ? nodeDataCache.get(reportId) : null;
+    const existing = reportId ? nodeHealthCache.get(reportId) : null;
     if (existing) {
       setData(existing);
       setLoading(false);
@@ -47,14 +48,14 @@ export default function NodeHealth({ reportId, cpuHealth }) {
     getReportNodes(reportId)
       .then((res) => {
         if (!cancelled) {
-          if (reportId) nodeDataCache.set(reportId, res.data);
+          if (reportId) nodeHealthCache.set(reportId, res.data);
           setData(res.data);
           setLoading(false);
         }
       })
       .catch(() => {
         if (!cancelled) {
-          if (!nodeDataCache.has(reportId)) {
+          if (!nodeHealthCache.has(reportId)) {
             setLoadError(true);
           }
           setLoading(false);
@@ -242,22 +243,63 @@ function NodeCard({ node }) {
       </div>
 
       {/* Key disk mounts */}
-      {disks.length > 0 && (
-        <div className="mt-3 border-t pt-2" style={{ borderColor: "#F4F4F5" }}>
-          <p className="text-[9px] uppercase tracking-widest font-bold mb-1" style={{ color: "var(--ss-mid-gray)" }}>Filesystems</p>
-          <div className="space-y-0.5">
-            {disks.filter(d => d.use_pct > 20 || (d.mounted_on || "").includes("memsql")).slice(0, 5).map((d, i) => (
-              <div key={i} className="flex items-center gap-2 text-[10px] font-mono" style={{ color: "#525252" }}>
-                <span className={`w-1.5 h-1.5 ${
-                  d.use_pct > 90 ? "bg-[#F44336]" : d.use_pct > 75 ? "bg-[#FF9800]" : "bg-[#00C853]"
-                }`} />
-                <span className="truncate flex-1">{d.mounted_on}</span>
-                <span>{d.use_pct}%</span>
-                <span>{d.used}/{d.size}</span>
-              </div>
-            ))}
+      {disks.length > 0 && <FilesystemList disks={disks} hostname={node.hostname} />}
+    </div>
+  );
+}
+
+const FILESYSTEM_PAGE_SIZE = 5;
+
+function FilesystemList({ disks, hostname }) {
+  const [showAll, setShowAll] = useState(false);
+  const keyMounts = disks.filter(d => d.use_pct > 20 || (d.mounted_on || "").includes("memsql"));
+  const visible = showAll ? disks : keyMounts;
+  const pager = usePagination(visible, { initialPageSize: FILESYSTEM_PAGE_SIZE, resetKey: showAll });
+  const hiddenCount = disks.length - keyMounts.length;
+
+  return (
+    <div className="mt-3 border-t pt-2" style={{ borderColor: "#F4F4F5" }}>
+      <div className="flex items-center justify-between gap-2 mb-1">
+        <p className="text-[9px] uppercase tracking-widest font-bold" style={{ color: "var(--ss-mid-gray)" }}>
+          Filesystems {showAll ? `(all ${disks.length})` : `(key ${keyMounts.length} of ${disks.length})`}
+        </p>
+        {hiddenCount > 0 && (
+          <button
+            type="button"
+            onClick={() => setShowAll(prev => !prev)}
+            className="text-[10px] font-bold uppercase tracking-wide text-[#820DDF] hover:underline dark:text-[#D199FF]"
+            aria-pressed={showAll}
+            data-testid={`node-${hostname}-filesystems-toggle`}
+          >
+            {showAll ? "Key mounts only" : `Show all ${disks.length}`}
+          </button>
+        )}
+      </div>
+      <div className="space-y-0.5">
+        {pager.pageItems.map((d, i) => (
+          <div key={pager.startIndex + i} className="flex items-start gap-2 text-[10px] font-mono" style={{ color: "#525252" }} data-testid="node-filesystem-row">
+            <span className={`w-1.5 h-1.5 mt-1 shrink-0 ${
+              d.use_pct > 90 ? "bg-[#F44336]" : d.use_pct > 75 ? "bg-[#FF9800]" : "bg-[#00C853]"
+            }`} />
+            <span className="flex-1 min-w-0 break-all" title={d.mounted_on}>{d.mounted_on || "—"}</span>
+            <span>{d.use_pct == null ? "—" : `${d.use_pct}%`}</span>
+            <span>{d.used ?? "—"}/{d.size ?? "—"}</span>
           </div>
-        </div>
+        ))}
+      </div>
+      {pager.total > FILESYSTEM_PAGE_SIZE && (
+        <DataPagination
+          page={pager.page}
+          pageSize={pager.pageSize}
+          total={pager.total}
+          onPageChange={pager.setPage}
+          onPageSizeChange={pager.setPageSize}
+          pageSizeOptions={[FILESYSTEM_PAGE_SIZE, 25, 50, 100]}
+          itemLabel="filesystems"
+          label={`Filesystems on ${hostname} pagination`}
+          testIdPrefix={`node-${hostname}-filesystems`}
+          className="px-0"
+        />
       )}
     </div>
   );

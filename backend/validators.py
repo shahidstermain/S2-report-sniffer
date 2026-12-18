@@ -51,6 +51,8 @@ MAX_REPORT_ID_LENGTH = 64
 MAX_SEARCH_LENGTH = 500
 MAX_PAGE_SIZE = 500
 DEFAULT_PAGE_SIZE = 100
+# offset + page size for /logs/search; bounds per-request match buffering.
+MAX_LOG_SEARCH_WINDOW = 10000
 
 
 def is_valid_report_id(report_id: str) -> tuple[bool, str | None]:
@@ -239,6 +241,31 @@ def validate_pagination(page: Any, page_size: Any, max_page_size: int = MAX_PAGE
         page_size = max_page_size
 
     return page, page_size
+
+
+def validate_offset_limit(
+    offset: Any,
+    limit: Any,
+    max_limit: int = MAX_PAGE_SIZE,
+    default_limit: int = DEFAULT_PAGE_SIZE,
+) -> tuple[int, int]:
+    """
+    Validate and normalize offset/limit pagination parameters.
+    Returns (offset, limit) with offset >= 0 and 1 <= limit <= max_limit.
+    """
+    try:
+        offset = int(offset) if offset is not None else 0
+    except (ValueError, TypeError):
+        offset = 0
+    offset = max(0, offset)
+
+    try:
+        limit = int(limit) if limit is not None else default_limit
+    except (ValueError, TypeError):
+        limit = default_limit
+    limit = max(1, min(max_limit, limit))
+
+    return offset, limit
 
 
 def validate_filename(filename: str) -> tuple[bool, str]:

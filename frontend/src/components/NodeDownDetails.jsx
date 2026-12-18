@@ -1,6 +1,34 @@
 import { useMemo } from "react";
 import InfoHint from "./InfoHint";
+import DataPagination from "./DataPagination";
+import ExpandableText from "./ExpandableText";
 import { asRowList } from "@/lib/utils";
+import { usePagination } from "@/hooks/usePagination";
+
+function PagedList({ items, initialPageSize, itemLabel, testIdPrefix, label, className, renderItem }) {
+  const pager = usePagination(items, { initialPageSize });
+  return (
+    <>
+      <div className={className}>
+        {pager.pageItems.map((item, i) => renderItem(item, pager.startIndex + i))}
+      </div>
+      {pager.total > initialPageSize && (
+        <DataPagination
+          page={pager.page}
+          pageSize={pager.pageSize}
+          total={pager.total}
+          onPageChange={pager.setPage}
+          onPageSizeChange={pager.setPageSize}
+          pageSizeOptions={[initialPageSize, 25, 50, 100]}
+          itemLabel={itemLabel}
+          label={label}
+          testIdPrefix={testIdPrefix}
+          className="px-0"
+        />
+      )}
+    </>
+  );
+}
 
 const CATEGORY_COLOR = {
   node_down:    "#F44336",
@@ -123,7 +151,7 @@ export default function NodeDownDetails({
           else if (hasRestart) crashReason = "Process restart detected in tracelogs — check preceding entries for cause";
           else if (events.length > 0) {
             const e = events[0];
-            crashReason = e.event_type + (e.description ? ` — ${e.description.slice(0, 120)}` : "");
+            crashReason = e.event_type + (e.description ? ` — ${e.description}` : "");
           }
 
           const downEvent = events.find(e => e.category === "node_down");
@@ -162,7 +190,8 @@ export default function NodeDownDetails({
                   border: "1px solid rgba(244,67,54,0.25)",
                   color: "var(--text-secondary)",
                 }}>
-                  ⚠️ <b>Likely cause:</b> {crashReason}
+                  ⚠️ <b>Likely cause:</b>{" "}
+                  <ExpandableText text={crashReason} maxChars={200} label="likely cause" testId="offline-node-cause" />
                 </div>
               )}
 
@@ -190,8 +219,14 @@ export default function NodeDownDetails({
                   <p className="text-[9px] uppercase tracking-widest font-bold mb-1.5" style={{ color: "var(--ss-mid-gray)" }}>
                     MV_EVENTS Timeline
                   </p>
-                  <div className="space-y-1">
-                    {events.slice(0, 8).map((evt, i) => (
+                  <PagedList
+                    items={events}
+                    initialPageSize={8}
+                    itemLabel="events"
+                    label={`MV_EVENTS for node ${node.id} pagination`}
+                    testIdPrefix={`offline-node-${node.id}-events`}
+                    className="space-y-1"
+                    renderItem={(evt, i) => (
                       <div key={i} className="flex items-start gap-2 text-[10px]">
                         <span>{CATEGORY_ICON[evt.category] || "•"}</span>
                         <span className="font-mono flex-shrink-0" style={{ color: "var(--ss-mid-gray)", minWidth: "9.5rem" }}>
@@ -202,13 +237,17 @@ export default function NodeDownDetails({
                           {evt.event_type}
                         </span>
                         {evt.description && (
-                          <span className="truncate" style={{ color: "var(--text-body)" }} title={evt.description}>
-                            {evt.description.slice(0, 120)}
-                          </span>
+                          <ExpandableText
+                            text={evt.description}
+                            maxChars={120}
+                            label="event description"
+                            className="min-w-0"
+                            testId="offline-node-event-description"
+                          />
                         )}
                       </div>
-                    ))}
-                  </div>
+                    )}
+                  />
                 </div>
               )}
 
@@ -218,11 +257,19 @@ export default function NodeDownDetails({
                   <p className="text-[9px] uppercase tracking-widest font-bold mb-1.5" style={{ color: "var(--ss-mid-gray)" }}>
                     OS Kernel Evidence (dmesg)
                   </p>
-                  {dmesg.slice(0, 3).map((d, i) => (
-                    <div key={i} className="text-[10px] font-mono mb-1" style={{ color: "#F44336" }}>
-                      [{d.severity}] {d.title} — {(d.line || "").slice(0, 120)}
-                    </div>
-                  ))}
+                  <PagedList
+                    items={dmesg}
+                    initialPageSize={3}
+                    itemLabel="kernel events"
+                    label={`dmesg for node ${node.id} pagination`}
+                    testIdPrefix={`offline-node-${node.id}-dmesg`}
+                    renderItem={(d, i) => (
+                      <div key={i} className="text-[10px] font-mono mb-1" style={{ color: "#F44336" }}>
+                        [{d.severity}] {d.title} —{" "}
+                        <ExpandableText text={d.line} maxChars={120} mono label="kernel log line" />
+                      </div>
+                    )}
+                  />
                 </div>
               )}
 
@@ -232,17 +279,24 @@ export default function NodeDownDetails({
                   <p className="text-[9px] uppercase tracking-widest font-bold mb-1.5" style={{ color: "var(--ss-mid-gray)" }}>
                     Critical Tracelog Patterns
                   </p>
-                  {patterns.slice(0, 4).map((p, i) => (
-                    <div key={i} className="text-[10px] mb-1 flex items-center gap-2">
-                      <span className={`text-[9px] uppercase tracking-widest font-bold px-1 py-0.5 ${p.severity === "critical" ? "badge-critical" : "badge-warning"}`}>
-                        {p.severity}
-                      </span>
-                      <span className="font-medium">{p.title}</span>
-                      {p.count > 1 && (
-                        <span className="font-mono" style={{ color: "var(--ss-mid-gray)" }}>×{p.count}</span>
-                      )}
-                    </div>
-                  ))}
+                  <PagedList
+                    items={patterns}
+                    initialPageSize={4}
+                    itemLabel="patterns"
+                    label={`Tracelog patterns for node ${node.id} pagination`}
+                    testIdPrefix={`offline-node-${node.id}-patterns`}
+                    renderItem={(p, i) => (
+                      <div key={i} className="text-[10px] mb-1 flex items-center gap-2">
+                        <span className={`text-[9px] uppercase tracking-widest font-bold px-1 py-0.5 ${p.severity === "critical" ? "badge-critical" : "badge-warning"}`}>
+                          {p.severity}
+                        </span>
+                        <span className="font-medium">{p.title}</span>
+                        {p.count > 1 && (
+                          <span className="font-mono" style={{ color: "var(--ss-mid-gray)" }}>×{p.count}</span>
+                        )}
+                      </div>
+                    )}
+                  />
                 </div>
               )}
 

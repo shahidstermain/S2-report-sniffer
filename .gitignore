@@ -146,3 +146,6 @@ vscode-extension/*.vsix
 # Local design drafts and agent work logs
 /.superdesign/
 /.superpowers/
+# Superdesign scratch
+.superdesign/tmp/
+.superdesign/screenshots/

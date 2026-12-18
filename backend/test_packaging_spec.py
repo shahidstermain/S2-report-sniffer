@@ -1,5 +1,27 @@
+import ast
+
 import pytest
 from pathlib import Path
+
+
+def _analysis_list(spec_path: Path, keyword: str) -> set[str]:
+    """Return the literal list passed to ``Analysis(keyword=...)`` in the spec."""
+    tree = ast.parse(spec_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "Analysis":
+            for kw in node.keywords:
+                if kw.arg == keyword:
+                    return set(ast.literal_eval(kw.value))
+    raise AssertionError(f"Analysis({keyword}=...) not found in {spec_path.name}")
+
+
+def test_pyinstaller_hiddenimports_and_excludes_do_not_overlap():
+    spec_path = Path(__file__).resolve().parent / "s2rs-backend.spec"
+    hidden = _analysis_list(spec_path, "hiddenimports")
+    excluded = _analysis_list(spec_path, "excludes")
+    assert not (hidden & excluded)
+    assert "fsspec" in excluded
+    assert "fsspec" not in hidden
 
 
 def _load_spec_helpers(spec_path: Path) -> dict:

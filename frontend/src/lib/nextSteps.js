@@ -140,14 +140,14 @@ function resolveFindingType(finding) {
   return "config_anomaly";
 }
 
-/** Build a priority-ordered next-steps list directly from findings. */
+/** Build a priority-ordered next-steps list (one step per finding) directly from findings. */
 export function buildSuggestedNextSteps(findings = []) {
   const ranked = [...(findings || [])].sort((a, b) => {
     const rank = { critical: 0, warning: 1, high: 1, info: 2 };
     return (rank[a.severity] ?? 3) - (rank[b.severity] ?? 3);
   });
 
-  return ranked.slice(0, 8).map((finding, index) => {
+  return ranked.map((finding, index) => {
     const findingType = resolveFindingType(finding);
     const findingId = finding.checker_id || finding.check_id || finding.id || findingType;
     return {

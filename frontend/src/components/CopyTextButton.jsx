@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Copy, Check } from "lucide-react";
 import { toast } from "sonner";
 import { copyTextToClipboard } from "@/lib/clipboard";
@@ -17,6 +17,10 @@ export default function CopyTextButton({
   onCopied,
 }) {
   const [copied, setCopied] = useState(false);
+  const resetTimerRef = useRef(null);
+
+  // Clear the "Copied" reset timer on unmount so it never sets state after unmount.
+  useEffect(() => () => clearTimeout(resetTimerRef.current), []);
 
   const handleCopy = async (event) => {
     event?.preventDefault();
@@ -25,7 +29,8 @@ export default function CopyTextButton({
       await copyTextToClipboard(text);
       setCopied(true);
       onCopied?.();
-      setTimeout(() => setCopied(false), 2000);
+      clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = setTimeout(() => setCopied(false), 2000);
     } catch {
       toast.error("Copy failed — try Edit → Copy or check clipboard permissions");
     }

@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 from functools import partial
 import time
+from typing import Any
 import uuid
 
 # ── Third-party ──
@@ -308,7 +309,7 @@ async def _run_analysis_job(report_id: str, request: dict) -> bool:
         str(request["archive_path"]),
         int(request.get("file_size") or 0),
         remove_source_after_parse=bool(request.get("remove_source_after_parse")),
-        anonymize=bool(request.get("anonymize", True)),
+        anonymize=bool(request.get("anonymize", False)),
         report_name=request.get("report_name"),
         lease_worker_id=request.get("_worker_id"),
         lease_seconds=int(request.get("_lease_seconds") or 300),
@@ -343,6 +344,67 @@ def _sha256_file(path: Path) -> str:
 def _directory_fingerprint(path: Path) -> str:
     # Directory imports are read in place, so the resolved path identifies them.
     return "dir:" + hashlib.sha256(str(path).encode("utf-8")).hexdigest()
+
+
+async def _duplicate_report_notice(
+    lookup_fingerprint: str | None,
+    *,
+    exclude_id: str,
+    replace_duplicates: bool,
+) -> dict[str, Any]:
+    """Describe earlier analyses of the same Cluster Report for the submitter.
+
+    Detection happens at submission time (fingerprint match), so the caller can be
+    told immediately; the actual replacement still only happens once the new
+    analysis is ``ready``. When ``replace_duplicates`` is false the earlier
+    analyses are kept, but the submitter is still told they exist.
+
+    ``replaces_report_ids`` keeps its original meaning: ids that WILL be replaced
+    (always empty when the submitter opted out).
+    """
+    existing_ids = (
+        await store.find_reports_by_fingerprint(lookup_fingerprint, exclude_id=exclude_id)
+        if lookup_fingerprint
+        else []
+    )
+    duplicate_of: list[dict[str, Any]] = []
+    for existing_id in existing_ids:
+        fields = await store.get_report_fields(
+            existing_id, fields=["report_name", "status", "uploaded_at"]
+        )
+        if not fields:
+            continue
+        duplicate_of.append(
+            {
+                "id": existing_id,
+                "report_name": fields.get("report_name"),
+                "status": fields.get("status"),
+                "uploaded_at": fields.get("uploaded_at"),
+            }
+        )
+    matched_ids = [item["id"] for item in duplicate_of]
+    will_replace = bool(matched_ids) and replace_duplicates
+    return {
+        "duplicate_detected": bool(matched_ids),
+        "duplicate_of": duplicate_of,
+        "replace_duplicates": replace_duplicates,
+        "will_replace_duplicates": will_replace,
+        "replaces_report_ids": matched_ids if will_replace else [],
+    }
+
+
+def _duplicate_message(base: str, notice: dict[str, Any]) -> str:
+    if not notice["duplicate_detected"]:
+        return base
+    if notice["will_replace_duplicates"]:
+        return (
+            f"{base}; this Cluster Report was already analyzed and the earlier "
+            "analysis will be replaced when this one is ready"
+        )
+    return (
+        f"{base}; this Cluster Report was already analyzed and the earlier "
+        "analysis is kept (replace_duplicates=false)"
+    )
 
 
 async def _supersede_duplicate_reports(report_id: str) -> None:
@@ -567,10 +629,12 @@ from validators import (
     validate_severity_filter,
     validate_node_filter,
     validate_pagination,
+    validate_offset_limit,
     validate_filename,
     validate_trace_id,
     validate_query_trace_selector,
     MAX_PAGE_SIZE,
+    MAX_LOG_SEARCH_WINDOW,
 )
 from monitoring import (
     get_metrics,
@@ -587,7 +651,17 @@ from monitoring import (
     record_upload_complete,
     log_anomaly,
 )
+from search_guard import (
+    REGEX_KEYWORD_MAX_LENGTH,
+    InvalidLogPattern,
+    RegexSearchTimeout,
+    compile_log_pattern,
+)
 from storage import build_store, LocalReportStore
+
+REGEX_TIMEOUT_MESSAGE = (
+    "Regex search exceeded the time limit. Narrow the pattern or add a node, severity, or time filter."
+)
 from explainers import build_explainers_catalog, resolve_explainer
 from finding_presentation import project_saved_findings
 from investigation import (
@@ -644,6 +718,11 @@ auto_update_settings = AutoUpdateSettingsStore(settings_base_dir)
 logger.info(f"Storage base_dir={getattr(store, 'base_dir', None)} db_path={getattr(store, 'db_path', None)}")
 
 
+def _unrestricted_import_opted_in() -> bool:
+    """True when S2RS_ALLOW_UNRESTRICTED_IMPORT opts in to the cwd/repo-root import default."""
+    return os.environ.get("S2RS_ALLOW_UNRESTRICTED_IMPORT", "").strip().lower() in {"1", "true", "yes", "y"}
+
+
 def _resolve_allowed_import_path(raw_path: str) -> Path:
     """Resolve and validate a local import/rehydrate path against the allowlist."""
     if not raw_path or not raw_path.strip():
@@ -659,9 +738,6 @@ def _resolve_allowed_import_path(raw_path: str) -> Path:
     except Exception:
         resolved = p.absolute()
 
-    if not resolved.exists():
-        raise HTTPException(404, {"error": "Path not found", "path": str(resolved)})
-
     allowed_raw = os.environ.get("S2RS_IMPORT_ALLOWED_PATHS", "").strip()
     allowed_bases: list[Path] = []
     if allowed_raw:
@@ -674,10 +750,28 @@ def _resolve_allowed_import_path(raw_path: str) -> Path:
             except Exception:
                 continue
     if not allowed_bases:
+        # Fail closed: local path imports need an explicit allowlist, or an
+        # explicit opt-in to the legacy cwd/repo-root default. Checked before the
+        # existence test so an unconfigured server reveals nothing about the path.
+        if not _unrestricted_import_opted_in():
+            raise HTTPException(
+                403,
+                {
+                    "error": "Path not allowed",
+                    "message": (
+                        "Local path imports are disabled. Set S2RS_IMPORT_ALLOWED_PATHS "
+                        "to the folders that may be imported."
+                    ),
+                    "path": str(resolved),
+                },
+            )
         allowed_bases = [Path.cwd().resolve()]
         repo_root = Path(__file__).resolve().parent.parent
         if repo_root not in allowed_bases:
             allowed_bases.append(repo_root)
+
+    if not resolved.exists():
+        raise HTTPException(404, {"error": "Path not found", "path": str(resolved)})
 
     if not any(resolved == base or resolved.is_relative_to(base) for base in allowed_bases):
         raise HTTPException(403, {"error": "Path not allowed", "path": str(resolved)})
@@ -796,7 +890,7 @@ async def upload_report(
     request: Request,
     file: UploadFile | None = File(None),
     report: UploadFile | None = File(None),
-    anonymize: bool = Query(True),
+    anonymize: bool = Query(False),
     replace_duplicates: bool = Query(True),
 ):
     start_time = time.time()
@@ -1016,14 +1110,12 @@ async def upload_report(
             },
         }
         stored_report_name = "Anonymized Report" if anonymize else sanitized_name
-        content_fingerprint = (
-            f"sha256:{content_digest.hexdigest()}" if replace_duplicates else None
+        upload_fingerprint = f"sha256:{content_digest.hexdigest()}"
+        content_fingerprint = upload_fingerprint if replace_duplicates else None
+        duplicate_notice = await _duplicate_report_notice(
+            upload_fingerprint, exclude_id=report_id, replace_duplicates=replace_duplicates
         )
-        replaces_report_ids = (
-            await store.find_reports_by_fingerprint(content_fingerprint, exclude_id=report_id)
-            if content_fingerprint
-            else []
-        )
+        replaces_report_ids = duplicate_notice["replaces_report_ids"]
         await store.create_report_stub(
             report_id,
             stored_report_name,
@@ -1078,13 +1170,8 @@ async def upload_report(
             "file_size": file_size,
             "detected_format": detected_format,
             "anonymized": anonymize,
-            "replaces_report_ids": replaces_report_ids,
-            "message": (
-                "Report uploaded and queued for processing; it will replace the "
-                "earlier analysis of this Cluster Report when complete"
-                if replaces_report_ids
-                else "Report uploaded and queued for processing"
-            ),
+            **duplicate_notice,
+            "message": _duplicate_message("Report uploaded and queued for processing", duplicate_notice),
         }
 
     except HTTPException:
@@ -1136,13 +1223,13 @@ async def import_report(request: Request):
         body = await request.json()
     except Exception:
         body = {}
-    raw_anonymize = body.get("anonymize", True)
+    raw_anonymize = body.get("anonymize", False)
     if isinstance(raw_anonymize, str):
         anonymize = raw_anonymize.strip().lower() not in {"0", "false", "no", "off", "n"}
     else:
         anonymize = bool(raw_anonymize)
     raw_path = (body.get("path") or "").strip()
-    anonymize = body.get("anonymize", True)
+    anonymize = body.get("anonymize", False)
     if not isinstance(anonymize, bool):
         raise HTTPException(400, {"error": "anonymize must be a boolean"})
         raise HTTPException(
@@ -1218,20 +1305,21 @@ async def import_report(request: Request):
     report_id = str(uuid.uuid4())
     client_ip = request.client.host if request and request.client else "unknown"
 
-    content_fingerprint: str | None = None
-    if replace_duplicates:
-        if detected_format == "directory":
-            content_fingerprint = _directory_fingerprint(resolved)
-        else:
-            try:
-                content_fingerprint = await asyncio.to_thread(_sha256_file, resolved)
-            except OSError:
-                logger.warning("Could not fingerprint import source; duplicates will be kept")
-    replaces_report_ids = (
-        await store.find_reports_by_fingerprint(content_fingerprint, exclude_id=report_id)
-        if content_fingerprint
-        else []
+    # Always fingerprint so a duplicate can be reported even when the caller opts
+    # out of replacement; only persist it when replacement is enabled.
+    lookup_fingerprint: str | None = None
+    if detected_format == "directory":
+        lookup_fingerprint = _directory_fingerprint(resolved)
+    else:
+        try:
+            lookup_fingerprint = await asyncio.to_thread(_sha256_file, resolved)
+        except OSError:
+            logger.warning("Could not fingerprint import source; duplicates will be kept")
+    content_fingerprint = lookup_fingerprint if replace_duplicates else None
+    duplicate_notice = await _duplicate_report_notice(
+        lookup_fingerprint, exclude_id=report_id, replace_duplicates=replace_duplicates
     )
+    replaces_report_ids = duplicate_notice["replaces_report_ids"]
 
     stored_report_name = "Anonymized Report" if anonymize else report_name
     await store.create_report_stub(
@@ -1292,13 +1380,8 @@ async def import_report(request: Request):
         "file_size": file_size,
         "detected_format": detected_format,
         "anonymized": anonymize,
-        "replaces_report_ids": replaces_report_ids,
-        "message": (
-            "Report import queued for processing; it will replace the earlier "
-            "analysis of this Cluster Report when complete"
-            if replaces_report_ids
-            else "Report import queued for processing"
-        ),
+        **duplicate_notice,
+        "message": _duplicate_message("Report import queued for processing", duplicate_notice),
     }
 
 
@@ -1373,7 +1456,7 @@ async def _parse_report_background(
     file_size: int,
     *,
     remove_source_after_parse: bool = False,
-    anonymize: bool = True,
+    anonymize: bool = False,
     report_name: str | None = None,
     lease_worker_id: str | None = None,
     lease_seconds: int = 300,
@@ -1626,7 +1709,7 @@ async def _parse_report_background(
             "workload_management": parsed.get("workload_management", []),
             "replication_status": parsed.get("replication_status", []),
             "config_health": parsed.get("config_health", {}),
-            "backup_history": parsed.get("backup_history", [])[-50:],
+            "backup_history": _as_row_list(parsed.get("backup_history")),
             "resource_pools": parsed.get("resource_pools", []),
             "database_disk_usage": parsed.get("database_disk_usage", []),
             "partitions": parsed.get("partitions", {}),
@@ -1787,8 +1870,19 @@ async def _parse_report_background(
 
 
 @api_router.get("/reports")
-async def list_reports():
-    rows = await store.list_reports(limit=100)
+async def list_reports(
+    response: Response,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    offset, limit = validate_offset_limit(offset, limit, MAX_PAGE_SIZE)
+    rows = await store.list_reports(limit=limit, offset=offset)
+    count_reports = getattr(store, "count_reports", None)
+    try:
+        total = await count_reports() if count_reports else offset + len(rows)
+    except NotImplementedError:
+        total = offset + len(rows)
+    response.headers["X-Total-Count"] = str(total)
     if isinstance(store, LocalReportStore):
         for row in rows:
             if row.get("status") != "ready":
@@ -2181,7 +2275,10 @@ async def get_report_storage(report_id: str):
 
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Storage endpoint is only supported in local storage mode")
-    payload = await _load_payload(report_id)
+    # _load_payload returns the shared cached dict. Work on a shallow copy and
+    # never assign into the cached object: concurrent requests read it too.
+    cached = await _load_payload(report_id)
+    payload = dict(cached)
     disk_intelligence = await _hydrate_disk_intelligence(report_id, payload)
     table_storage = payload.get("table_storage") or {}
     if "tables" not in table_storage:
@@ -2192,7 +2289,7 @@ async def get_report_storage(report_id: str):
             table_storage = extract_table_storage_inventory(merged_rows)
             payload["table_storage"] = table_storage
             # Hydration can promote TABLE_SCHEMA values that predate alias
-            # registration; re-anonymize before persisting when required.
+            # registration; re-anonymize the copy before persisting when required.
             if bool((payload.get("privacy") or {}).get("anonymized")):
                 payload, _privacy_manifest = anonymize_report(payload)
                 table_storage = payload.get("table_storage") or table_storage
@@ -2394,6 +2491,17 @@ async def get_report_logs(
     }
 
 
+def _log_search_window(context_lines: int) -> int:
+    """Largest ``offset + max_results`` a log search may buffer.
+
+    Raw search keeps up to that many matches per node, each with
+    ``2 * context_lines`` context lines, so wide context shrinks the window
+    (never below the previous 2,000-match ceiling).
+    """
+    per_match_lines = 2 * max(0, context_lines) + 1
+    return max(2000, min(MAX_LOG_SEARCH_WINDOW, MAX_LOG_SEARCH_WINDOW * 5 // per_match_lines))
+
+
 @api_router.get(
     "/reports/{report_id}/logs/search",
     response_model=LogSearchResponse,
@@ -2412,12 +2520,28 @@ async def search_report_logs_raw(
     start: datetime | None = Query(None),
     end: datetime | None = Query(None),
     context_lines: int = Query(2, ge=0, le=20),
+    offset: int = Query(0, ge=0),
 ):
     """
     Ripgrep-style search across ALL parsed tracelogs.
     Searches across all nodes' logs with keyword/regex, severity filter, and context.
+
+    Pages through matches with ``offset``/``max_results``. The scan buffers at
+    most ``offset + max_results`` matches, capped at ``MAX_LOG_SEARCH_WINDOW``;
+    ``total`` always reports the full match count.
     """
     start_time = time.time()
+
+    max_window = _log_search_window(context_lines)
+    if offset >= max_window:
+        raise HTTPException(400, {
+            "error": "offset_out_of_range",
+            "message": f"offset must be less than {max_window}; narrow the search instead",
+            "max_window": max_window,
+        })
+    requested_limit = max_results
+    page_size = min(max_results, max_window - offset)
+    window = offset + page_size
 
     start = _parse_api_timestamp(start)
     end = _parse_api_timestamp(end)
@@ -2432,11 +2556,14 @@ async def search_report_logs_raw(
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Log search is only supported in local storage mode")
 
-    # Validate the regex up front so an invalid pattern 400s regardless of path.
-    flags = 0 if case_sensitive else re.IGNORECASE
+    # Validate the keyword up front so an invalid, oversized, or unsafe pattern
+    # 400s regardless of path. validate_search_query only screens for script/
+    # handler injection; its result is discarded so the keyword is not altered.
+    if regex and (len(keyword) > REGEX_KEYWORD_MAX_LENGTH or validate_search_query(keyword) is None):
+        raise HTTPException(400, {"error": "invalid_regex", "message": "Invalid regex pattern"})
     try:
-        re.compile(keyword if regex else re.escape(keyword), flags)
-    except re.error:
+        compile_log_pattern(keyword, regex_mode=regex, case_sensitive=case_sensitive)
+    except InvalidLogPattern:
         raise HTTPException(400, {"error": "invalid_regex", "message": "Invalid regex pattern"})
 
     # Prefer raw search over the persisted extracted report root: it scans the
@@ -2454,22 +2581,24 @@ async def search_report_logs_raw(
                     extracted_root, keyword,
                     regex=regex, severity=severity,
                     case_sensitive=case_sensitive,
-                    max_results=max_results,
+                    max_results=window,
                     context_lines=context_lines,
                     node_filter=node,
                     start_time=start,
                     end_time=end,
                 ),
             )
-        except re.error:
-            raise HTTPException(400, {"error": "invalid_regex", "message": "Invalid regex pattern"})
+        except RegexSearchTimeout:
+            raise HTTPException(400, {"error": "regex_timeout", "message": REGEX_TIMEOUT_MESSAGE})
+        raw_total = raw.get("total", 0)
+        page = (raw.get("matches") or [])[offset:offset + page_size]
         duration_ms = (time.time() - start_time) * 1000
         perf.record_request("/reports/{id}/logs/search", duration_ms, 200)
         return {
-            "matches": raw.get("matches", []),
-            "total": raw.get("total", 0),
+            "matches": page,
+            "total": raw_total,
             "nodes_searched": raw.get("nodes_searched", 0),
-            "truncated": raw.get("truncated", False),
+            "truncated": raw_total > offset + len(page),
             "search_mode": "raw",
             "search_params": {
                 "keyword": keyword,
@@ -2477,6 +2606,9 @@ async def search_report_logs_raw(
                 "severity": severity,
                 "case_sensitive": case_sensitive,
             },
+            "offset": offset,
+            "limit": requested_limit,
+            "max_window": max_window,
         }
 
     # Fallback: parsed-log storage search (no context windows).
@@ -2495,7 +2627,7 @@ async def search_report_logs_raw(
             case_sensitive=case_sensitive,
             severities=sev_list,
             node_prefix=node,
-            limit=max_results,
+            limit=window,
             start_time=start,
             end_time=end,
         )
@@ -2503,11 +2635,15 @@ async def search_report_logs_raw(
         if str(exc) == "invalid_regex":
             raise HTTPException(400, {"error": "invalid_regex", "message": "Invalid regex pattern"})
         raise
-
+    except RegexSearchTimeout:
+        raise HTTPException(400, {"error": "regex_timeout", "message": REGEX_TIMEOUT_MESSAGE})
     # nodes_searched = distinct nodes that actually contributed matches, not the
     # total cluster node count.
     nodes_with_matches = {m.get("hostname") for m in matches if m.get("hostname")}
     nodes_searched = len(nodes_with_matches)
+
+    matches = matches[offset:offset + page_size]
+    truncated = total > offset + len(matches)
 
     duration_ms = (time.time() - start_time) * 1000
     perf.record_request("/reports/{id}/logs/search", duration_ms, 200)
@@ -2524,6 +2660,9 @@ async def search_report_logs_raw(
             "severity": severity,
             "case_sensitive": case_sensitive,
         },
+        "offset": offset,
+        "limit": requested_limit,
+        "max_window": max_window,
     }
 
 
@@ -3055,6 +3194,7 @@ app.add_middleware(
     allow_origins=_get_cors_origins(),
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Total-Count"],
 )
 app.add_middleware(_RateLimitMiddleware)
 app.add_middleware(_SecurityHeadersMiddleware)

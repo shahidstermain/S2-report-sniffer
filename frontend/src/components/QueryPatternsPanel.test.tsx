@@ -1,5 +1,5 @@
 import { describe, test, expect } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import QueryPatternsPanel from "./QueryPatternsPanel";
 
 const mockQueryEntry = {
@@ -65,5 +65,31 @@ describe("QueryPatternsPanel", () => {
     expect(screen.getByText(/Long-Running Queries/i)).toBeInTheDocument();
     expect(screen.getByText(/Queries Above the Sniffer Elapsed-Time Threshold/i)).toBeInTheDocument();
     expect(screen.queryByText(/Runaway Queries/i)).not.toBeInTheDocument();
+  });
+
+  test("reaches the 6th repeated pattern through pagination", () => {
+    const repeated = Array.from({ length: 7 }, (_, i) => ({
+      normalized_sql: `SELECT ? FROM t${i + 1}`,
+      count: 10 + i,
+      max_elapsed_sec: 1,
+      sample_query: `SELECT 1 FROM pattern_table_${i + 1}`,
+    }));
+    render(<QueryPatternsPanel queryPatterns={{ repeated_patterns: repeated }} />);
+
+    expect(screen.getAllByTestId("repeated-pattern-row")).toHaveLength(5);
+    expect(screen.queryByText("SELECT 1 FROM pattern_table_6")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("repeated-patterns-next-page"));
+    expect(screen.getByText("SELECT 1 FROM pattern_table_6")).toBeInTheDocument();
+    expect(screen.getByText("SELECT 1 FROM pattern_table_7")).toBeInTheDocument();
+  });
+
+  test("reveals the full query text of a long-running query", () => {
+    const longText = `SELECT ${"x, ".repeat(120)}end_marker FROM t`;
+    render(
+      <QueryPatternsPanel queryPatterns={{ runaway_queries: [{ ...mockQueryEntry, query_text: longText }] }} />
+    );
+    expect(screen.queryByText(/end_marker/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Show full query text/i }));
+    expect(screen.getByText(/end_marker/)).toBeInTheDocument();
   });
 });

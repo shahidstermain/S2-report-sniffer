@@ -3,7 +3,6 @@ import contextlib
 import json
 import logging
 import os
-import re
 import sqlite3
 import tempfile
 import time
@@ -13,6 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from bounded_cache import BoundedLRUCache
+from processing_lifecycle import release_progress_state
+from search_guard import InvalidLogPattern, compile_log_pattern
+from validators import MAX_LOG_SEARCH_WINDOW
 
 logger = logging.getLogger(__name__)
 
@@ -96,7 +98,10 @@ class ReportStore:
     async def get_report_fields(self, report_id: str, fields: list[str] | None = None) -> dict[str, Any] | None:
         raise NotImplementedError()
 
-    async def list_reports(self, limit: int = 100) -> list[dict[str, Any]]:
+    async def list_reports(self, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
+        raise NotImplementedError()
+
+    async def count_reports(self) -> int:
         raise NotImplementedError()
 
     async def list_reports_by_status(self, status: str) -> list[dict[str, Any]]:
@@ -576,8 +581,9 @@ class LocalReportStore(ReportStore):
                 doc["progress"] = None
         return doc
 
-    async def list_reports(self, limit: int = 100) -> list[dict[str, Any]]:
+    async def list_reports(self, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
         limit = max(1, min(500, int(limit)))
+        offset = max(0, int(offset))
 
         def _list():
             with self._store_db() as conn:
@@ -588,14 +594,22 @@ class LocalReportStore(ReportStore):
                            recommendation_count, file_size, detected_format, cluster_risk_score, deployment_method,
                            deployment_confidence, deployment_signals, log_count, parsed_at
                     FROM reports
-                    ORDER BY uploaded_at DESC
-                    LIMIT ?
+                    ORDER BY uploaded_at DESC, id DESC
+                    LIMIT ? OFFSET ?
                     """,
-                    (limit,),
+                    (limit, offset),
                 ).fetchall()
                 return [dict(r) for r in rows]
 
         return await asyncio.to_thread(_list)
+
+    async def count_reports(self) -> int:
+        def _count() -> int:
+            with self._store_db() as conn:
+                row = conn.execute("SELECT COUNT(*) FROM reports").fetchone()
+                return int(row[0]) if row else 0
+
+        return await asyncio.to_thread(_count)
 
     async def list_reports_by_status(self, status: str) -> list[dict[str, Any]]:
         def _list():
@@ -658,6 +672,8 @@ class LocalReportStore(ReportStore):
         return superseded
 
     async def delete_report(self, report_id: str) -> bool:
+        # Drop progress-coalescing state so a deleted report leaves no residue.
+        release_progress_state(report_id)
         payload_path = self._report_payload_path(report_id)
         report_dir = payload_path.parent
 
@@ -946,13 +962,12 @@ class LocalReportStore(ReportStore):
         logs_path = self._report_logs_path(report_id)
         if not logs_path.exists():
             return [], 0, False
-        limit = max(1, min(2000, int(limit)))
+        limit = max(1, min(MAX_LOG_SEARCH_WINDOW, int(limit)))
         sev_set = {(s or "").lower() for s in (severities or [])}
         node_prefix_l = (node_prefix or "").lower()
-        flags = 0 if case_sensitive else re.IGNORECASE
         try:
-            pattern = re.compile(keyword if regex else re.escape(keyword), flags)
-        except re.error as exc:
+            pattern = compile_log_pattern(keyword, regex_mode=regex, case_sensitive=case_sensitive)
+        except InvalidLogPattern as exc:
             raise ValueError("invalid_regex") from exc
 
         def _in_time_range(row: dict[str, Any]) -> bool:

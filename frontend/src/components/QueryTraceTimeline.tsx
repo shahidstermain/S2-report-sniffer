@@ -84,12 +84,12 @@ export default function QueryTraceTimeline({
                       data-testid={`timeline-event-${event.id}`}
                       onClick={() => onSelectStage?.(selected ? null : event.stage_id || null)}
                       className={cn(
-                        "text-left min-w-[140px] max-w-[220px] rounded border px-2 py-2 text-[10px] transition-colors",
+                        "text-left min-w-[140px] max-w-[320px] rounded border px-2 py-2 text-[10px] transition-colors",
                         event.observed ? "border-solid" : "border-dashed",
                         selected ? "border-[#00d992] bg-[#00d992]/10" : "border-border bg-[#111318] hover:bg-[#151820]"
                       )}
                     >
-                      <div className="font-semibold text-foreground truncate" title={event.label}>
+                      <div className="font-semibold text-foreground whitespace-pre-wrap break-words [overflow-wrap:anywhere]">
                         {event.label}
                       </div>
                       <div className="text-muted-foreground mt-1">
@@ -97,12 +97,15 @@ export default function QueryTraceTimeline({
                         {event.elapsed_sec ? ` · ${event.elapsed_sec}s` : ""}
                       </div>
                       {event.timestamp && (
-                        <div className="font-mono text-[9px] text-muted-foreground mt-1 truncate">
+                        <div className="font-mono text-[9px] text-muted-foreground mt-1 break-all">
                           {event.timestamp}
                         </div>
                       )}
                       {event.note && (
-                        <div className="text-[9px] text-muted-foreground mt-1 line-clamp-2" title={event.note}>
+                        <div
+                          className="text-[9px] text-muted-foreground mt-1 whitespace-pre-wrap break-words [overflow-wrap:anywhere] max-h-40 overflow-y-auto"
+                          data-testid={`timeline-event-note-${event.id}`}
+                        >
                           {event.note}
                         </div>
                       )}

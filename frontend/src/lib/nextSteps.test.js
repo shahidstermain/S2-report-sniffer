@@ -44,4 +44,11 @@ describe("nextSteps", () => {
     expect(steps[0].findingType).toBe("replication_lag");
     expect(steps[0].action.toLowerCase()).toContain("synchronous-to-asynchronous");
   });
+
+  test("buildSuggestedNextSteps returns a step for every finding (no top-8 cap)", () => {
+    const findings = Array.from({ length: 12 }, (_, i) => ({ checker_id: `c${i}`, severity: "info", title: `t${i}` }));
+    const steps = buildSuggestedNextSteps(findings);
+    expect(steps).toHaveLength(12);
+    expect(steps[11].priority).toBe(12);
+  });
 });
