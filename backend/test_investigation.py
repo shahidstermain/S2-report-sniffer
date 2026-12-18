@@ -95,6 +95,18 @@ SAMPLE_PAYLOAD = {
 
 
 class TestInvestigationBundle(unittest.TestCase):
+    def test_bundle_uses_recorded_deployment_without_guessing(self):
+        for metadata, expected in (
+            ({"deployment_method": "Kubernetes Operator"}, "Kubernetes Operator"),
+            ({"deployment_type": "legacy", "deployment_method": "Docker"}, "legacy"),
+            ({"deployment_type": "unknown", "cluster_overview": {"deployment_method": "Docker"}}, "Docker"),
+            ({"deployment_method": "Unknown"}, "unknown"),
+            ({}, "unknown"),
+        ):
+            with self.subTest(metadata=metadata):
+                bundle = build_investigation_bundle("report", {**SAMPLE_PAYLOAD, **metadata}, cluster_id="INC-001")
+                self.assertEqual(bundle.report_signals["deployment_type"], expected)
+
     def test_build_bundle_from_cluster(self):
         bundle = build_investigation_bundle(
             "00000000-0000-0000-0000-000000000001",

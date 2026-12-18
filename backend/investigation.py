@@ -964,9 +964,18 @@ def _compact_report_signals(
         if isinstance(e, dict) and e.get("category") in ("node_down", "failover")
     ][:5]
 
+    # Current reports store deployment_method; older inputs may supply deployment_type.
+    deployment_type = next((
+        value.strip()
+        for metadata in (payload, overview)
+        for value in (metadata.get("deployment_type"), metadata.get("deployment_method"))
+        if isinstance(value, str) and value.strip().lower() not in ("", "unknown")
+    ), "unknown")
+
     signals = {
         "cluster_name": overview.get("cluster_name", ""),
         "version": overview.get("version", ""),
+        "deployment_type": deployment_type,
         "log_errors": (log_summary.get("severity_counts", {}) or {}).get("ERROR", 0),
         "log_warnings": (log_summary.get("severity_counts", {}) or {}).get("WARN", 0),
         "detected_patterns": [
@@ -1076,14 +1085,13 @@ def build_investigation_bundle(
         cluster = _synthetic_cluster_from_finding(members[0])
 
     version = (
-        payload.get("cluster_overview", {}).get("version")
+        (payload.get("cluster_overview") or {}).get("version")
         or payload.get("version")
         or ""
     )
     report_metadata = {
         "report_id": report_id,
         "version": version,
-        "deployment_type": payload.get("deployment_type", "unknown"),
     }
 
     findings: list[Finding] = []
