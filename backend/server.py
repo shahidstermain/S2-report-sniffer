@@ -40,6 +40,7 @@ from health_scoring import (
 from report_coverage import (
     RECORDED_ASSESSMENT_STATUSES,
     assess_coverage,
+    collector_status,
     coverage_summary,
     report_assessment_status,
     sanitize_capabilities,
@@ -2597,6 +2598,7 @@ async def get_report_config(report_id: str):
     return {
         "config_health": payload.get("config_health", {}),
         "backup_history": _as_row_list(payload.get("backup_history")),
+        "backup_collector_status": collector_status(payload, "backup_history"),
         "users": payload.get("users", []),
         "version_history": payload.get("version_history", []),
         "nodes": trimmed_nodes,

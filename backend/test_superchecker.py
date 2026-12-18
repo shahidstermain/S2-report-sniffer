@@ -2206,3 +2206,11 @@ def test_backup_rows_still_report_freshness_without_coverage():
     assert len(backups) == 1
     assert backups[0]["severity"] == "critical"
     assert backups[0]["title"].startswith("Last successful backup was")
+
+
+def test_backup_freshness_accepts_naive_timestamps():
+    report = {"backup_history": [{"STATUS": "Success", "START_TIMESTAMP": "2020-06-15 12:00:00"}]}
+    backups = [f for f in run_superchecker(report) if f["checker_id"] == "backupHistory"]
+    assert len(backups) == 1
+    assert backups[0]["title"].startswith("Last successful backup was")
+    assert "2020-06-15" in backups[0]["evidence"]

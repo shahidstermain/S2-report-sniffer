@@ -9,6 +9,7 @@ import units
 from grounding import get_grounding, resolve_doc_link
 from report_coverage import CAPTURED_EMPTY, collector_status
 from parsers import (
+    _parse_timestamp,
     host_ram_is_memory_capacity,
     is_pre_release_version,
     min_free_kbytes_floor,
@@ -2464,9 +2465,16 @@ class _CheckerState:
                 tags={"data-loss", "observability"},
             )
         elif successful:
-            latest_ts = max(successful)
-            try:
-                latest_dt = datetime.fromisoformat(latest_ts.replace("Z", "+00:00"))
+            latest_dt = None
+            latest_ts = ""
+            for ts in successful:
+                parsed = _parse_timestamp(ts)
+                if parsed is None:
+                    continue
+                if latest_dt is None or parsed > latest_dt:
+                    latest_dt = parsed
+                    latest_ts = ts
+            if latest_dt is not None:
                 days = (datetime.now(timezone.utc) - latest_dt).days
                 self._add(
                     checker_id="backupHistory",
@@ -2481,8 +2489,6 @@ class _CheckerState:
                     related_views=["MV_BACKUP_HISTORY"],
                     tags={"data-loss", "observability"},
                 )
-            except Exception:
-                pass
 
     def _check_logs_and_backtraces(self):
         patterns = self.report.get("detected_log_patterns", []) or []
