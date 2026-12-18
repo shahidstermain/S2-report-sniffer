@@ -2,6 +2,15 @@
 
 All notable user-facing changes are documented here. Release packages, checksums, and generated notes are available on the [GitHub Releases page](https://github.com/shahidstermain/S2-report-sniffer/releases).
 
+## [1.2.21](docs/releases/v1.2.21.md) — 2026-12-19
+
+### Opt-in local Glean MCP enrichment (Zendesk & Slack)
+- Adds an opt-in local Glean MCP enrichment panel in the report recommendations view. Off by default; no outbound requests occur until enabled by the user.
+- Supports Streamable HTTP (`application/json` and `text/event-stream` POST replies; loopback or `https://<subdomain>.glean.com/mcp/...`, no redirects) and environment-configured stdio MCP bridges (`S2RS_GLEAN_MCP_COMMAND` / `S2RS_GLEAN_MCP_ARGS`, process-group teardown).
+- Strict tool allowlist (`search` only) with schema-driven Zendesk (90-day) and Slack (30-day) scoping, anonymized-only issue fingerprints, and an optional digits-only case ID.
+- Parses JSON, TOON, key-value, and Glean Markdown search replies with strict `https://` link validation and an opaque-text fallback.
+- Results are held only in an ephemeral in-memory TTL/LRU cache cleared on report delete and are never written to `report.json`, SQLite, or exports.
+
 ## [1.2.20](docs/releases/v1.2.20.md) — 2026-12-19
 
 ### Restored dashboard content and hardening fixes

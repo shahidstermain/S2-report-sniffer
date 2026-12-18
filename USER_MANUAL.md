@@ -12,16 +12,16 @@ S2 Report Sniffer helps Support Engineers investigate SingleStore cluster issues
 
 The application is designed for offline and air-gapped environments. Cluster Report data stays on the machine unless the user explicitly exports or shares it.
 
-## Current version: 1.2.20
+## Current version: 1.2.21
 
-Download `S2 Report Sniffer-1.2.20-arm64.dmg` (Apple Silicon) from the [v1.2.20 release](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.20) and verify it against `SHA256SUMS-mac-arm64`. To update, quit the app, install the new DMG over the existing copy, and relaunch. Saved reports stay in `S2RS_DATA_DIR`.
+Download `S2 Report Sniffer-1.2.21-arm64.dmg` (Apple Silicon) from the [v1.2.21 release](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.21) and verify it against `SHA256SUMS-mac-arm64`. To update, quit the app, install the new DMG over the existing copy, and relaunch. Saved reports stay in `S2RS_DATA_DIR`.
 
-What changed in 1.2.20:
+What changed in 1.2.21:
 
-1. The 1.2.18 dashboard content is restored: tables page through every row, the report list loads every saved report, and submitting a duplicate Cluster Report replaces the earlier analysis when the new one is ready.
-2. "Anonymise cluster report" is off by default. Turn it on per upload or import.
-3. Local folder imports are limited to the allowlist. The packaged app allows Downloads, Desktop, and Documents by default. Other folders need `S2RS_IMPORT_ALLOWED_PATHS`. Your home folder, `~/.ssh`, `~/.aws`, `~/Library`, and system folders are never included.
-4. Log-search regex keywords are limited to 200 characters. A regex search that runs too long returns an error instead of hanging.
+1. Opt-in local Glean MCP enrichment in the recommendations view queries related Zendesk cases (90-day window) and Slack threads (30-day window) using anonymized issue fingerprints and an optional case ID. Off by default.
+2. Supports Streamable HTTP (`application/json` and `text/event-stream` POST replies) and environment-configured stdio MCP bridges (`S2RS_GLEAN_MCP_COMMAND` / `S2RS_GLEAN_MCP_ARGS`).
+3. Tokens are read from macOS Keychain or `S2RS_GLEAN_MCP_TOKEN` and are never written to settings, logs, or frontend state.
+4. Glean context stays in an ephemeral in-memory cache cleared on report delete and is never written to `report.json`, SQLite, or exports.
 
 Caveats:
 
