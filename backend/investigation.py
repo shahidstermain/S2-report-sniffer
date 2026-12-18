@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 from finding_presentation import historical_advice_text, project_saved_findings
 from parsers import resolve_cluster_overview, resolve_memory_utilization
+from report_coverage import report_assessment_status, score_label
 
 # ---------------------------------------------------------------------------
 # Finding helpers (canonical finding types for RCA)
@@ -1681,13 +1682,16 @@ def build_glean_packet(payload: dict[str, Any], report_id: str = "") -> dict[str
     ).strip() or "report"
     short_id = rid[:8] if len(rid) >= 8 else rid
     report_name = str(normalized.get("report_name") or overview.get("cluster_name") or rid)
-    health = normalized.get("health_score", overview.get("health_score", "?"))
+    status = report_assessment_status(normalized)
+    health = score_label(normalized.get("health_score", overview.get("health_score", "?")), status, missing="?")
     health_grade = (
         normalized.get("health_grade")
         or overview.get("health_grade")
         or "?"
     )
-    risk = normalized.get("cluster_risk_score", overview.get("cluster_risk_score", "?"))
+    risk = score_label(
+        normalized.get("cluster_risk_score", overview.get("cluster_risk_score", "?")), status, missing="?", limited=False
+    )
     node_count = overview.get("node_count") or overview.get("total_nodes") or len(
         normalized.get("nodes") or []
     )
@@ -2131,9 +2135,10 @@ def build_ai_export_json(payload: dict[str, Any], report_id: str = "") -> dict[s
         e for e in (normalized.get("node_events") or []) if isinstance(e, dict)
     ][:MAX_NODE_EVENTS]
 
+    status = report_assessment_status(normalized)
     prompt = _build_glean_prompt(
         report_name,
-        health,
+        score_label(health, status, missing="?"),
         health_grade,
         len(clusters),
         len(top_findings),
@@ -2153,6 +2158,7 @@ def build_ai_export_json(payload: dict[str, Any], report_id: str = "") -> dict[s
             "finding_severity_index": health,
             "health_grade": health_grade,
             "cluster_risk_score": risk,
+            "assessment_status": status,
             "version": version,
             "uploaded_at": normalized.get("uploaded_at"),
             "parsed_at": normalized.get("parsed_at"),

@@ -1247,7 +1247,11 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
     if os.path.exists(index_path) and path_is_within_root(index_path, report_root):
         try:
             with open(index_path) as f:
-                result["index"] = json.load(f)
+                index = json.load(f)
+            # The raw collection command can carry credentials; it must never reach persistence or exports.
+            if isinstance(index, dict):
+                index.pop("originalCommand", None)
+            result["index"] = index
         except Exception as exc:
             logger.debug("parser: ignoring non-fatal error", exc_info=exc)
 

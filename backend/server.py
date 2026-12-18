@@ -40,7 +40,11 @@ from health_scoring import (
 from report_coverage import (
     RECORDED_ASSESSMENT_STATUSES,
     assess_coverage,
+    coverage_summary,
     report_assessment_status,
+    sanitize_capabilities,
+    sanitize_parse_warnings,
+    score_label,
 )
 from services.analysis_jobs import AnalysisJobRunner
 from services.isolated_parser import parse_archive_isolated, process_isolation_enabled
@@ -135,6 +139,13 @@ def _resolve_health_metrics(
         return _compute_health_metrics(recs)
 
     return None, None, None
+
+
+def _report_coverage(payload: dict, health_score: int | None) -> dict:
+    """Coverage block shared by Overview and Issues responses."""
+    method = payload.get("deployment_method")
+    kubernetes = None if method in (None, "", UNKNOWN_DEPLOYMENT) else method in KUBERNETES_DEPLOYMENTS
+    return coverage_summary(payload, health_score=health_score, kubernetes=kubernetes)
 
 
 def _health_coverage(payload: dict) -> dict:
@@ -543,6 +554,8 @@ from parsers import (
     resolve_alloc_memory,
     extract_table_storage_inventory,
     _as_row_list,
+    KUBERNETES_DEPLOYMENTS,
+    UNKNOWN_DEPLOYMENT,
 )
 from validators import (
     RequestValidator,
@@ -1894,7 +1907,11 @@ async def get_report_overview(report_id: str):
         "report_name": payload.get("report_name"),
         "uploaded_at": payload.get("uploaded_at"),
         "status": payload.get("status"),
+        "input_mode": payload.get("input_mode"),
+        "capabilities": sanitize_capabilities(payload.get("capabilities")),
+        "parse_warnings": sanitize_parse_warnings(payload.get("parse_warnings")),
         "assessment_status": report_assessment_status(payload),
+        "coverage": _report_coverage(payload, hs),
         "health_score": hs,
         "health_grade": hg,
         "cluster_risk_score": crs,
@@ -2084,6 +2101,7 @@ async def get_report_triage(report_id: str):
         "report_id": report_id,
         "report_name": payload.get("report_name"),
         "assessment_status": report_assessment_status(payload),
+        "coverage": _report_coverage(payload, hs),
         "health_score": hs,
         "health_grade": hg,
         "summary": {
@@ -2552,6 +2570,7 @@ async def get_report_recommendations(report_id: str):
         "health_grade": health_grade,
         "cluster_risk_score": cluster_risk_score,
         "health_coverage": _health_coverage(payload),
+        "coverage": _report_coverage(payload, health_score),
     }
 
 
@@ -2841,8 +2860,14 @@ async def export_slack(report_id: str):
     recs = doc.get("recommendations", []) or []
     top = sorted(recs, key=lambda r: ({"critical": 0, "warning": 1, "info": 2}.get(r.get("severity","info"),2), -int(r.get("risk_score",0))))[:8]
     lines = [f"- [{r.get('severity','info').upper()} | Risk {r.get('risk_score',0)} | Conf {int(float(r.get('confidence',0))*100)}%] {r.get('title','')}" for r in top]
+    status = report_assessment_status(doc)
+    severity_index = score_label(doc.get("health_score"), status)
+    risk = score_label(doc.get("cluster_risk_score"), status, limited=False)
     summary = {
-        "title": f"Report {doc.get('report_name','')} — Health {doc.get('health_score','')} Risk {doc.get('cluster_risk_score',0)}",
+        "title": (
+            f"Report {doc.get('report_name','')} - Finding Severity Index (Sniffer) {severity_index}, "
+            f"finding risk {risk}"
+        ),
         "uploaded_at": doc.get("uploaded_at",""),
         "top_findings": lines,
         "counts": {
