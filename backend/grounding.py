@@ -32,7 +32,7 @@ OBSERVED = "observed"
 # thresholds (THP, swap, vm.*, ulimit, disk latency/usage, network buffers,
 # CPU, major page faults, committed/maximum memory, default ports).
 SYSREQ = (
-    "https://docs.singlestore.com/db/v9.1/reference/configuration-reference/"
+    "https://docs.singlestore.com/db/v10/reference/configuration-reference/"
     "cluster-configuration/system-requirements-and-recommendations/"
 )
 # maximum_memory default and ceiling (90% of RAM or RAM-10GB, whichever larger).
@@ -63,8 +63,18 @@ ORPHAN = "https://docs.singlestore.com/docs/clear-orphan-databases/"
 SYSDB = "https://docs.singlestore.com/db/v9.0/reference/system-databases/"
 # sdb-report check security checklist (sdbHC*).
 SDBCHECK = (
-    "https://docs.singlestore.com/db/v9.1/reference/singlestore-tools-reference/"
+    "https://docs.singlestore.com/db/v10/reference/singlestore-tools-reference/"
     "sdb-report-commands/check/"
+)
+# Engine variable reference. node_replication_ssl_only is a startup scope.
+ENGINE_VARS = (
+    "https://docs.singlestore.com/db/v10/reference/configuration-reference/"
+    "engine-variables/list-of-engine-variables/"
+)
+# Audit logging settings. auditlog_retention_period=0 keeps files indefinitely.
+AUDIT_LOGGING = (
+    "https://docs.singlestore.com/db/v10/security/audit-logging/"
+    "configuring-audit-logging/"
 )
 
 # Placeholder/generic links that must NOT be treated as real citations.
@@ -88,8 +98,10 @@ GROUNDING: dict[str, dict] = {
     # ── Host / OS configuration (Toolbox host checkers, SYSREQ) ──────
     "transparentHugepage": _g(
         DOCUMENTED, SYSREQ,
-        "THP enabled/defrag must read [never] or [madvise] on every node; "
-        "SingleStore Toolbox 'transparentHugepage' checker.",
+        "SingleStore recommends disabling THP ([never]) at boot on every node. "
+        "Sniffer flags a node only when the Toolbox 'transparentHugepage' "
+        "criterion fails: enabled and defrag must each read [never] or "
+        "[madvise]. A missing or unreadable setting is unknown.",
     ),
     "maxOpenFiles": _g(
         DOCUMENTED, SYSREQ,
@@ -102,13 +114,17 @@ GROUNDING: dict[str, dict] = {
     ),
     "maxNicePriority": _g(
         DOCUMENTED, SYSREQ,
-        "SingleStore recommends the max nice limit be set to -10 for the "
-        "memsql user.",
+        "SingleStore recommends a nice limit of -10 for the memsql user "
+        "(`memsql - nice -10` in /etc/security/limits.conf; Toolbox "
+        "'maxNicePriority'). Sniffer reads 'Max nice priority' from memsqld "
+        "process limits, where nice -10 reads 30; without that collector the "
+        "limit is unassessed.",
     ),
     "minFreeKbytes": _g(
         DOCUMENTED, SYSREQ,
-        "vm.min_free_kbytes should be 1% of system RAM or 4 GB, whichever is "
-        "smaller (Toolbox 'minFreeKbytes').",
+        "vm.min_free_kbytes should be at least 1% of system RAM or 4 GB, "
+        "whichever is smaller (Toolbox 'minFreeKbytes'). Sniffer takes RAM "
+        "from host `free`; without it the setting is unassessed.",
     ),
     "vmMaxMapCount": _g(
         DOCUMENTED, SYSREQ,
@@ -120,8 +136,10 @@ GROUNDING: dict[str, dict] = {
     ),
     "vmOvercommit": _g(
         DOCUMENTED, SYSREQ,
-        "vm.overcommit_memory should be 0; =1 is not recommended "
-        "(Toolbox 'vmOvercommit').",
+        "vm.overcommit_memory should be 0; 2 with vm.overcommit_ratio=99 is "
+        "caution and 1 is not recommended. vm.overcommit_ratio is ignored "
+        "unless the mode is 2. Sniffer flags only mode 1 (Toolbox "
+        "'vmOvercommit').",
     ),
     "vmSwappiness": _g(
         DOCUMENTED, SYSREQ,
@@ -141,7 +159,11 @@ GROUNDING: dict[str, dict] = {
     "swapEnabled": _g(
         DOCUMENTED, SYSREQ,
         "Total swap on each host should be >= 10% of physical RAM "
-        "(Toolbox 'swapEnabled').",
+        "(Toolbox 'swapEnabled'). Without host `free` output swap is "
+        "unassessed, not reported as disabled. Swap is not assessed on "
+        "Kubernetes or Helios deployments because the System Requirements "
+        "state Kubernetes does not support swap; an Unknown deployment is "
+        "still assessed.",
     ),
     "swapUsage": _g(
         DOCUMENTED, SYSREQ,
@@ -302,7 +324,11 @@ GROUNDING: dict[str, dict] = {
         "Toolbox requires total maximum_memory below max(0.91 * RAM - 1 MB, "
         "RAM - 10 GB), and maximum_table_memory <91%. The engine's deployment "
         "default is separately max(90% of RAM, RAM - 10 GB). For Kubernetes "
-        "Operator deployments, SYSREQ specifies max(80% of RAM, RAM - 10 GB).",
+        "Operator deployments, SYSREQ specifies max(80% of RAM, RAM - 10 GB). "
+        "Sniffer compares with host RAM only on self-managed Linux evidenced by "
+        "sdb-report collect; Kubernetes, Helios, Docker, and reports without "
+        "deployment evidence stay unassessed because host free is not the pod "
+        "or container memory limit.",
     ),
     "consistentMaxMemory": _g(
         DOCUMENTED, MAXMEM,
@@ -401,7 +427,9 @@ GROUNDING: dict[str, dict] = {
     "highAvailability": _g(
         DOCUMENTED, REPL,
         "High availability (redundancy-2) pairs leaves so every partition has "
-        "a replica on the paired leaf.",
+        "a replica on the paired leaf. Raised only when the availability groups "
+        "collector ran and returned no rows; an absent or unreadable collector "
+        "leaves HA unknown.",
     ),
 
     # ── Backup ──────────────────────────────────────────────────────
@@ -412,7 +440,9 @@ GROUNDING: dict[str, dict] = {
     ),
     "backupHistory": _g(
         OBSERVED, BACKUP,
-        "Backup history rows and recency read directly from the bundle.",
+        "Backup history rows and recency read directly from the bundle. "
+        "\"No backup history\" requires MV_BACKUP_HISTORY to have run and "
+        "returned no rows; an absent or unreadable collector is unknown.",
     ),
     "runningBackup": _g(
         OBSERVED, BACKUP,
@@ -626,12 +656,18 @@ GROUNDING: dict[str, dict] = {
 
     # ── Versions / license / permissions ────────────────────────────
     "memsqlVersions": _g(
-        DOCUMENTED, SYSREQ,
-        "Engine versions should be consistent across the cluster.",
+        TOOLBOX, SDBCHECK,
+        "Deploying the same version of SingleStore across all hosts and nodes "
+        "is recommended (sdb-report check 'memsqlVersions'). Sniffer reports "
+        "the observed versions; mixed versions alone do not show that an "
+        "upgrade is in progress.",
     ),
     "versionHashes": _g(
-        DOCUMENTED, SYSREQ,
-        "Engine build hashes should be consistent across the cluster.",
+        TOOLBOX, SDBCHECK,
+        "Confirms that a SingleStore version is a General Availability (GA) "
+        "release (sdb-report check 'versionHashes'). Sniffer flags versions "
+        "tagged rc, beta or preview. GA status is not vendor EOL or upgrade "
+        "eligibility.",
     ),
     "validLicense": _g(
         OBSERVED, "",
@@ -675,8 +711,9 @@ GROUNDING: dict[str, dict] = {
         "auditlog_level should not be OFF.",
     ),
     "sdbHCAuditlogRetentionPeriod": _g(
-        TOOLBOX, SDBCHECK,
-        "auditlog_retention_period should meet retention policy (not zero).",
+        DOCUMENTED, AUDIT_LOGGING,
+        "auditlog_retention_period=0 means there is no time-based expiry. "
+        "A size cap can still apply.",
     ),
     "sdbHCAuditlogsDir": _g(
         TOOLBOX, SDBCHECK,
@@ -704,7 +741,9 @@ GROUNDING: dict[str, dict] = {
     ),
     "sdbHCEncryptedBlockDevice": _g(
         TOOLBOX, SDBCHECK,
-        "SingleStore data should be on encrypted block devices.",
+        "SingleStore data should be on encrypted block devices. Sniffer has "
+        "not assessed this: lsblk shows LUKS/dm-crypt but not cloud-volume or "
+        "self-encrypting drive encryption, so a missing marker proves nothing.",
     ),
     "sdbHCEngineVersion": _g(
         TOOLBOX, SDBCHECK,
@@ -720,15 +759,20 @@ GROUNDING: dict[str, dict] = {
     ),
     "sdbHCNetworkAccess": _g(
         TOOLBOX, SDBCHECK,
-        "Network access should be restricted to necessary hosts.",
+        "Network access should be restricted to necessary hosts. Sniffer has "
+        "not assessed this: firewall and routing reachability is not in a "
+        "Cluster Report; the bind_address setting is judged by sdbHCBindAddress.",
     ),
     "sdbHCPasswordPolicy": _g(
         TOOLBOX, SDBCHECK,
         "Password policy variables should enforce a strong minimum length.",
     ),
     "sdbHCReplicationTlsOnly": _g(
-        TOOLBOX, SDBCHECK,
-        "node_replication_ssl_only should be ON.",
+        DOCUMENTED, ENGINE_VARS,
+        "With TLS configured, node_replication_ssl_only=OFF permits TLS on both "
+        "intra-cluster and cross-cluster replication links. ON limits TLS to "
+        "cross-cluster replication and takes effect at node startup. Configured "
+        "scope is not proof that replication traffic is encrypted.",
     ),
     "sdbHCResourceLimits": _g(
         TOOLBOX, SDBCHECK,
@@ -752,7 +796,10 @@ GROUNDING: dict[str, dict] = {
     ),
     "sdbHCSecureFilePriv": _g(
         TOOLBOX, SDBCHECK,
-        "secure_file_priv must not point at SingleStore data paths.",
+        "secure_file_priv should be set to a directory not used by "
+        "SingleStore. NULL (the default) or empty means unrestricted. When "
+        "local_file_system_access_restricted is ON it takes precedence and "
+        "secure_file_priv is not evaluated.",
     ),
     "sdbHCServiceAccount": _g(
         TOOLBOX, SDBCHECK,

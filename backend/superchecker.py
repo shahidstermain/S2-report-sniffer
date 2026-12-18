@@ -7,6 +7,16 @@ from datetime import datetime, timezone
 
 import units
 from grounding import get_grounding, resolve_doc_link
+from report_coverage import CAPTURED_EMPTY, collector_status
+from parsers import (
+    _parse_timestamp,
+    host_ram_is_memory_capacity,
+    is_pre_release_version,
+    min_free_kbytes_floor,
+    swap_is_assessed,
+    thp_selected_value,
+    thp_status,
+)
 
 
 SEVERITY_WEIGHT = {"critical": 85, "warning": 55, "info": 20}
@@ -530,22 +540,28 @@ class _CheckerState:
                     tags={"performance", "workload"}
                 )
 
+        swap_assessed = swap_is_assessed(self.report.get("deployment_method"))
         for node in self.report.get("nodes", []):
             host = node.get("hostname", "unknown")
             metrics = node.get("metrics", {})
             sys_info = metrics.get("sys_info", {})
             mem = metrics.get("memory", {})
 
-            min_free = sys_info.get("vm.min_free_kbytes")
-            if min_free and str(min_free).isdigit() and int(min_free) < 153600:
+            min_free = str(sys_info.get("vm.min_free_kbytes") or "").strip()
+            ram_mb = mem.get("total_mb")
+            min_free_floor = min_free_kbytes_floor(ram_mb)
+            if min_free.isdigit() and min_free_floor is not None and int(min_free) < min_free_floor:
                 self._add(
                     checker_id="minFreeKbytes",
                     severity="warning",
                     category="Pre-installation",
                     title="vm.min_free_kbytes is too low",
                     description="A low min_free_kbytes can cause memory allocation stalls.",
-                    evidence=f"Node {host} has {min_free} (Recommended: 153600+)",
-                    remediation="sysctl -w vm.min_free_kbytes=153600",
+                    evidence=(
+                        f"vm.min_free_kbytes={min_free} recommended_min={min_free_floor} "
+                        f"(1% of RAM={ram_mb} MB, capped at 4 GB)"
+                    ),
+                    remediation=f"sysctl -w vm.min_free_kbytes={min_free_floor}",
                     confidence=0.9,
                     nodes=[host],
                     tags={"os-config", "memory"}
@@ -558,7 +574,7 @@ class _CheckerState:
                     severity="warning",
                     category="Performance",
                     title="Low CPU memory bandwidth detected",
-                    description="Measured bandwidth is below vendor recommendations.",
+                    description="CPU-memory bandwidth is below the recommended 4 Gb/s per CPU (or latency above 500000 ns).",
                     evidence=f"Node {host}: {cpu_mem}",
                     remediation="Check BIOS/UEFI settings for memory interleaving or correct DIMM population.",
                     confidence=0.8,
@@ -573,7 +589,7 @@ class _CheckerState:
                     severity="warning",
                     category="Performance",
                     title="Low disk bandwidth",
-                    description="Sequential read speed is below the recommended 200 MB/s minimum for columnstore.",
+                    description="Disk read, write or sync-read bandwidth is below the recommended 128 ops/s.",
                     evidence=f"Node {host}: {disk_bw}",
                     remediation="Upgrade storage to enterprise SSD/NVMe.",
                     confidence=0.85,
@@ -581,17 +597,21 @@ class _CheckerState:
                     tags={"performance", "storage"}
                 )
 
-            nice = sys_info.get("kernel.sched_rt_runtime_us", "")
-            if nice and str(nice).isdigit() and int(nice) < 950000:
+            limits = (node.get("config") or {}).get("process_limits") or {}
+            nice_soft = limits.get("nice_priority_soft")
+            if isinstance(nice_soft, int) and not isinstance(nice_soft, bool) and nice_soft < 30:
                 self._add(
                     checker_id="maxNicePriority",
                     severity="warning",
                     category="Pre-installation",
-                    title="maxNicePriority is below recommended",
-                    description="RT scheduler runtime might limit SingleStore background tasks.",
-                    evidence=f"Node {host}: {nice}",
-                    remediation="Set kernel.sched_rt_runtime_us to 950000 or configure cgroups properly.",
-                    confidence=0.7,
+                    title=f"memsql nice limit is above -10 on {host}",
+                    description="A nice limit above -10 stops memsqld raising the priority of its threads.",
+                    evidence=(
+                        f"memsqld Max nice priority: nice_priority_soft={nice_soft} "
+                        f"nice_priority_hard={limits.get('nice_priority_hard')} (nice -10 reads 30)"
+                    ),
+                    remediation="Add `memsql - nice -10` to /etc/security/limits.conf and restart memsqld.",
+                    confidence=0.85,
                     nodes=[host],
                     tags={"os-config"}
                 )
@@ -644,8 +664,11 @@ class _CheckerState:
                         tags={"configuration"}
                     )
 
-            swap_total = mem.get("swap_total_mb", 0)
-            if str(swap_total).isdigit() and int(swap_total) == 0:
+            # Toolbox swapEnabled: total swap >= 10% of physical RAM. Missing
+            # `free` output is unknown, not "no swap".
+            swap_total = _optional_float(mem.get("swap_total_mb")) if swap_assessed else None
+            ram_total = _to_float(mem.get("total_mb"))
+            if swap_total == 0:
                 self._add(
                     checker_id="swapEnabled",
                     severity="warning",
@@ -653,6 +676,22 @@ class _CheckerState:
                     title="Swap is disabled",
                     description="Having no swap space can lead to random OOM kills if memory is exhausted.",
                     evidence=f"Node {host} has 0 MB swap.",
+                    remediation="Configure at least 10% of physical RAM as swap space.",
+                    confidence=0.85,
+                    nodes=[host],
+                    tags={"os-config", "memory"}
+                )
+            elif swap_total is not None and ram_total > 0 and swap_total < ram_total * 0.10:
+                self._add(
+                    checker_id="swapEnabled",
+                    severity="warning",
+                    category="Pre-installation",
+                    title=f"Swap below 10% of physical RAM on {host}",
+                    description="Swap is an emergency backing store for RAM; SingleStore recommends at least 10% of physical RAM.",
+                    evidence=(
+                        f"swap_total_mb={swap_total:.0f} ram_mb={ram_total:.0f} "
+                        f"recommended_min_mb={math.ceil(ram_total * 0.10)}"
+                    ),
                     remediation="Configure at least 10% of physical RAM as swap space.",
                     confidence=0.85,
                     nodes=[host],
@@ -1110,7 +1149,11 @@ class _CheckerState:
             return vars_all
         return node.get("show_variables", {}) or {}
 
+    def _host_ram_is_capacity(self) -> bool:
+        return host_ram_is_memory_capacity(self.report.get("deployment_method"))
+
     def _check_cluster_memory_usage(self):
+        host_ram_is_capacity = self._host_ram_is_capacity()
         for node in self.report.get("nodes", []):
             host = node.get("hostname", "unknown")
             mem = node.get("metrics", {}).get("memory", {}) or {}
@@ -1122,7 +1165,11 @@ class _CheckerState:
             max_mem_raw = str(vars_map.get("maximum_memory", "0"))
             max_mem_mb = _to_mb(max_mem_raw)
             total_mb = float(mem.get("total_mb", 0) or 0)
-            ratio = (max_mem_mb / total_mb * 100) if total_mb > 0 and max_mem_mb > 0 else 0
+            ratio = (
+                max_mem_mb / total_mb * 100
+                if host_ram_is_capacity and total_mb > 0 and max_mem_mb > 0
+                else 0
+            )
             if ratio > 90 and severity == "warning":
                 severity = "critical"
             rec = f"Node {host}: memory {used_pct:.1f}% used"
@@ -1428,20 +1475,21 @@ class _CheckerState:
                     tags={"memory", "performance"},
                 )
             commit_pct = _to_float((node.get("metrics", {}).get("memory_committed") or {}).get("commit_pct"))
-            overcommit = _to_float((node.get("os_checks", {}).get("sysctl", {}).get("vm.overcommit_memory") or {}).get("numeric"))
+            overcommit_entry = node.get("os_checks", {}).get("sysctl", {}).get("vm.overcommit_memory") or {}
+            overcommit = overcommit_entry.get("value")
+            if overcommit is None:
+                overcommit = overcommit_entry.get("numeric")
             # Toolbox memoryCommitted: <30% recommended, 70-90% caution, >90% not recommended.
             if commit_pct >= 70:
-                if commit_pct > 90 or int(overcommit) == 2:
-                    sev = "critical"
-                else:
-                    sev = "warning"
+                sev = "critical" if commit_pct > 90 else "warning"
+                overcommit = str(overcommit).strip() if overcommit is not None else "unknown"
                 self._add(
                     checker_id="memoryCommitted",
                     severity=sev,
                     category="Memory",
                     title=f"Committed memory high on {host} ({commit_pct:.0f}%)",
                     description="Elevated committed memory increases allocation-failure and OOM risk.",
-                    evidence=f"commit={commit_pct:.1f}% vm.overcommit_memory={int(overcommit)}",
+                    evidence=f"commit={commit_pct:.1f}% vm.overcommit_memory={overcommit or 'unknown'}",
                     remediation="Reduce memory commitments and set vm.overcommit policy to recommended values.",
                     confidence=0.81,
                     nodes=[host],
@@ -1803,20 +1851,12 @@ class _CheckerState:
             thp = node.get("os_checks", {}).get("thp", {}) or {}
             enabled = str(thp.get("enabled", ""))
             defrag = str(thp.get("defrag", ""))
-            thp_status = str(thp.get("status", "")).strip().lower()
-            has_thp_signal = any(
-                str(thp.get(key) or "").strip()
-                for key in ("enabled", "defrag", "active", "active_defrag")
+            # Missing or unreadable settings are unknown, not "THP enabled".
+            selected = thp_status(
+                thp_selected_value(enabled) or thp.get("active"),
+                thp_selected_value(defrag) or thp.get("active_defrag"),
             )
-            # parse_thp() writes status=unknown when the collector is absent.
-            # Missing evidence is not "THP enabled".
-            if not thp or (thp_status == "unknown" and not has_thp_signal):
-                is_enabled_never = True
-                is_defrag_never = True
-            else:
-                is_enabled_never = "[never]" in enabled or thp.get("active") == "never" or thp.get("status") == "disabled"
-                is_defrag_never = "[never]" in defrag or thp.get("active_defrag") == "never" or thp.get("status") == "disabled"
-            if not (is_enabled_never and is_defrag_never):
+            if selected == "enabled":
                 self._add_unique(
                     checker_id="transparentHugepage",
                     severity="critical",
@@ -2144,26 +2184,22 @@ class _CheckerState:
                 severity="warning",
                 category="Configuration",
                 title="Mixed SingleStore versions across nodes",
-                description="Version skew can create behavior inconsistencies and upgrade risks.",
+                description="Nodes report different SingleStore versions. SingleStore recommends the same version on all hosts and nodes.",
                 evidence=text,
-                remediation="Complete rolling upgrade quickly and keep cluster versions aligned.",
+                remediation="Run the same SingleStore version on every host and node.",
                 confidence=0.93,
                 nodes=[],
                 related_views=["MV_NODES", "MV_VERSION_HISTORY"],
                 tags={"configuration", "availability"},
             )
-        non_ga = []
-        for v in versions.keys():
-            lv = str(v).lower()
-            if any(x in lv for x in ("preview", "rc", "beta")):
-                non_ga.append(v)
+        non_ga = [v for v in versions.keys() if is_pre_release_version(v)]
         if non_ga:
             self._add(
                 checker_id="versionHashes",
                 severity="warning",
                 category="Configuration",
                 title="Non-GA SingleStore version detected",
-                description="Preview/RC versions may carry elevated operational risk.",
+                description="The version string carries an rc, beta or preview tag, so it is not a General Availability release.",
                 evidence=", ".join(non_ga),
                 remediation="Use GA builds for production clusters.",
                 confidence=0.8,
@@ -2188,7 +2224,10 @@ class _CheckerState:
                     related_views=["showVariables"],
                     tags={"configuration", "memory"},
                 )
-        for node in self.report.get("nodes", []):
+        # Host `free` is not a pod or container memory limit, so only evidenced
+        # self-managed Linux is compared with host RAM.
+        ram_nodes = self.report.get("nodes", []) if self._host_ram_is_capacity() else []
+        for node in ram_nodes:
             host = node.get("hostname", "unknown")
             mem = node.get("metrics", {}).get("memory", {}) or {}
             total = _to_float(mem.get("total_mb"))
@@ -2196,16 +2235,9 @@ class _CheckerState:
             max_mem = _to_mb(vars_map.get("maximum_memory", 0))
             max_table_mem = _to_mb(vars_map.get("maximum_table_memory", 0))
             if total > 0 and max_mem > 0:
-                deployment = str(self.report.get("deployment_method", "")).lower()
-                is_kubernetes = "kubernetes" in deployment or "operator" in deployment
-                if is_kubernetes:
-                    # Operator ceiling documented by current SYSREQ.
-                    ceiling_mb = max(0.80 * total, total - 10 * 1024)
-                    ceiling_label = "max(0.80 × RAM, RAM − 10 GB)"
-                else:
-                    # Self-managed Toolbox ceiling.
-                    ceiling_mb = max(0.91 * total - (1.0 / 1024.0), total - 10 * 1024)
-                    ceiling_label = "max(0.91 × RAM − 1 MB, RAM − 10 GB)"
+                # Self-managed Toolbox ceiling.
+                ceiling_mb = max(0.91 * total - (1.0 / 1024.0), total - 10 * 1024)
+                ceiling_label = "max(0.91 × RAM − 1 MB, RAM − 10 GB)"
                 if max_mem > ceiling_mb:
                     rec_gb = math.floor(ceiling_mb / 1024)
                     ratio = max_mem / total * 100
@@ -2309,7 +2341,9 @@ class _CheckerState:
                     tags={"configuration", "performance"},
                 )
         ag = self.report.get("availability_groups", []) or []
-        if not ag:
+        # Only a collector that ran and returned no rows supports this finding;
+        # an absent or unreadable collector is unknown, not "no HA groups".
+        if not ag and collector_status(self.report, "availability_groups") == CAPTURED_EMPTY:
             self._add(
                 checker_id="highAvailability",
                 severity="info",
@@ -2415,7 +2449,8 @@ class _CheckerState:
                 ts = row.get("START_TIMESTAMP") or row.get("END_TIMESTAMP")
                 if ts:
                     successful.append(str(ts))
-        if not backups:
+        # An empty list is evidence only when MV_BACKUP_HISTORY ran and returned no rows.
+        if not backups and collector_status(self.report, "backup_history") == CAPTURED_EMPTY:
             self._add(
                 checker_id="backupHistory",
                 severity="warning",
@@ -2430,9 +2465,16 @@ class _CheckerState:
                 tags={"data-loss", "observability"},
             )
         elif successful:
-            latest_ts = max(successful)
-            try:
-                latest_dt = datetime.fromisoformat(latest_ts.replace("Z", "+00:00"))
+            latest_dt = None
+            latest_ts = ""
+            for ts in successful:
+                parsed = _parse_timestamp(ts)
+                if parsed is None:
+                    continue
+                if latest_dt is None or parsed > latest_dt:
+                    latest_dt = parsed
+                    latest_ts = ts
+            if latest_dt is not None:
                 days = (datetime.now(timezone.utc) - latest_dt).days
                 self._add(
                     checker_id="backupHistory",
@@ -2447,8 +2489,6 @@ class _CheckerState:
                     related_views=["MV_BACKUP_HISTORY"],
                     tags={"data-loss", "observability"},
                 )
-            except Exception:
-                pass
 
     def _check_logs_and_backtraces(self):
         patterns = self.report.get("detected_log_patterns", []) or []
@@ -3247,8 +3287,9 @@ class _CheckerState:
             worst = max(swap_nodes, key=lambda x: x[1])
             health_signals.append(f"swap: {worst[0]} at {worst[1]:.1f}%")
 
-        # maximum_memory near RAM ceiling (~90%)
-        for node in self.report.get("nodes") or []:
+        # maximum_memory near RAM ceiling (~90%); host RAM is not a container limit.
+        ram_nodes = (self.report.get("nodes") or []) if self._host_ram_is_capacity() else []
+        for node in ram_nodes:
             if not isinstance(node, dict):
                 continue
             host = str(node.get("hostname") or "")
@@ -3670,21 +3711,6 @@ class _CheckerState:
                     severity="critical",
                 )
 
-            aret = self._var_first(vars_map, "auditlog_retention_period")
-            if aret:
-                try:
-                    days = float(aret)
-                except (TypeError, ValueError):
-                    days = -1
-                if days == 0:
-                    _warn(
-                        "sdbHCAuditlogRetentionPeriod",
-                        "Audit log retention period is zero",
-                        "auditlog_retention_period=0 retains no audit history.",
-                        f"auditlog_retention_period={aret}",
-                        "Set auditlog_retention_period to meet organizational retention policy.",
-                    )
-
             auditdir = self._var_first(vars_map, "auditlogsdir")
             datadir = self._var_first(vars_map, "datadir")
             if auditdir and datadir:
@@ -3757,18 +3783,6 @@ class _CheckerState:
                     "SET GLOBAL enable_wasm=OFF;",
                 )
 
-            enc = node.get("encrypted_block_devices") or {}
-            if enc.get("encrypted") is False:
-                _warn(
-                    "sdbHCEncryptedBlockDevice",
-                    "Data devices do not appear encrypted",
-                    "SingleStore data should reside on encrypted block devices (LUKS/dm-crypt).",
-                    enc.get("evidence", "no crypt markers in lsblk")[:240],
-                    "Encrypt data volumes with LUKS (or cloud volume encryption) and remount.",
-                    severity="critical",
-                    confidence=0.7,
-                )
-
             ver = self._var_first(vars_map, "memsql_version", "version") or str(node.get("version") or "")
             if ver:
                 m = re.match(r"(\d+)\.(\d+)", ver)
@@ -3793,17 +3807,6 @@ class _CheckerState:
                     "SET GLOBAL license_visibility=none;",
                 )
 
-            # Network access: unrestricted bind already covered; also flag missing firewall evidence
-            # when bind is open — secondary signal via existing firewall findings is enough.
-            if self._is_unrestricted_bind(bind):
-                _warn(
-                    "sdbHCNetworkAccess",
-                    "Network access appears unrestricted",
-                    "Unrestricted bind_address indicates network access is not limited to necessary hosts.",
-                    f"bind_address={bind}",
-                    "Restrict bind_address and host firewall rules to required client networks.",
-                )
-
             pw_len = self._var_first(vars_map, "password_min_length")
             if pw_len:
                 try:
@@ -3819,17 +3822,6 @@ class _CheckerState:
                         "Raise password_min_length and related password_* policy variables.",
                         severity="critical",
                     )
-
-            repl_tls = self._var_first(vars_map, "node_replication_ssl_only")
-            if repl_tls and not self._is_on(repl_tls):
-                _warn(
-                    "sdbHCReplicationTlsOnly",
-                    "Replication TLS-only not enabled",
-                    "Intra-cluster replication should require SSL/TLS (node_replication_ssl_only=ON).",
-                    f"node_replication_ssl_only={repl_tls}",
-                    "SET GLOBAL node_replication_ssl_only=ON;",
-                    severity="critical",
-                )
 
             # Resource limits — reuse process limit signals
             limits = (node.get("config") or {}).get("process_limits") or {}
@@ -3887,12 +3879,22 @@ class _CheckerState:
                 )
 
             sfp = self._var_first(vars_map, "secure_file_priv")
-            if sfp is not None and str(sfp).strip() != "":
+            # When local_file_system_access_restricted is ON it takes precedence
+            # and secure_file_priv is not evaluated.
+            if self._is_on(self._var_first(vars_map, "local_file_system_access_restricted")):
+                pass
+            elif sfp is not None and str(sfp).strip().upper() == "NULL":
+                _warn(
+                    "sdbHCSecureFilePriv",
+                    "secure_file_priv is unrestricted",
+                    "secure_file_priv=NULL (the default) places no restriction on file import/export paths.",
+                    f"secure_file_priv={sfp}",
+                    "Set secure_file_priv to a dedicated directory outside datadir, or enable local_file_system_access_restricted.",
+                )
+            elif sfp is not None and str(sfp).strip() != "":
                 sfp_norm = os.path.normpath(str(sfp).rstrip("/"))
                 data_norm = os.path.normpath(str(datadir).rstrip("/")) if datadir else ""
-                if str(sfp).strip() in {"", "NULL", "null"} or (
-                    data_norm and (sfp_norm == data_norm or sfp_norm.startswith(data_norm + os.sep))
-                ):
+                if data_norm and (sfp_norm == data_norm or sfp_norm.startswith(data_norm + os.sep)):
                     _warn(
                         "sdbHCSecureFilePriv",
                         "secure_file_priv points at a data path",
@@ -4044,6 +4046,18 @@ def _to_float(value) -> float:
     except ValueError:
         m = re.search(r"[-+]?\d*\.?\d+", txt)
         return float(m.group(0)) if m else 0.0
+
+
+def _optional_float(value) -> float | None:
+    """Parsed number, or None when the value is missing, blank, boolean or not numeric."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value).strip())
+    except ValueError:
+        return None
 
 
 def _parse_size_to_bytes(raw) -> int:

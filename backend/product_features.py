@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
+from functools import lru_cache
 import html
 import ipaddress
 import json
@@ -15,6 +16,8 @@ import re
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from finding_presentation import historical_advice_text, project_saved_findings
+from report_coverage import EVALUATED_STATUSES, PARTIAL, collector_status, report_assessment_status, score_label
 from superchecker import compute_diff
 
 
@@ -115,6 +118,15 @@ _LOCAL_SOURCE_PATH_KEYS = {
     "import_source_path",
     "report_root",
 }
+# Values come from the fixed vocabulary in parsers.infer_deployment_method, not
+# the report. The signal "hostname:helios" would otherwise alias "helios" as a host.
+_DEPLOYMENT_LABEL_KEYS = {
+    "deployment_method",
+    "deployment_confidence",
+    "deployment_signals",
+    "memory_ceiling_assessment",
+    "swap_assessment",
+}
 # Parser-owned tracelog fields. Values are timestamps, severity tokens, roles,
 # or ports, so they cannot carry a hostname. message/hostname/source can.
 _TRACELOG_COPY_KEYS = {"timestamp", "severity", "role", "node_port"}
@@ -129,14 +141,37 @@ _HOST_CASE_TRANSLATION = str.maketrans(
 )
 
 
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_NON_ALNUM_RUN_RE = re.compile(r"[^a-z0-9]+")
+
+
+@lru_cache(maxsize=4096)
 def _normalize_key_name(key: str) -> str:
-    snake_key = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
-    return re.sub(r"[^a-z0-9]+", "_", snake_key.lower()).strip("_")
+    snake_key = _CAMEL_BOUNDARY_RE.sub("_", key)
+    return _NON_ALNUM_RUN_RE.sub("_", snake_key.lower()).strip("_")
 
 
+@lru_cache(maxsize=65536)
 def _host_case_key(value: str) -> str:
     """Normalize the extra Unicode characters matched by re.IGNORECASE."""
     return value.translate(_HOST_CASE_TRANSLATION).casefold()
+
+
+_HOST_ASSIGN_NEEDLES = ("host", "node", "peer")
+_SECRET_NEEDLES = ("pass", "pwd", "token", "secret", "key")
+
+
+def _may_match(text: str, needles: tuple[str, ...]) -> bool:
+    """False only when ``text`` provably cannot match a pattern that needs a needle.
+
+    Used to skip regex scans that cannot match, so output is unchanged. Case
+    folding is exact only for ASCII; any other text always runs the full scan
+    because re.IGNORECASE also matches characters such as KELVIN SIGN.
+    """
+    if not text.isascii():
+        return True
+    lowered = text.lower()
+    return any(needle in lowered for needle in needles)
 
 
 def _engine_version(payload: dict[str, Any]) -> str:
@@ -201,6 +236,90 @@ def build_capabilities(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "mode": mode,
         "partial": mode == "sparse" or not all(sources.values()),
+        "engine_version": version or None,
+        "version_support": _version_support(version),
+        "features": features,
+    }
+
+
+# Dashboard tab -> collectors that power it, and saved payload keys showing it has data anyway.
+# "charts" and "recommendations" have no single source collector, so they are always available.
+_BUNDLE_FEATURE_SOURCES: dict[str, tuple[str, ...]] = {
+    "overview": ("mv_nodes", "cluster_status"),
+    "nodes": ("mv_nodes", "cluster_status", "show_variables", "tracelogs", "free", "df"),
+    "storage": ("df", "cluster_status"),
+    "queries": ("processlist",),
+    "logs": ("tracelogs",),
+    "log-search": ("tracelogs",),
+    "config": ("show_variables",),
+}
+_BUNDLE_FEATURE_DATA: dict[str, tuple[str | tuple[str, tuple[str, ...]], ...]] = {
+    "overview": ("cluster_overview", "nodes"),
+    "nodes": ("nodes",),
+    "storage": ("storage", "database_disk_usage", "databases", "table_storage"),
+    "queries": (
+        "queries",
+        ("query_patterns", ("slow_queries", "runaway_queries", "top_by_memory", "repeated_patterns")),
+        ("query_analysis", ("long_running", "runaway_patterns", "lock_holders")),
+    ),
+    "logs": ("logs", "log_count", "log_summary"),
+    "log-search": ("logs", "log_count", "extracted_path"),
+}
+_BUNDLE_FEATURE_ORDER = (
+    "overview", "charts", "nodes", "storage", "queries", "logs", "log-search", "config", "recommendations",
+)
+
+
+def _bundle_feature_has_data(payload: dict[str, Any], feature: str) -> bool:
+    if feature == "config":
+        return any(
+            isinstance(node, dict) and (node.get("show_variables") or node.get("config"))
+            for node in payload.get("nodes") or []
+        )
+    for source in _BUNDLE_FEATURE_DATA.get(feature, ()):
+        if isinstance(source, str):
+            if payload.get(source):
+                return True
+            continue
+        # Analytics blocks keep empty skeleton keys, so only their row lists count as data.
+        key, row_keys = source
+        block = payload.get(key)
+        if isinstance(block, dict) and any(block.get(row_key) for row_key in row_keys):
+            return True
+    return False
+
+
+def build_bundle_capabilities(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Capabilities for a full Cluster Report, computed from its recorded collector coverage.
+
+    A tab is unavailable only when every collector behind it is verified absent, unreadable,
+    or unsupported and the report holds no data for it either. Collectors with unrecorded
+    status, and tabs with no single source collector, stay available. Returns ``None`` when
+    the report recorded no coverage, so callers keep any stored value.
+    """
+    coverage = payload.get("collector_coverage")
+    if not isinstance(coverage, dict) or not coverage:
+        return None
+    features: dict[str, dict[str, Any]] = {}
+    for feature in _BUNDLE_FEATURE_ORDER:
+        sources = _BUNDLE_FEATURE_SOURCES.get(feature, ())
+        statuses = [collector_status(payload, name) for name in sources]
+        known = [status for status in statuses if status is not None]
+        verified_missing = (
+            bool(known)
+            and len(known) == len(statuses)
+            and not any(status in EVALUATED_STATUSES or status == PARTIAL for status in known)
+            and not _bundle_feature_has_data(payload, feature)
+        )
+        if verified_missing:
+            reason = f"Missing {', '.join(sources)} collector output in this input"
+        else:
+            reason = "Available"
+        features[feature] = {"available": not verified_missing, "reason": reason}
+    version = _engine_version(payload)
+    return {
+        "mode": "bundle",
+        "partial": not all(state["available"] for state in features.values()),
         "engine_version": version or None,
         "version_support": _version_support(version),
         "features": features,
@@ -280,18 +399,21 @@ def _register_text_host_aliases(
     host_alias_lookup: dict[str, str],
     counters: dict[str, int],
 ) -> None:
-    for match in _HOST_ASSIGN_RE.finditer(value):
-        _register_host_alias(
-            match.group(3),
-            aliases,
-            host_aliases,
-            host_alias_lookup,
-            counters,
-            reuse_short=True,
-        )
+    if _may_match(value, _HOST_ASSIGN_NEEDLES):
+        for match in _HOST_ASSIGN_RE.finditer(value):
+            _register_host_alias(
+                match.group(3),
+                aliases,
+                host_aliases,
+                host_alias_lookup,
+                counters,
+                reuse_short=True,
+            )
 
     normalized_key = _normalize_key_name(key)
     if normalized_key in _DOCUMENT_URL_KEYS or normalized_key in _SOURCE_KEYS:
+        return
+    if "://" not in value:
         return
     for match in _URL_RE.finditer(value):
         hostname = urlsplit(match.group(0)).hostname
@@ -376,11 +498,12 @@ def _collect_aliases(
 
 def _is_tracelog_row(row: Any) -> bool:
     """True for a flat tracelog record produced by the parser spool."""
-    return (
-        isinstance(row, dict)
-        and set(row).issubset(_TRACELOG_KEYS)
-        and all(value is None or isinstance(value, str) for value in row.values())
-    )
+    if not isinstance(row, dict):
+        return False
+    for key, value in row.items():
+        if key not in _TRACELOG_KEYS or not (value is None or isinstance(value, str)):
+            return False
+    return True
 
 
 def _collect_tracelog_row(
@@ -427,6 +550,8 @@ def _collect_text_host_aliases(
 ) -> None:
     if isinstance(value, dict):
         for child_key, child in value.items():
+            if child_key in _DEPLOYMENT_LABEL_KEYS:
+                continue
             if isinstance(child_key, str):
                 _register_text_host_aliases(
                     child_key,
@@ -657,7 +782,8 @@ def anonymize_report(payload: dict[str, Any], *, log_rows=None, write_timeline=N
             quote = match.group(2)
             return f"{match.group(1)}{quote}{replacement}{quote}"
 
-        result = _HOST_ASSIGN_RE.sub(replace_host_assignment, result)
+        if _may_match(result, _HOST_ASSIGN_NEEDLES):
+            result = _HOST_ASSIGN_RE.sub(replace_host_assignment, result)
 
         def replace_url_host(match: re.Match[str]) -> str:
             url = match.group(0)
@@ -695,18 +821,24 @@ def anonymize_report(payload: dict[str, Any], *, log_rows=None, write_timeline=N
                 )
             )
 
-        result = _URL_RE.sub(replace_url_host, result)
-        result = _URL_USERINFO_RE.sub(replace_url_userinfo, result)
+        if "://" in result:
+            result = _URL_RE.sub(replace_url_host, result)
+            if "://" in result and "@" in result:
+                result = _URL_USERINFO_RE.sub(replace_url_userinfo, result)
 
         def redact_identity(match: re.Match[str]) -> str:
             nonlocal replacements
             replacements += 1
             return "[REDACTED]"
 
-        result = _EMAIL_RE.sub(redact_identity, result)
-        result = _AWS_ARN_RE.sub(redact_identity, result)
-        result = _AZURE_RESOURCE_RE.sub(redact_identity, result)
-        result = _GCP_RESOURCE_RE.sub(redact_identity, result)
+        if "@" in result:
+            result = _EMAIL_RE.sub(redact_identity, result)
+        if _may_match(result, ("arn:",)):
+            result = _AWS_ARN_RE.sub(redact_identity, result)
+        if _may_match(result, ("/subscriptions/",)):
+            result = _AZURE_RESOURCE_RE.sub(redact_identity, result)
+        if _may_match(result, ("projects/",)):
+            result = _GCP_RESOURCE_RE.sub(redact_identity, result)
         rebuild_alias_patterns()
 
         def replace_host_alias(match: re.Match[str]) -> str:
@@ -736,7 +868,8 @@ def anonymize_report(payload: dict[str, Any], *, log_rows=None, write_timeline=N
         if alias_pattern is not None:
             result = alias_pattern.sub(replace_alias, result)
 
-        result = _IP_RE.sub(lambda match: ip_alias_for(match.group(0)), result)
+        if "." in result:
+            result = _IP_RE.sub(lambda match: ip_alias_for(match.group(0)), result)
 
         def replace_ipv6(match: re.Match[str]) -> str:
             candidate = match.group(0)
@@ -748,7 +881,8 @@ def anonymize_report(payload: dict[str, Any], *, log_rows=None, write_timeline=N
                 return candidate
             return ip_alias_for(candidate)
 
-        result = _IPV6_CANDIDATE_RE.sub(replace_ipv6, result)
+        if result.count(":") >= 2:
+            result = _IPV6_CANDIDATE_RE.sub(replace_ipv6, result)
 
         def replace_secret(match: re.Match[str]) -> str:
             nonlocal replacements
@@ -795,6 +929,8 @@ def anonymize_report(payload: dict[str, Any], *, log_rows=None, write_timeline=N
                 f'{match.group(2)}\\"[REDACTED]\\"'
             )
 
+        if not _may_match(result, _SECRET_NEEDLES):
+            return result
         result = _ESCAPED_JSON_QUOTED_SECRET_RE.sub(
             replace_escaped_json_quoted_secret,
             result,
@@ -823,6 +959,9 @@ def anonymize_report(payload: dict[str, Any], *, log_rows=None, write_timeline=N
             cleaned_dict = {}
             for child_key, child_value in value.items():
                 if str(child_key) in _LOCAL_SOURCE_PATH_KEYS:
+                    continue
+                if child_key in _DEPLOYMENT_LABEL_KEYS:
+                    cleaned_dict[child_key] = child_value
                     continue
                 cleaned_key = (
                     replace_string(child_key)
@@ -898,6 +1037,8 @@ def _config_map(payload: dict[str, Any]) -> dict[str, Any]:
 
 def compare_reports(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     """Compare findings, topology metrics, and engine variables."""
+    before = project_saved_findings(before)
+    after = project_saved_findings(after)
     findings = compute_diff(before.get("recommendations") or [], after.get("recommendations") or [])
     before_overview = before.get("cluster_overview") or {}
     after_overview = after.get("cluster_overview") or {}
@@ -944,13 +1085,15 @@ def _sorted_findings(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def build_markdown_export(payload: dict[str, Any]) -> str:
+    payload = project_saved_findings(payload)
     overview = payload.get("cluster_overview") or {}
     findings = _sorted_findings(payload)
+    status = report_assessment_status(payload)
     lines = [
         f"# SingleStore diagnostic summary: {payload.get('report_name') or 'Report'}",
         "",
-        f"- **Finding Severity Index (Sniffer):** {payload.get('health_score') or 'unknown'}",
-        f"- **Finding risk score (Sniffer):** {payload.get('cluster_risk_score') or 0}",
+        f"- **Finding Severity Index (Sniffer):** {score_label(payload.get('health_score'), status)}",
+        f"- **Finding risk score (Sniffer):** {score_label(payload.get('cluster_risk_score'), status, limited=False)}",
         f"- **Engine version:** {_engine_version(payload) or 'unknown'}",
         f"- **Nodes:** {overview.get('total_nodes') or payload.get('node_count') or 0}",
         "",
@@ -966,6 +1109,9 @@ def build_markdown_export(payload: dict[str, Any]) -> str:
             f"**Evidence:** {finding.get('evidence') or 'Not supplied'}",
             "",
         ])
+        if finding.get("historical_advice"):
+            lines.append(f"Historical advice: {historical_advice_text(finding)}")
+            lines.append("")
     lines.extend(["## Recommended actions"])
     actions = [str(row.get("remediation") or "").strip() for row in findings if row.get("remediation")]
     if actions:
@@ -978,10 +1124,15 @@ def build_markdown_export(payload: dict[str, Any]) -> str:
 
 def build_portable_html(payload: dict[str, Any]) -> str:
     """Build a standalone, dependency-free, escaped customer report."""
+    payload = project_saved_findings(payload)
     esc = lambda value: html.escape(str(value if value is not None else ""), quote=True)
     overview = payload.get("cluster_overview") or {}
+    status = report_assessment_status(payload)
     rows = []
     for finding in _sorted_findings(payload)[:100]:
+        historical = ""
+        if finding.get("historical_advice"):
+            historical = f"<div class='action'><b>Historical advice:</b> {esc(historical_advice_text(finding))}</div>"
         rows.append(
             "<article class='finding'>"
             f"<div class='finding-head'><span class='severity {esc(str(finding.get('severity') or 'info').lower())}'>{esc(str(finding.get('severity') or 'info').upper())}</span>"
@@ -989,6 +1140,7 @@ def build_portable_html(payload: dict[str, Any]) -> str:
             f"<p>{esc(finding.get('description') or '')}</p>"
             f"<div class='evidence'><b>Evidence:</b> {esc(finding.get('evidence') or 'Not supplied')}</div>"
             f"<div class='action'><b>Action:</b> {esc(finding.get('remediation') or 'Review with SingleStore Support.')}</div>"
+            f"{historical}"
             "</article>"
         )
     if not rows:
@@ -1001,7 +1153,7 @@ def build_portable_html(payload: dict[str, Any]) -> str:
 *{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,sans-serif}}main{{max-width:960px;margin:auto;padding:40px 24px}}h1{{font-size:28px;margin:0 0 6px}}.sub{{color:var(--muted)}}.metrics{{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:28px 0}}.metric,.finding,.empty{{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px}}.metric b{{display:block;font-size:22px;color:var(--accent)}}h2{{margin-top:34px}}.finding{{margin:12px 0}}.finding-head{{display:flex;gap:10px;align-items:center}}.severity{{font-size:11px;font-weight:800;border-radius:999px;padding:3px 8px;background:#263039}}.severity.critical{{color:var(--critical)}}.severity.warning{{color:var(--warning)}}.evidence,.action{{margin-top:10px;color:var(--muted)}}footer{{margin-top:30px;color:var(--muted);font-size:12px}}
 </style></head><body><main>
 <h1>{esc(payload.get('report_name') or 'SingleStore diagnostic report')}</h1><div class='sub'>Portable customer-facing diagnostic summary</div>
-<section class='metrics'><div class='metric'><b>{esc(payload.get('health_score') or 'unknown')}</b>Sniffer severity index</div><div class='metric'><b>{esc(payload.get('cluster_risk_score') or 0)}</b>Sniffer finding risk</div><div class='metric'><b>{esc(_engine_version(payload) or 'unknown')}</b>Engine</div><div class='metric'><b>{esc(overview.get('total_nodes') or payload.get('node_count') or 0)}</b>Nodes</div></section>
+<section class='metrics'><div class='metric'><b>{esc(score_label(payload.get('health_score'), status))}</b>Sniffer severity index</div><div class='metric'><b>{esc(score_label(payload.get('cluster_risk_score'), status, limited=False))}</b>Sniffer finding risk</div><div class='metric'><b>{esc(_engine_version(payload) or 'unknown')}</b>Engine</div><div class='metric'><b>{esc(overview.get('total_nodes') or payload.get('node_count') or 0)}</b>Nodes</div></section>
 <h2>Findings and recommended actions</h2>{''.join(rows)}
 <footer>Generated locally by S2 Report Sniffer. This standalone file makes no network requests.</footer>
 </main></body></html>"""

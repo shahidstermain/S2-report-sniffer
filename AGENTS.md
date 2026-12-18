@@ -1,9 +1,8 @@
 # AGENTS.md
 
 ## Canonical workspace
-- The canonical local repository for this project is `/Users/shahidster-macmini/S2-report-sniffer` on the SSH host `macmini`.
-- For all future project work, treat that Mac mini checkout as the source workspace unless the user explicitly designates a different repository.
-- Do not assume another local clone is canonical, and do not synchronize, overwrite, commit, or push from another clone without explicit user authorization.
+- Use the current local workspace as the primary repository. Confirm its root with `git rev-parse --show-toplevel`.
+- Sync through Git using `origin`. Do not switch to a remote checkout or copy files between clones unless the user explicitly requests it.
 
 ## Project snapshot
 
@@ -207,7 +206,7 @@ The extracted root is stored under `<S2RS_DATA_DIR>/reports/{id}/extracted/` and
 - `README.md`, `USER_MANUAL.md`, `DEPLOYMENT.md`, `PACKAGING.md`, `INTEGRATION.md`, and `AIRGAP_TEST_PROTOCOL.md`.
 - Root-level one-off `*_REPORT.md` and `*_CHECKLIST.md` files may be historical snapshots; verify them before relying on their conclusions.
 
-## Learned user preferences and workspace facts
+## Learned User Preferences
 
 - Create a feature branch before committing from `main`; do not commit directly to `main`.
 - Never commit customer investigation tracelogs or large sample Cluster Report archives.
@@ -216,17 +215,19 @@ The extracted root is stored under `<S2RS_DATA_DIR>/reports/{id}/extracted/` and
 - Do not edit attached implementation-plan files.
 - Never invent client-side health scores, grades, or measured-looking zeroes when backend data is absent. Show `unknown` or `—`.
 - Log-search terms must be actual tracelog messages or patterns, not checker IDs (checker IDs such as `runawayQueries` never appear in `memsql.log`).
+
 ## Learned Workspace Facts
+
 - Analyze in Glean builds a whole-report Markdown packet via `build_glean_packet()` / `GET /api/reports/{id}/export/glean`; desktop handoff is `window.s2rsDesktop.gleanHandoff` (preload IPC). Packet includes per-cluster `log_context`, `detected_log_patterns`, and `node_events`; egress only when user attaches in Glean. `gleanHandoff.js` handles Electron IPC + browser fallback; `gleanConstants.js` URL helpers (`gleanWebAppOrigin()` strips `-be`; MCP Settings opens `app.glean.com`). Distinct from Copy Summary (short human brief) and Export JSON (machine dump).
 - Incident clusters gain `log_context` on `/api/reports/{id}/triage` and `/overview` reads via `resolve_incident_clusters()` when missing — no re-upload required. One sdb-report is one cluster; the Recommendations “Incident Clusters” UI section was removed as misleading.
 - Table-skew analytics excludes zero-row hosts and cannot detect partitionless idle leaves — use `clusterLayoutImbalance` for layout skew.
 - `get_report_triage` bucket assignment is mutually exclusive: priority 1 → `act_now`, elif `quick_win` → `quick_wins`, elif priority 2 → `act_soon`, else `backlog` (priority 1 wins over `quick_win`).
 - `health_score`/`health_grade` are backend-owned (numeric + letter); legacy stored string scores need normalization. Missing memory/replication/processlist signals should be null/`unknown`, not `0`/`healthy`.
-- Python virtualenv may exist at repo root `.venv` and/or `backend/.venv`; use whichever is present when running pytest.
-- `S2RS_DATA_DIR` is cwd-relative — `S2RS_DATA_DIR=./local_data` from `backend/` writes to `backend/local_data`, not repo-root `.local_data`.
+- Local test environment: use the existing virtualenv at `.venv` or `backend/.venv` for pytest. Relative `S2RS_DATA_DIR` values resolve against the working directory; `./local_data` from `backend/` writes to `backend/local_data`.
+- Archive ingestion normally runs in `services/isolated_parser.py`. `parse_report_archive_streaming()` extracts in bounded chunks to a scratch tree, then calls `parse_report_directory()` and returns a dict. Directory and sparse-file imports take separate executor paths. When adding parser-owned fields, include them in the `report.json` document assembled by `_parse_report_background()`; API reads should use saved signals rather than rescan the Cluster Report.
 - Stale zip-upload reports lack `extended_diagnostics` until directory import or `POST /api/reports/{id}/rehydrate-diagnostics`; MV_EVENTS/CPU/network panels need file-backed bundles with sysinfo. `missingClusterDb` checks the `cluster` system database (not `cluster_management`).
 - TypeScript 6 deprecates `baseUrl` in `frontend/jsconfig.json`/`tsconfig.json` — remove `baseUrl` and use explicit `"@/*": ["./src/*"]` path aliases.
-- Desktop packaging: `PYTHON_BIN=python3.11 bash scripts/build-desktop.sh` (prefer Python 3.11 over 3.14). `backend/s2rs-backend.spec` `_SKIP_DIRS` must include `local_data`. Ad-hoc reseal the `.app` so `codesign --verify --deep --strict` passes, or Gatekeeper reports it damaged; clear quarantine with `scripts/macos-clear-quarantine.sh` / `xattr -cr`. Electron Copy/Paste needs an Edit menu plus `window.s2rsDesktop.clipboardWriteText` (prefer over `navigator.clipboard` in the sandbox). The GitHub Actions `desktop-release` workflow fails immediately, so publish the local installer with `gh release create`. GitHub stores DMG asset names with dots instead of spaces, and checksum manifests must use that published name. A release bump updates `frontend/package.json`, `desktop/package.json`, both lockfiles, the `PACKAGING.md` version line, `CHANGELOG.md`, and `docs/releases/vX.Y.Z.md`.
+- Desktop packaging: `PYTHON_BIN=python3.11 bash scripts/build-desktop.sh`. `backend/s2rs-backend.spec` allowlists runtime source files and excludes local data. Verify the ad-hoc app seal with `codesign --verify --deep --strict`; it is not Apple notarization. Electron Copy/Paste needs an Edit menu plus `window.s2rsDesktop.clipboardWriteText` (prefer over `navigator.clipboard` in the sandbox). The `desktop-release` workflow builds unsigned Intel and Apple Silicon macOS packages, merges update manifests, and publishes SHA-256 files using the repository token. Checksums must use the published asset names. Packaged update checks are opt-in and `S2RS_DISABLE_AUTO_UPDATE=1` overrides them. Keep both package manifests and lockfiles, `PACKAGING.md`, `CHANGELOG.md`, and versioned release notes in sync.
 - App and README icons are generated from `docs/assets/logo.svg` with `scripts/icon_render.py` (Pillow), `scripts/generate_icon.py`, and `scripts/generate_favicon.py`. The compact favicon source is `docs/s2rs-icon-compact.svg`. Brand accent is SingleStore Purple 700 `#820DDF`; dark-mode text and icons use Purple 500 `#D199FF` (`--ss-purple` in dark mode) because Purple 700 fails contrast on dark surfaces. White-text fills use `--ss-purple-fill`. `#00d992` stays the healthy chart color.
 - Chart/overview table fields (`backup_history`, `database_disk_usage`, `cluster_overview.nodes_detail`) may arrive as `{ rows: [...] }` wrappers; normalize with frontend `asRowList()` and backend `_as_row_list()` before `.map()`.
 
@@ -245,3 +246,8 @@ When adding a new column to the `reports` table in `backend/storage.py`, you mus
 2. `update_report_fields()` — add the column to the `allowed` set, else writes are silently dropped.
 3. `get_report_fields()` — add the column to the `allowed` list, else `fields=["<name>"]` selects only `id` and returns `None` for your column.
 The payload JSON (`report.json`) is separate from these SQL columns — overview/nodes/etc. go through `write_report_payload`, not `update_report_fields`.
+
+
+## Native arm64 build and bounded memory (notes)
+- macOS desktop builds are single-architecture and native (`S2RS_TARGET_ARCH`); the backend is a PyInstaller onedir bundle; see `PACKAGING.md`. Do not reintroduce `PYI_TMPDIR` or an onefile backend.
+- `LocalReportStore._payload_cache` is a `bounded_cache.BoundedLRUCache` (entries and estimated bytes; env `S2RS_PAYLOAD_CACHE_ENTRIES`, `S2RS_PAYLOAD_CACHE_MB`). New module-level caches must be bounded and released on report delete. `GET /api/metrics/memory` exposes counters only. New runtime backend modules must be added to `_RUNTIME_SOURCE_FILES` in `backend/s2rs-backend.spec`.

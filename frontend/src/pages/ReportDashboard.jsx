@@ -24,6 +24,7 @@ const WorkloadQueries = lazy(() => import("@/components/WorkloadQueries"));
 const LogExplorer = lazy(() => import("@/components/LogExplorer"));
 const LogSearch = lazy(() => import("@/components/LogSearch"));
 const Recommendations = lazy(() => import("@/components/Recommendations"));
+const ClusterReportAnalysis = lazy(() => import("@/components/ClusterReportAnalysis"));
 const ConfigHealth = lazy(() => import("@/components/ConfigHealth"));
 const InsightsPanel = lazy(() => import("@/components/InsightsPanel"));
 const DiagnosticsDashboard = lazy(() => import("@/components/DiagnosticsDashboard"));
@@ -497,9 +498,18 @@ export default function ReportDashboard() {
             )}
           </div>
         )}
-        {activeTab === "config" && <ConfigHealth reportId={reportId} />}
+        {activeTab === "config" && (
+          <ConfigHealth
+            reportId={reportId}
+            memoryCeilingAssessment={overview?.memory_ceiling_assessment}
+            swapAssessment={overview?.swap_assessment}
+          />
+        )}
         {activeTab === "recommendations" && (
-          <Recommendations reportId={reportId} onNavigateTab={handleInvestigationNavigate} />
+          <div className="space-y-6">
+            <ClusterReportAnalysis reportId={reportId} overview={overview} />
+            <Recommendations reportId={reportId} onNavigateTab={handleInvestigationNavigate} />
+          </div>
         )}
         </Suspense>
         </div>

@@ -33,8 +33,19 @@ from local_ai import LocalAiDisabled, LocalAiService
 from archive_security import find_escaping_symlink
 from disk_reclamation import build_disk_intelligence
 from health_scoring import (
+    assessed_health_metrics,
     compute_health_metrics as _compute_health_metrics,
     health_grade as _health_grade,
+)
+from report_coverage import (
+    RECORDED_ASSESSMENT_STATUSES,
+    assess_coverage,
+    collector_status,
+    coverage_summary,
+    report_assessment_status,
+    sanitize_capabilities,
+    sanitize_parse_warnings,
+    score_label,
 )
 from services.analysis_jobs import AnalysisJobRunner
 from services.isolated_parser import parse_archive_isolated, process_isolation_enabled
@@ -100,6 +111,11 @@ def _resolve_health_metrics(
     raw_grade = payload.get("health_grade")
     raw_risk = payload.get("cluster_risk_score")
 
+    # A fresh analysis stored null on purpose (not enough evidence); recomputing
+    # from findings here would turn "not scored" into 100/A.
+    if raw_score is None and payload.get("assessment_status") in RECORDED_ASSESSMENT_STATUSES:
+        return None, None, None
+
     if raw_score is not None:
         try:
             numeric = int(round(float(raw_score)))
@@ -124,6 +140,13 @@ def _resolve_health_metrics(
         return _compute_health_metrics(recs)
 
     return None, None, None
+
+
+def _report_coverage(payload: dict, health_score: int | None) -> dict:
+    """Coverage block shared by Overview and Issues responses."""
+    method = payload.get("deployment_method")
+    kubernetes = None if method in (None, "", UNKNOWN_DEPLOYMENT) else method in KUBERNETES_DEPLOYMENTS
+    return coverage_summary(payload, health_score=health_score, kubernetes=kubernetes)
 
 
 def _health_coverage(payload: dict) -> dict:
@@ -519,6 +542,8 @@ from parsers import (
     parse_report_directory,
     parse_sparse_report_file,
     infer_deployment_method,
+    memory_ceiling_assessment,
+    swap_assessment,
     _normalize_archive_exception,
     ensure_supported_archive_format,
     search_all_trace_logs,
@@ -527,8 +552,12 @@ from parsers import (
     extract_cpu_health,
     resolve_database_disk_usage,
     resolve_memory_utilization,
+    resolve_alloc_memory,
     extract_table_storage_inventory,
     _as_row_list,
+    KUBERNETES_DEPLOYMENTS,
+    SPARSE_INPUT_SUFFIXES,
+    UNKNOWN_DEPLOYMENT,
 )
 from validators import (
     RequestValidator,
@@ -553,12 +582,14 @@ from monitoring import (
     record_parsing_duration,
     record_validation_failure,
     record_security_event,
+    process_memory_stats,
     record_upload_attempt,
     record_upload_complete,
     log_anomaly,
 )
 from storage import build_store, LocalReportStore
 from explainers import build_explainers_catalog, resolve_explainer
+from finding_presentation import project_saved_findings
 from investigation import (
     build_ai_export_json,
     build_glean_packet,
@@ -1392,8 +1423,7 @@ async def _parse_report_background(
                 loop
             )
 
-        sparse_suffixes = {".log", ".txt", ".json", ".tsv", ".cnf", ".conf"}
-        if os.path.isfile(archive_path) and Path(archive_path).suffix.lower() in sparse_suffixes:
+        if os.path.isfile(archive_path) and Path(archive_path).suffix.lower() in SPARSE_INPUT_SUFFIXES:
             parsed = await loop.run_in_executor(
                 None, parse_sparse_report_file, archive_path, report_name or os.path.basename(archive_path), raw_spool
             )
@@ -1446,7 +1476,17 @@ async def _parse_report_background(
                 parsed.get("report_root"),
             )
 
-        deployment = await loop.run_in_executor(None, _infer_deployment)
+        # The parser infers deployment from the report tree before scoring. An
+        # archive's scratch tree is gone by now, so re-inferring would drop
+        # tree-only signals such as kube-metadata and disagree with the scores.
+        if parsed.get("deployment_method"):
+            deployment = {
+                "method": parsed.get("deployment_method"),
+                "confidence": parsed.get("deployment_confidence"),
+                "signals": parsed.get("deployment_signals"),
+            }
+        else:
+            deployment = await loop.run_in_executor(None, _infer_deployment)
         deployment_method = deployment.get("method")
         deployment_confidence = deployment.get("confidence")
         deployment_signals = deployment.get("signals")
@@ -1506,7 +1546,8 @@ async def _parse_report_background(
             return False
 
         recs = parsed.get("recommendations", [])
-        health_score, health_grade, cluster_risk_score = _compute_health_metrics(recs)
+        assessment_status = assess_coverage(parsed.get("collector_coverage") or {}, recs)
+        health_score, health_grade, cluster_risk_score = assessed_health_metrics(recs, assessment_status)
 
         overview = parsed.get("cluster_overview", {})
         logs = parsed.pop("logs", [])
@@ -1565,6 +1606,7 @@ async def _parse_report_background(
             "parse_warnings": parsed.get("parse_warnings", []),
             "node_count": parsed.get("raw_node_count", 0),
             "version": overview.get("version"),
+            "assessment_status": assessment_status,
             "health_score": health_score,
             "health_grade": health_grade,
             "recommendation_count": len(recs),
@@ -1590,6 +1632,7 @@ async def _parse_report_background(
             "partitions": parsed.get("partitions", {}),
             "pressure_events_per_hour": parsed.get("pressure_events_per_hour", {}),
             "memory_utilization": parsed.get("memory_utilization", {}),
+            "alloc_memory": parsed.get("alloc_memory") or {},
             "disk_intelligence": parsed.get("disk_intelligence", {}),
             "disk_reclamation": parsed.get("disk_reclamation", {}),
             "cluster_overhead": parsed.get("cluster_overhead", {}),
@@ -1609,6 +1652,7 @@ async def _parse_report_background(
             "long_running_transactions": parsed.get("long_running_transactions", {}),
             "extended_diagnostics": parsed.get("extended_diagnostics", {}),
             "collector_availability": parsed.get("collector_availability", {}),
+            "collector_coverage": parsed.get("collector_coverage") or {},
             "version_history": parsed.get("version_history", []),
             "availability_groups": parsed.get("availability_groups", []),
             "users": parsed.get("users", []),
@@ -1617,6 +1661,9 @@ async def _parse_report_background(
             "deployment_method": deployment_method,
             "deployment_confidence": deployment_confidence,
             "deployment_signals": deployment_signals,
+            "memory_ceiling_assessment": parsed.get("memory_ceiling_assessment")
+            or memory_ceiling_assessment(deployment_method),
+            "swap_assessment": parsed.get("swap_assessment") or swap_assessment(deployment_method),
             "progress": {
                 "stage": "complete", "pct": 100,
                 "message": f"Analysis complete. {parsed.get('raw_node_count', 0)} nodes, {timeline_count} tracelog entries, {len(recs)} recommendations",
@@ -1650,7 +1697,7 @@ async def _parse_report_background(
             "cluster_risk_score": cluster_risk_score,
             "deployment_method": deployment_method,
             "deployment_confidence": deployment_confidence,
-            "deployment_signals": ",".join(deployment_signals) if isinstance(deployment_signals, list) else (deployment_signals if deployment_signals else None),
+            "deployment_signals": (",".join(deployment_signals) if isinstance(deployment_signals, list) else deployment_signals) or None,
             "progress_json": json.dumps(update_doc["progress"]),
         })
 
@@ -1753,6 +1800,7 @@ async def list_reports():
                 row["health_score"] = hs
                 row["health_grade"] = hg
                 row["cluster_risk_score"] = crs
+                row["assessment_status"] = None
                 continue
             try:
                 payload = await store.read_report_payload(row["id"])
@@ -1761,6 +1809,7 @@ async def list_reports():
                     row["health_score"] = hs
                     row["health_grade"] = hg
                     row["cluster_risk_score"] = crs
+                    row["assessment_status"] = report_assessment_status(payload)
                 dx = (payload or {}).get("extended_diagnostics") or {}
                 row["diagnostics_ready"] = _primary_diagnostics_populated(dx)
             except Exception:
@@ -1829,9 +1878,11 @@ async def get_report_overview(report_id: str):
     if not _primary_diagnostics_populated(dx):
         extracted_root = await store.get_extracted_path(report_id)
         source = _hydration_source(payload, extracted_root)
-        # A bundle with no events, CPU, or network data otherwise re-parses the
-        # extracted report on every Overview open, on the event-loop thread.
-        if not _hydration_already_empty(payload, source):
+        # Cache both populated and empty results without altering the shared payload.
+        cached = store.get_overview_diagnostics(report_id, payload, source)
+        if cached is not None:
+            dx = cached
+        elif not _hydration_already_empty(payload, source):
             all_logs = await _load_logs_for_hydration(report_id)
             dx = await asyncio.to_thread(
                 hydrate_extended_diagnostics,
@@ -1841,11 +1892,9 @@ async def get_report_overview(report_id: str):
                 source or None,
                 payload.get("report_name"),
             )
-            if not payload.get("collector_availability") and dx.get("collector_availability"):
-                payload["collector_availability"] = dx["collector_availability"]
-            _remember_hydration(payload, source, dx)
-            await store.write_report_payload(report_id, payload)
+            store.cache_overview_diagnostics(report_id, payload, source, dx)
 
+    payload = project_saved_findings(payload)
     hs, hg, crs = _resolve_health_metrics(payload)
     result = {
         "cluster_overview": resolve_cluster_overview(payload),
@@ -1859,6 +1908,11 @@ async def get_report_overview(report_id: str):
         "report_name": payload.get("report_name"),
         "uploaded_at": payload.get("uploaded_at"),
         "status": payload.get("status"),
+        "input_mode": payload.get("input_mode"),
+        "capabilities": sanitize_capabilities(payload.get("capabilities")),
+        "parse_warnings": sanitize_parse_warnings(payload.get("parse_warnings")),
+        "assessment_status": report_assessment_status(payload),
+        "coverage": _report_coverage(payload, hs),
         "health_score": hs,
         "health_grade": hg,
         "cluster_risk_score": crs,
@@ -1875,6 +1929,8 @@ async def get_report_overview(report_id: str):
         "deployment_method": payload.get("deployment_method"),
         "deployment_confidence": payload.get("deployment_confidence"),
         "deployment_signals": payload.get("deployment_signals"),
+        "memory_ceiling_assessment": payload.get("memory_ceiling_assessment"),
+        "swap_assessment": payload.get("swap_assessment"),
         "log_count": payload.get("log_count", 0),
         "progress": payload.get("progress", {}),
         "cluster_layout": resolve_partition_layout(payload),
@@ -1985,6 +2041,7 @@ async def get_report_triage(report_id: str):
     payload = await store.read_report_payload(report_id)
     if not payload:
         raise HTTPException(404, "Report not found")
+    payload = project_saved_findings(payload)
 
     recs = payload.get("recommendations", []) or []
     clusters = resolve_incident_clusters(payload)
@@ -2017,6 +2074,8 @@ async def get_report_triage(report_id: str):
             "priority": priority,
             "recommended_action": triage.get("recommended_action", ""),
             "risk_score": rec.get("risk_score", 0),
+            **({"historical_advice": True} if rec.get("historical_advice") else {}),
+            **({"historical_note": rec["historical_note"]} if rec.get("historical_note") else {}),
             "cluster_id": triage.get("cluster_id"),
             "nodes": rec.get("nodes", []),
         }
@@ -2042,6 +2101,8 @@ async def get_report_triage(report_id: str):
     return {
         "report_id": report_id,
         "report_name": payload.get("report_name"),
+        "assessment_status": report_assessment_status(payload),
+        "coverage": _report_coverage(payload, hs),
         "health_score": hs,
         "health_grade": hg,
         "summary": {
@@ -2209,7 +2270,7 @@ async def get_report_queries(report_id: str):
         "queries": payload.get("queries", []),
         "workload_management": payload.get("workload_management", []),
         "resource_pools": payload.get("resource_pools", []),
-        "alloc_memory": payload.get("alloc_memory", {}),
+        "alloc_memory": resolve_alloc_memory(payload),
         "cluster_overview": {
             "blocked_queries": overview.get("blocked_queries", []),
             "processlist": overview.get("processlist", []),
@@ -2488,7 +2549,7 @@ async def get_report_recommendations(report_id: str):
 
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Recommendations endpoint is only supported in local storage mode")
-    payload = await _load_payload(report_id)
+    payload = project_saved_findings(await _load_payload(report_id))
     recs = payload.get("recommendations", []) or []
     # Attach a derived (never persisted) log-search hint per finding so the UI
     # can deep-link "View in Logs" straight to the evidence in memsql.log.
@@ -2505,10 +2566,12 @@ async def get_report_recommendations(report_id: str):
         health_score, health_grade, cluster_risk_score = _resolve_health_metrics(payload)
     return {
         "recommendations": enriched,
+        "assessment_status": report_assessment_status(payload),
         "health_score": health_score,
         "health_grade": health_grade,
         "cluster_risk_score": cluster_risk_score,
         "health_coverage": _health_coverage(payload),
+        "coverage": _report_coverage(payload, health_score),
     }
 
 
@@ -2536,6 +2599,7 @@ async def get_report_config(report_id: str):
     return {
         "config_health": payload.get("config_health", {}),
         "backup_history": _as_row_list(payload.get("backup_history")),
+        "backup_collector_status": collector_status(payload, "backup_history"),
         "users": payload.get("users", []),
         "version_history": payload.get("version_history", []),
         "nodes": trimmed_nodes,
@@ -2600,8 +2664,8 @@ async def diff_reports(from_id: str = Query(...), to_id: str = Query(...)):
         raise HTTPException(400, e.message)
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Diff endpoint is only supported in local storage mode")
-    from_payload = await _load_payload(from_id)
-    to_payload = await _load_payload(to_id)
+    from_payload = project_saved_findings(await _load_payload(from_id))
+    to_payload = project_saved_findings(await _load_payload(to_id))
     return compare_reports(from_payload, to_payload)
 
 
@@ -2615,7 +2679,7 @@ async def get_report(report_id: str):
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Full report endpoint is only supported in local storage mode")
     payload = await _load_payload(report_id)
-    return payload
+    return project_saved_findings(payload)
 
 
 @api_router.get("/health/deep")
@@ -2685,6 +2749,15 @@ async def get_performance_metrics():
     return perf.get_stats()
 
 
+@api_router.get("/metrics/memory")
+async def get_memory_metrics():
+    """Process and cache memory counters. Numbers only; nothing is persisted."""
+    return {
+        "process": process_memory_stats(),
+        "payload_cache": store.memory_stats() if isinstance(store, LocalReportStore) else {},
+    }
+
+
 @api_router.get("/settings/telemetry")
 async def get_telemetry_settings():
     return telemetry.get_settings()
@@ -2709,6 +2782,7 @@ async def generate_local_ai_incident_draft(report_id: str, body: LocalAiRequest)
     payload = await store.read_report_payload(report_id)
     if payload is None:
         raise HTTPException(404, "Report not found")
+    payload = project_saved_findings(payload)
     template_path = None
     if body.template_id:
         template_path = store.base_dir / "prompt_templates" / f"{body.template_id}.txt"
@@ -2793,12 +2867,18 @@ async def root():
 async def export_slack(report_id: str):
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Export endpoint is only supported in local storage mode")
-    doc = await _load_payload(report_id)
+    doc = project_saved_findings(await _load_payload(report_id))
     recs = doc.get("recommendations", []) or []
     top = sorted(recs, key=lambda r: ({"critical": 0, "warning": 1, "info": 2}.get(r.get("severity","info"),2), -int(r.get("risk_score",0))))[:8]
     lines = [f"- [{r.get('severity','info').upper()} | Risk {r.get('risk_score',0)} | Conf {int(float(r.get('confidence',0))*100)}%] {r.get('title','')}" for r in top]
+    status = report_assessment_status(doc)
+    severity_index = score_label(doc.get("health_score"), status)
+    risk = score_label(doc.get("cluster_risk_score"), status, limited=False)
     summary = {
-        "title": f"Report {doc.get('report_name','')} — Health {doc.get('health_score','')} Risk {doc.get('cluster_risk_score',0)}",
+        "title": (
+            f"Report {doc.get('report_name','')} - Finding Severity Index (Sniffer) {severity_index}, "
+            f"finding risk {risk}"
+        ),
         "uploaded_at": doc.get("uploaded_at",""),
         "top_findings": lines,
         "counts": {
@@ -2818,7 +2898,7 @@ async def export_markdown(report_id: str):
         raise HTTPException(400, exc.message)
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Export endpoint is only supported in local storage mode")
-    doc = await _load_payload(report_id)
+    doc = project_saved_findings(await _load_payload(report_id))
     content = build_markdown_export(doc)
     return Response(
         content=content,
@@ -2835,7 +2915,7 @@ async def export_html(report_id: str):
         raise HTTPException(400, exc.message)
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Export endpoint is only supported in local storage mode")
-    doc = await _load_payload(report_id)
+    doc = project_saved_findings(await _load_payload(report_id))
     html_doc = build_portable_html(doc)
     audit.log(
         action="report_export_html",
@@ -2871,7 +2951,7 @@ async def export_glean_packet(report_id: str):
         validate_report_id(report_id)
     except ValidationError as e:
         raise HTTPException(400, e.message)
-    doc = await _load_payload(report_id)
+    doc = project_saved_findings(await _load_payload(report_id))
     packet = build_glean_packet(doc, report_id=report_id)
     audit.log(
         action="report_export_glean",
@@ -2891,7 +2971,7 @@ async def export_ai_json(report_id: str):
         validate_report_id(report_id)
     except ValidationError as e:
         raise HTTPException(400, e.message)
-    doc = await _load_payload(report_id)
+    doc = project_saved_findings(await _load_payload(report_id))
     doc = {**doc, "cluster_layout": resolve_partition_layout(doc), "cluster_overview": resolve_cluster_overview(doc)}
     ai_json = build_ai_export_json(doc, report_id=report_id)
     audit.log(

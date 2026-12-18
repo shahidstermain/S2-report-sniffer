@@ -1,3 +1,4 @@
+import pytest
 from pathlib import Path
 
 
@@ -54,3 +55,39 @@ def test_desktop_pyinstaller_spec_excludes_non_runtime_files(tmp_path):
         ("server.py", "backend"),
         ("migrations/001_add_recommendations_metadata.py", "backend/migrations"),
     }
+
+
+def _spec_namespace() -> dict:
+    return _load_spec_helpers(Path(__file__).resolve().parent / "s2rs-backend.spec")
+
+
+def test_target_arch_defaults_to_interpreter_and_rejects_cross_builds(monkeypatch):
+    namespace = _spec_namespace()
+    resolve = namespace["_resolve_target_arch"]
+    monkeypatch.setitem(resolve.__globals__["sys"].__dict__, "platform", "darwin")
+    monkeypatch.setattr(resolve.__globals__["platform"], "machine", lambda: "arm64")
+
+    monkeypatch.delenv("S2RS_TARGET_ARCH", raising=False)
+    assert resolve() == "arm64"
+    monkeypatch.setenv("S2RS_TARGET_ARCH", "aarch64")
+    assert resolve() == "arm64"
+
+    monkeypatch.setenv("S2RS_TARGET_ARCH", "x86_64")
+    with pytest.raises(SystemExit, match="cannot cross-compile"):
+        resolve()
+    monkeypatch.setenv("S2RS_TARGET_ARCH", "sparc")
+    with pytest.raises(SystemExit, match="Unsupported macOS architecture"):
+        resolve()
+
+
+def test_target_arch_is_unpinned_off_macos(monkeypatch):
+    resolve = _spec_namespace()["_resolve_target_arch"]
+    monkeypatch.setitem(resolve.__globals__["sys"].__dict__, "platform", "linux")
+    assert resolve() is None
+
+
+def test_backend_spec_builds_onedir_with_explicit_arch():
+    text = (Path(__file__).resolve().parent / "s2rs-backend.spec").read_text(encoding="utf-8")
+    assert "exclude_binaries=True" in text
+    assert "COLLECT(" in text
+    assert "target_arch=_TARGET_ARCH" in text

@@ -67,7 +67,6 @@ class TestChallengerIntegration(unittest.TestCase):
                     "metrics": {
                         "sys_info": {
                             "vm.min_free_kbytes": 153600,
-                            "kernel.sched_rt_runtime_us": 950000,
                             "cpu_memory_bandwidth": "normal",
                             "disk_bandwidth": "normal",
                             "partitions_start": "aligned",

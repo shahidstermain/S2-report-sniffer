@@ -220,6 +220,37 @@ def test_anonymize_report_masks_host_assignments_in_unstructured_text():
     assert "host=NODE_" in cleaned["logs"][0]["message"]
 
 
+def test_anonymize_report_keeps_parser_deployment_labels():
+    deployment = {
+        "deployment_method": "Helios Cloud Portal",
+        "deployment_confidence": "high",
+        "deployment_signals": ["collector:kube-metadata", "hostname:helios"],
+        "memory_ceiling_assessment": {
+            "status": "not_assessed",
+            "deployment_method": "Helios Cloud Portal",
+            "reason": "host free is not the pod or container memory limit",
+        },
+        "swap_assessment": {
+            "status": "not_assessed",
+            "deployment_method": "Helios Cloud Portal",
+            "reason": "the System Requirements state Kubernetes does not support swap",
+        },
+    }
+    payload = {
+        **deployment,
+        "nodes": [{"hostname": "helios-leaf-1", "role": "LEAF"}],
+        "logs": [{"hostname": "helios-leaf-1", "message": "Helios Cloud Portal node helios-leaf-1 up"}],
+    }
+
+    cleaned, _manifest = anonymize_report(payload)
+
+    for key, value in deployment.items():
+        assert cleaned[key] == value
+    assert cleaned["nodes"][0]["hostname"].startswith("NODE_")
+    assert "helios-leaf-1" not in json.dumps(cleaned)
+    assert "Helios Cloud Portal node NODE_" in cleaned["logs"][0]["message"]
+
+
 def test_anonymize_report_masks_quoted_peer_hosts_and_ipv6():
     payload = {
         "logs": [

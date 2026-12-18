@@ -1,9 +1,18 @@
 import { useState, useEffect } from "react";
-import { Loader2, CheckCircle2, XCircle, AlertTriangle, ExternalLink } from "lucide-react";
+import { Loader2, CheckCircle2, XCircle, AlertTriangle, ExternalLink, CircleHelp } from "lucide-react";
 import { getReportConfig } from "@/lib/api";
 import InfoHint from "./InfoHint";
+import AssessmentNotes from "./AssessmentNote";
 
-export default function ConfigHealth({ reportId }) {
+// Backend statuses meaning the signal was not present in the report (no measurement).
+// These are neither a pass nor a warning, so they get a neutral badge and no remediation.
+const UNASSESSED_STATUSES = new Set(["unknown", "not_assessed"]);
+
+function isUnassessedStatus(status) {
+  return UNASSESSED_STATUSES.has(String(status || "").toLowerCase());
+}
+
+export default function ConfigHealth({ reportId, memoryCeilingAssessment, swapAssessment }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState("os");
@@ -62,16 +71,25 @@ export default function ConfigHealth({ reportId }) {
         </div>
       </div>
 
-      {tab === "os" && <OSTuningChecklist checks={osChecks} nodes={nodes} />}
+      {tab === "os" && (
+        <OSTuningChecklist
+          checks={osChecks}
+          nodes={nodes}
+          memoryCeilingAssessment={memoryCeilingAssessment}
+          swapAssessment={swapAssessment}
+        />
+      )}
       {tab === "vars" && <VariableConsistency vars={varConsistency} nodes={nodes} />}
       {tab === "license" && <LicenseCard license={license} />}
-      {tab === "backup" && <BackupHealth backups={backups} />}
+      {tab === "backup" && (
+        <BackupHealth backups={backups} collectorStatus={data.backup_collector_status} />
+      )}
       {tab === "users" && <UsersAudit users={users} />}
     </div>
   );
 }
 
-function OSTuningChecklist({ checks, nodes }) {
+function OSTuningChecklist({ checks, nodes, memoryCeilingAssessment, swapAssessment }) {
   return (
     <div className="border" style={{ borderColor: "var(--ss-divider)", background: "var(--ss-white)" }}>
       <div className="border-b px-4 py-3" style={{ borderColor: "var(--ss-divider)" }}>
@@ -81,6 +99,11 @@ function OSTuningChecklist({ checks, nodes }) {
         <p className="text-xs mt-0.5" style={{ color: "var(--ss-mid-gray)" }}>
           System configuration checks based on SingleStore requirements
         </p>
+        <AssessmentNotes
+          className="mt-2"
+          memoryCeilingAssessment={memoryCeilingAssessment}
+          swapAssessment={swapAssessment}
+        />
       </div>
       <div className="divide-y" style={{ borderColor: "#F4F4F5" }}>
         {checks.map((check, i) => (
@@ -92,10 +115,15 @@ function OSTuningChecklist({ checks, nodes }) {
                 <StatusBadge status={check.status} severity={check.severity} />
               </div>
               <p className="text-xs font-mono mt-0.5" style={{ color: "#525252" }}>{check.detail}</p>
-              {check.remediation && check.status !== "pass" && (
+              {isUnassessedStatus(check.status) && (
+                <p className="text-xs mt-1" style={{ color: "var(--text-secondary)" }} data-testid={`os-check-${i}-not-assessed`}>
+                  Not present in report - this check was not assessed.
+                </p>
+              )}
+              {check.remediation && check.status !== "pass" && !isUnassessedStatus(check.status) && (
                 <p className="text-xs mt-1" style={{ color: "var(--ss-purple)" }}>{check.remediation}</p>
               )}
-              {check.doc_link && check.status !== "pass" && (
+              {check.doc_link && check.status !== "pass" && !isUnassessedStatus(check.status) && (
                 <a href={check.doc_link} target="_blank" rel="noopener noreferrer"
                   className="inline-flex items-center gap-1 text-[10px] mt-1 underline" style={{ color: "var(--ss-purple)" }}>
                   <ExternalLink size={10} /> Documentation
@@ -223,30 +251,59 @@ function LicenseCard({ license }) {
   );
 }
 
-function BackupHealth({ backups }) {
+// Match parsers._parse_timestamp: SQL timestamps without an offset are UTC.
+// Parse whole seconds separately so JS Date doesn't discard sub-millisecond order.
+function backupTimeMicros(value) {
+  if (typeof value !== "string") return NaN;
+  const match = value.trim().match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/i);
+  if (!match) return NaN;
+  const [, date, time, fraction = "", zone = "Z"] = match;
+  const millis = Date.parse(`${date}T${time}${zone}`);
+  return millis * 1000 + Number(fraction.slice(0, 6).padEnd(6, "0"));
+}
+
+function BackupHealth({ backups, collectorStatus }) {
   if (!backups.length) {
+    const status = String(collectorStatus || "").toLowerCase();
+    if (status === "captured_empty") {
+      return (
+        <div className="border p-8 text-center" style={{ borderColor: "var(--ss-divider)", background: "var(--ss-white)" }}>
+          <AlertTriangle size={32} className="mx-auto mb-2 status-warning" />
+          <p className="text-sm font-medium">No backup history found</p>
+          <p className="text-xs mt-1" style={{ color: "var(--ss-mid-gray)" }}>
+            MV_BACKUP_HISTORY ran and returned no rows. Configure regular backups if none are scheduled.
+          </p>
+        </div>
+      );
+    }
     return (
-      <div className="border p-8 text-center" style={{ borderColor: "var(--ss-divider)", background: "var(--ss-white)" }}>
-        <AlertTriangle size={32} className="mx-auto mb-2 status-warning" />
-        <p className="text-sm font-medium">No backup history found</p>
+      <div className="border p-8 text-center" style={{ borderColor: "var(--ss-divider)", background: "var(--ss-white)" }} data-testid="backup-not-assessed">
+        <CircleHelp size={32} className="mx-auto mb-2" style={{ color: "var(--ss-mid-gray)" }} />
+        <p className="text-sm font-medium">Backup history not assessed</p>
         <p className="text-xs mt-1" style={{ color: "var(--ss-mid-gray)" }}>
-          MV_BACKUP_HISTORY is empty. Configure regular backups immediately.
+          No usable MV_BACKUP_HISTORY data is available in this Cluster Report.
         </p>
       </div>
     );
   }
 
-  const successful = backups.filter(b => (b.STATUS || "").toLowerCase() === "success");
-  const latest = successful.length > 0 ? successful[successful.length - 1] : null;
-  const byDb = {};
+  let successCount = 0;
+  let latest = null;
+  const byDb = Object.create(null);
   backups.forEach(b => {
     const db = b.DATABASE_NAME || "?";
-    if (!byDb[db]) byDb[db] = { total: 0, success: 0, latest: "" };
-    byDb[db].total++;
-    if ((b.STATUS || "").toLowerCase() === "success") {
-      byDb[db].success++;
-      if (b.START_TIMESTAMP > byDb[db].latest) byDb[db].latest = b.START_TIMESTAMP;
-    }
+    byDb[db] ??= { total: 0, success: 0, latest: null };
+    const info = byDb[db];
+    info.total++;
+    if (String(b.STATUS).toLowerCase() !== "success") return;
+    successCount++;
+    info.success++;
+    const text = b.START_TIMESTAMP || b.END_TIMESTAMP;
+    const time = backupTimeMicros(text);
+    if (!Number.isFinite(time)) return;
+    if (info.latest && time <= info.latest.time) return;
+    info.latest = { time, text };
+    if (!latest || time > latest.time) latest = info.latest;
   });
 
   return (
@@ -259,11 +316,11 @@ function BackupHealth({ backups }) {
         </div>
         <div className="bg-white p-4">
           <p className="text-[10px] uppercase tracking-[0.2em] font-bold" style={{ color: "var(--ss-mid-gray)" }}>Successful</p>
-          <p className="text-2xl font-mono font-bold mt-1 status-success">{successful.length}</p>
+          <p className="text-2xl font-mono font-bold mt-1 status-success">{successCount}</p>
         </div>
         <div className="bg-white p-4">
           <p className="text-[10px] uppercase tracking-[0.2em] font-bold" style={{ color: "var(--ss-mid-gray)" }}>Latest Backup</p>
-          <p className="text-sm font-mono font-bold mt-1">{latest?.START_TIMESTAMP || "None"}</p>
+          <p className="text-sm font-mono font-bold mt-1">{latest?.text || "Unknown"}</p>
         </div>
       </div>
 
@@ -287,7 +344,7 @@ function BackupHealth({ backups }) {
                 <td className="font-medium" style={{ fontFamily: "IBM Plex Sans, sans-serif" }}>{db}</td>
                 <td className="text-right">{info.total}</td>
                 <td className="text-right status-success">{info.success}</td>
-                <td className="text-[11px]">{info.latest || "Never"}</td>
+                <td className="text-[11px]">{info.latest?.text || "Unknown"}</td>
               </tr>
             ))}
           </tbody>
@@ -338,11 +395,25 @@ function UsersAudit({ users }) {
 function StatusIcon({ status }) {
   if (status === "pass") return <CheckCircle2 size={16} className="status-success mt-0.5 flex-shrink-0" />;
   if (status === "fail") return <XCircle size={16} className="status-critical mt-0.5 flex-shrink-0" />;
+  if (isUnassessedStatus(status)) {
+    return <CircleHelp size={16} className="mt-0.5 flex-shrink-0" style={{ color: "var(--text-secondary)" }} data-testid="status-icon-unknown" />;
+  }
   return <AlertTriangle size={16} className="status-warning mt-0.5 flex-shrink-0" />;
 }
 
 function StatusBadge({ status, severity }) {
   if (status === "pass") return <span className="badge-healthy text-[10px] uppercase tracking-widest font-bold px-1.5 py-0.5">PASS</span>;
   if (status === "fail") return <span className="badge-critical text-[10px] uppercase tracking-widest font-bold px-1.5 py-0.5">FAIL</span>;
+  if (isUnassessedStatus(status)) {
+    return (
+      <span
+        className="text-[10px] uppercase tracking-widest font-bold px-1.5 py-0.5 border"
+        style={{ color: "var(--text-secondary)", background: "var(--bg-zinc-100)", borderColor: "var(--border-default)", borderRadius: 4 }}
+        data-testid="status-badge-unknown"
+      >
+        {String(status).toLowerCase() === "not_assessed" ? "NOT ASSESSED" : "UNKNOWN"}
+      </span>
+    );
+  }
   return <span className="badge-warning text-[10px] uppercase tracking-widest font-bold px-1.5 py-0.5">WARN</span>;
 }

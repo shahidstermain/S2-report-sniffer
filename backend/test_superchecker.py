@@ -177,6 +177,7 @@ def test_max_memory_allows_ram_minus_10gb_on_large_hosts():
     total_mb = 128 * 1024
     max_mem_mb = total_mb - 10 * 1024
     report = {
+        "deployment_method": "Linux (sdb-deploy)",
         "nodes": [
             {
                 "hostname": "leaf-large",
@@ -189,10 +190,28 @@ def test_max_memory_allows_ram_minus_10gb_on_large_hosts():
     assert not any(f["checker_id"] == "maxMemorySettings" for f in findings)
 
 
+def test_max_memory_flags_just_over_ram_minus_10gb_on_large_hosts():
+    total_mb = 128 * 1024
+    max_mem_mb = total_mb - 10 * 1024 + 1
+    report = {
+        "deployment_method": "Linux (sdb-deploy)",
+        "nodes": [
+            {
+                "hostname": "leaf-large",
+                "metrics": {"memory": {"total_mb": total_mb}},
+                "show_variables": {"maximum_memory": str(int(max_mem_mb))},
+            }
+        ]
+    }
+    findings = run_superchecker(report)
+    assert any(f["checker_id"] == "maxMemorySettings" for f in findings)
+
+
 def test_max_memory_flags_above_documented_ceiling():
     total_mb = 128 * 1024
     max_mem_mb = total_mb  # 100% of RAM — above max(0.91*RAM, RAM-10GB)
     report = {
+        "deployment_method": "Linux (sdb-deploy)",
         "nodes": [
             {
                 "hostname": "leaf-large",
@@ -1960,19 +1979,24 @@ def test_security_checklist_emitters():
         "sdbHCEnableWASM",
         "sdbHChttpAPI",
         "sdbHCAuditlogLevel",
-        "sdbHCReplicationTlsOnly",
         "sdbHCDefaultUserRequireSSL",
         "sdbHCBindAddress",
-        "sdbHCNetworkAccess",
         "sdbHCTlsCertKey",
         "sdbHCPasswordPolicy",
         "sdbHCSyncPermissions",
         "sdbHCDefaultPort",
         "sdbHCServiceAccount",
-        "sdbHCEncryptedBlockDevice",
     }
     missing = expected - ids
     assert not missing, f"Missing security checkers: {sorted(missing)}"
+    assert "sdbHCReplicationTlsOnly" not in ids
+    # Reachability and volume encryption cannot be determined from a Cluster Report.
+    assert "sdbHCNetworkAccess" not in ids
+    assert "sdbHCEncryptedBlockDevice" not in ids
+    assert not any(
+        "SET GLOBAL node_replication_ssl_only" in str(finding.get("remediation") or "")
+        for finding in findings
+    )
 
 
 def test_ps_aux_stat_and_cmd_drive_process_checkers():
@@ -2145,3 +2169,48 @@ def test_current_parse_official_cluster_status_end_to_end(tmp_path):
     assert rows[1].get("STATE") == "replicating"
     findings = run_superchecker({"cluster_overview": {"cluster_status": rows}})
     assert not any(f["checker_id"] == "userDatabaseRedundancy" for f in findings)
+
+
+def _coverage(**statuses):
+    return {name: {"status": status, "scope": "cluster", "nodes": {}} for name, status in statuses.items()}
+
+
+MISSING_INPUT_CHECKERS = {"backupHistory", "highAvailability"}
+
+
+@pytest.mark.parametrize("status", ["absent", "unreadable", "unsupported", None])
+def test_missing_input_findings_need_a_captured_empty_collector(status):
+    report = {}
+    if status is not None:
+        report["collector_coverage"] = _coverage(backup_history=status, availability_groups=status)
+    emitted = {f["checker_id"] for f in run_superchecker(report)}
+    assert not (emitted & MISSING_INPUT_CHECKERS)
+
+
+def test_captured_empty_collectors_keep_the_missing_input_findings():
+    report = {"collector_coverage": _coverage(backup_history="captured_empty", availability_groups="captured_empty")}
+    findings = {f["checker_id"]: f for f in run_superchecker(report)}
+    backup = findings["backupHistory"]
+    assert (backup["severity"], backup["title"], backup["evidence"]) == (
+        "warning", "No backup history found", "backup_history is empty",
+    )
+    ha = findings["highAvailability"]
+    assert (ha["severity"], ha["title"], ha["evidence"]) == (
+        "info", "HA groups not detected", "informationSchemaAvailabilityGroups returned no rows",
+    )
+
+
+def test_backup_rows_still_report_freshness_without_coverage():
+    report = {"backup_history": [{"STATUS": "Success", "START_TIMESTAMP": "2020-01-01T00:00:00Z"}]}
+    backups = [f for f in run_superchecker(report) if f["checker_id"] == "backupHistory"]
+    assert len(backups) == 1
+    assert backups[0]["severity"] == "critical"
+    assert backups[0]["title"].startswith("Last successful backup was")
+
+
+def test_backup_freshness_accepts_naive_timestamps():
+    report = {"backup_history": [{"STATUS": "Success", "START_TIMESTAMP": "2020-06-15 12:00:00"}]}
+    backups = [f for f in run_superchecker(report) if f["checker_id"] == "backupHistory"]
+    assert len(backups) == 1
+    assert backups[0]["title"].startswith("Last successful backup was")
+    assert "2020-06-15" in backups[0]["evidence"]

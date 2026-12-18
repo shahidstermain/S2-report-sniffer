@@ -3,6 +3,7 @@ import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Cell, Legend,
 } from "recharts";
 import InfoHint from "../InfoHint";
+import AssessmentNotes from "../AssessmentNote";
 
 function barColor(pct) {
   if (pct == null || !Number.isFinite(pct)) return "#6B6B80";
@@ -46,6 +47,10 @@ function normalizePerNodeRows(memoryUtilization) {
   return [];
 }
 
+function hostOf(hostname) {
+  return typeof hostname === "string" ? hostname.split(":")[0] : "";
+}
+
 function toPct(value) {
   if (value == null || value === "") return null;
   const number = Number(value);
@@ -54,19 +59,33 @@ function toPct(value) {
 
 export function normalizeMemoryChartRows(memoryUtilization) {
   const nodes = normalizePerNodeRows(memoryUtilization);
+  // Colocated nodes are keyed host:port. Keep the bare host when it is unique and
+  // add the port only when two or more rows share a host; the tooltip keeps the full key.
+  const hostCounts = new Map();
+  nodes.forEach((node) => {
+    const host = hostOf(node.hostname);
+    if (host) hostCounts.set(host, (hostCounts.get(host) || 0) + 1);
+  });
   return nodes.map((node) => {
     const os_used_pct = toPct(node.os_used_pct);
     const engine_used_pct = toPct(node.engine_used_pct);
+    const host = hostOf(node.hostname);
+    const shared = host && hostCounts.get(host) > 1;
     return {
       ...node,
-      label: node.hostname?.split(":")[0]?.slice(-18) || node.hostname,
+      label: (shared ? node.hostname : host)?.slice(-18) || node.hostname,
       os_used_pct,
       engine_used_pct,
     };
   });
 }
 
-export default function MemoryUtilizationChart({ memoryUtilization, nodeCount }) {
+export default function MemoryUtilizationChart({
+  memoryUtilization,
+  nodeCount,
+  memoryCeilingAssessment,
+  swapAssessment,
+}) {
   const data = useMemo(() => {
     return normalizeMemoryChartRows(memoryUtilization);
   }, [memoryUtilization]);
@@ -95,6 +114,11 @@ export default function MemoryUtilizationChart({ memoryUtilization, nodeCount })
         <p className="text-xs" style={{ color: "var(--text-muted)" }}>
           {emptyMessage}
         </p>
+        <AssessmentNotes
+          className="mt-2"
+          memoryCeilingAssessment={memoryCeilingAssessment}
+          swapAssessment={swapAssessment}
+        />
       </div>
     );
   }
@@ -120,6 +144,12 @@ export default function MemoryUtilizationChart({ memoryUtilization, nodeCount })
           )}
         </span>
       </div>
+
+      <AssessmentNotes
+        className="mb-3"
+        memoryCeilingAssessment={memoryCeilingAssessment}
+        swapAssessment={swapAssessment}
+      />
 
       <div style={{ height: Math.max(160, data.length * 28), width: "100%" }}>
         <ResponsiveContainer width="100%" height="100%">

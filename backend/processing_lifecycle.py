@@ -131,7 +131,7 @@ async def _finalize_completed_payload(store: Any, report_id: str) -> bool:
     progress = payload.get("progress") or {}
     deployment_signals = payload.get("deployment_signals")
     if isinstance(deployment_signals, list):
-        deployment_signals = ",".join(str(item) for item in deployment_signals)
+        deployment_signals = ",".join(str(item) for item in deployment_signals) or None
 
     await store.update_report_fields(
         report_id,

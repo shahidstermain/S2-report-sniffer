@@ -54,7 +54,7 @@ sdb-report collect-local -o /tmp/local-report.tar.gz
 Still needs toolbox configuration and SSH access from a deployment host that manages the cluster:
 
 ```bash
-sdb-report collect --validate-env --include-infra -o /tmp/cluster-report.tar.gz
+sdb-report collect -o /tmp/cluster-report.tar.gz
 ```
 
 Typical config locations (from `sdb-report env`):

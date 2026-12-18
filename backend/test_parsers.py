@@ -11,10 +11,12 @@ import zipfile
 from datetime import datetime, timezone
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
 
+import parsers as parsers_module
 from parsers import (
     generate_recommendations,
     build_cluster_overview,
@@ -28,12 +30,20 @@ from parsers import (
     parse_uptime,
     parse_thp,
     parse_sysctl_checks,
+    parse_process_limits,
+    parse_cgroup_info,
+    parse_encrypted_block_devices,
+    parse_node_directory,
+    assess_min_free_kbytes,
+    min_free_kbytes_floor,
     classify_dmesg_events,
     get_critical_log_patterns,
     get_dmesg_patterns,
     safe_int,
     parse_report_directory,
+    host_ram_is_memory_capacity,
     infer_deployment_method,
+    memory_ceiling_assessment,
     parse_rebalance_status,
     extract_log_timeframe,
     summarize_backup_history,
@@ -339,7 +349,7 @@ class TestRecommendationsEngine(unittest.TestCase):
         self.assertTrue(len(backup_recs) > 0)
 
     def test_no_backup_history_generates_warning(self):
-        """RULE-10: No backup history should generate warning."""
+        """RULE-10: A captured but empty backup history should generate warning."""
         report = {
             "nodes": [],
             "cluster_overview": {},
@@ -349,6 +359,7 @@ class TestRecommendationsEngine(unittest.TestCase):
             "pipelines": [],
             "replication_status": [],
             "backup_history": [],
+            "collector_coverage": {"backup_history": {"status": "captured_empty"}},
         }
         recs = generate_recommendations(report)
         backup_recs = [r for r in recs if r["category"] == "Backup"]
@@ -599,9 +610,20 @@ class TestBuildConfigHealth(unittest.TestCase):
         }]
         health = build_config_health(nodes)
         thp = next(c for c in health["os_checks"] if c["name"] == "Transparent Huge Pages")
-        self.assertEqual(thp["status"], "pass")
+        self.assertEqual(thp["status"], "unknown")
         self.assertNotIn("THP enabled", thp["detail"])
         self.assertIn("unknown", thp["detail"].lower())
+
+    def test_madvise_thp_passes_the_toolbox_criterion(self):
+        nodes = [{
+            "hostname": "leaf-1",
+            "os_checks": {"thp": {"status": "madvise", "active": "madvise", "active_defrag": "never"}},
+        }]
+        health = build_config_health(nodes)
+        thp = next(c for c in health["os_checks"] if c["name"] == "Transparent Huge Pages")
+        self.assertEqual(thp["status"], "pass")
+        self.assertIn("[never] or [madvise]", thp["detail"])
+        self.assertIn("system-requirements-and-recommendations", thp["doc_link"])
 
     def test_enabled_thp_status_still_fails(self):
         """Measured THP enabled must still fail config health."""
@@ -619,6 +641,181 @@ class TestBuildConfigHealth(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = parse_thp(tmp)
         self.assertEqual(result, {"status": "unknown"})
+
+    def _parse_thp_files(self, files: dict) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            thp_dir = os.path.join(tmp, "transparentHugepage")
+            os.makedirs(thp_dir)
+            for name, content in files.items():
+                with open(os.path.join(thp_dir, name), "w") as f:
+                    f.write(content)
+            return parse_thp(tmp)
+
+    def test_parse_thp_status_follows_the_toolbox_criterion(self):
+        cases = (
+            ({"enabled": "always madvise [never]\n", "defrag": "always defer defer+madvise madvise [never]\n"}, "disabled"),
+            ({"enabled": "always [madvise] never\n", "defrag": "always defer defer+madvise [madvise] never\n"}, "madvise"),
+            ({"enabled": "always madvise [never]\n", "defrag": "always defer [defer+madvise] madvise never\n"}, "enabled"),
+            ({"enabled": "[always] madvise never\n"}, "enabled"),
+            ({"enabled": "always madvise [never]\n"}, "unknown"),
+            ({}, "unknown"),
+        )
+        for files, expected in cases:
+            with self.subTest(files=files):
+                self.assertEqual(expected, self._parse_thp_files(files)["status"])
+
+    def test_uncollected_host_signals_are_unknown_not_healthy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            node = parse_node_directory(tmp, "leaf-1", "LEAF")
+        sys_info = node["metrics"]["sys_info"]
+        for key in ("cpu_memory_bandwidth", "disk_bandwidth", "partitions_start", "installed_permissions"):
+            self.assertIsNone(sys_info[key], key)
+        self.assertEqual("unknown", sys_info["cgroup_memory"])
+        self.assertEqual("unknown", node["os_checks"]["ssl_files_and_datadir_permissions"]["status"])
+
+    def test_permissions_collector_without_fail_tokens_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "installedPermissions"))
+            with open(os.path.join(tmp, "installedPermissions", "out"), "w") as f:
+                f.write("drwx------ memsql memsql /var/lib/memsql\n")
+            node = parse_node_directory(tmp, "leaf-1", "LEAF")
+        self.assertEqual("pass", node["metrics"]["sys_info"]["installed_permissions"])
+
+    def test_block_devices_without_crypt_markers_are_not_called_unencrypted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "lsblk"))
+            with open(os.path.join(tmp, "lsblk", "lsblk_stdout"), "w") as f:
+                f.write("NAME TYPE ROTA\nnvme0n1 disk 0\nnvme0n1p1 part 0\n")
+            self.assertIsNone(parse_encrypted_block_devices(tmp)["encrypted"])
+            with open(os.path.join(tmp, "lsblk", "lsblk_stdout"), "w") as f:
+                f.write("NAME TYPE\nnvme0n1 disk\nluks-data crypt\n")
+            self.assertTrue(parse_encrypted_block_devices(tmp)["encrypted"])
+
+    def test_cgroup_controller_without_markers_is_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "cgroupInfo"))
+            with open(os.path.join(tmp, "cgroupInfo", "out"), "w") as f:
+                f.write("0::/system.slice/memsql.service\n")
+            self.assertEqual("unknown", parse_cgroup_info(tmp)["memory_controller"])
+            with open(os.path.join(tmp, "cgroupInfo", "out"), "w") as f:
+                f.write("BOOT_IMAGE=/vmlinuz cgroup_disable=memory\n")
+            self.assertEqual("disabled", parse_cgroup_info(tmp)["memory_controller"])
+
+    def _parse_limits(self, text: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "memsqldProcessLimits"))
+            with open(os.path.join(tmp, "memsqldProcessLimits", "limits"), "w") as f:
+                f.write(text)
+            return parse_process_limits(tmp)
+
+    def test_process_limits_read_max_nice_priority(self):
+        header = "Limit                     Soft Limit           Hard Limit           Units\n"
+        limits = self._parse_limits(
+            header
+            + "Max open files            1024000              1024000              files\n"
+            + "Max nice priority         30                   0                    \n"
+        )
+        self.assertEqual((1024000, 1024000), (limits["open_files_soft"], limits["open_files_hard"]))
+        self.assertEqual((30, 0), (limits["nice_priority_soft"], limits["nice_priority_hard"]))
+
+        unlimited = self._parse_limits(header + "Max nice priority         unlimited            unlimited            \n")
+        self.assertEqual(("unlimited", "unlimited"), (unlimited["nice_priority_soft"], unlimited["nice_priority_hard"]))
+
+        absent = self._parse_limits(header + "Max open files            1024                 4096                 files\n")
+        self.assertNotIn("nice_priority_soft", absent)
+
+        indented = self._parse_limits("  " + header + "  Max nice priority         30                   30                   \n")
+        self.assertEqual((30, 30), (indented["nice_priority_soft"], indented["nice_priority_hard"]))
+
+    def _parse_sysctl(self, text: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "sysctl"))
+            with open(os.path.join(tmp, "sysctl", "sysctl_stdout"), "w") as f:
+                f.write(text)
+            return parse_sysctl_checks(tmp)
+
+    def _nofile_check(self, *limits):
+        nodes = [
+            {"hostname": f"leaf-{i}", "config": {"process_limits": pl}}
+            for i, pl in enumerate(limits, start=1)
+        ]
+        health = build_config_health(nodes)
+        return next(c for c in health["os_checks"] if c["name"] == "Open Files Limit (nofile)")
+
+    def test_nofile_is_unknown_without_the_process_limits_collector(self):
+        for limits in ({}, {"raw": "", "open_files_soft": 0, "open_files_hard": 0}):
+            with self.subTest(limits=limits):
+                check = self._nofile_check(limits)
+                self.assertEqual("unknown", check["status"])
+                self.assertEqual("unknown", check["severity"])
+                self.assertIn("unknown", check["detail"])
+
+    def test_nofile_judges_only_measured_nodes(self):
+        check = self._nofile_check({"open_files_soft": 1024000}, {})
+        self.assertEqual("pass", check["status"])
+        self.assertIn("measured", check["detail"])
+        self.assertIn("leaf-2", check["detail"])
+        low = self._nofile_check({"open_files_soft": 1024}, {})
+        self.assertEqual(("fail", "critical"), (low["status"], low["severity"]))
+        self.assertIn("leaf-1=1024", low["detail"])
+
+    def test_sched_rt_runtime_is_not_a_sysctl_check(self):
+        checks = self._parse_sysctl("kernel.sched_rt_runtime_us = 900000\nvm.swappiness = 1\n")
+        self.assertNotIn("kernel.sched_rt_runtime_us", checks)
+        self.assertIn("vm.swappiness", checks)
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "sysctl"))
+            with open(os.path.join(tmp, "sysctl", "sysctl_stdout"), "w") as f:
+                f.write("kernel.sched_rt_runtime_us = 900000\n")
+            node = parse_node_directory(tmp, "leaf-1", "LEAF")
+        self.assertNotIn("kernel.sched_rt_runtime_us", node["metrics"]["sys_info"])
+        names = [c["name"] for c in build_config_health([node])["os_checks"]]
+        self.assertFalse([n for n in names if "sched_rt_runtime" in n])
+
+    def test_overcommit_statuses_follow_the_documented_modes(self):
+        def statuses(text):
+            checks = self._parse_sysctl(text)
+            return tuple(
+                (checks.get(k) or {}).get("status")
+                for k in ("vm.overcommit_memory", "vm.overcommit_ratio")
+            )
+
+        self.assertEqual(("pass", "not_assessed"), statuses("vm.overcommit_memory = 0\nvm.overcommit_ratio = 50\n"))
+        self.assertEqual(("fail", "not_assessed"), statuses("vm.overcommit_memory = 1\nvm.overcommit_ratio = 50\n"))
+        self.assertEqual(("warn", "warn"), statuses("vm.overcommit_memory = 2\nvm.overcommit_ratio = 50\n"))
+        self.assertEqual(("warn", "pass"), statuses("vm.overcommit_memory = 2\nvm.overcommit_ratio = 99\n"))
+        self.assertEqual((None, "not_assessed"), statuses("vm.overcommit_ratio = 99\n"))
+
+    def test_min_free_kbytes_floor_is_one_percent_of_ram_capped_at_4_gb(self):
+        self.assertEqual(83886, min_free_kbytes_floor(8192))
+        self.assertEqual(4194304, min_free_kbytes_floor(524288))
+        for unknown in (None, 0, "", "bad"):
+            self.assertIsNone(min_free_kbytes_floor(unknown))
+
+    def test_sysctl_min_free_kbytes_is_not_judged_against_a_fixed_floor(self):
+        checks = self._parse_sysctl("vm.min_free_kbytes = 100000\n")
+        self.assertEqual("not_assessed", checks["vm.min_free_kbytes"]["status"])
+        assess_min_free_kbytes(checks, {"total_mb": 8192})
+        self.assertEqual("pass", checks["vm.min_free_kbytes"]["status"])
+        self.assertEqual(83886, checks["vm.min_free_kbytes"]["recommended_min"])
+        assess_min_free_kbytes(checks, {"total_mb": 524288})
+        self.assertEqual("fail", checks["vm.min_free_kbytes"]["status"])
+        assess_min_free_kbytes(checks, {})
+        self.assertEqual("not_assessed", checks["vm.min_free_kbytes"]["status"])
+        self.assertIsNone(checks["vm.min_free_kbytes"]["recommended_min"])
+
+    def test_config_health_skips_unassessed_sysctl_values(self):
+        checks = self._parse_sysctl("vm.min_free_kbytes = 100000\n")
+        health = build_config_health([{"hostname": "leaf-1", "os_checks": {"sysctl": checks}}])
+        names = {c["name"] for c in health["os_checks"]}
+        self.assertNotIn("sysctl vm.min_free_kbytes", names)
+
+    def test_parse_thp_keeps_compound_defrag_values(self):
+        result = self._parse_thp_files({
+            "enabled": "always madvise [never]\n",
+            "defrag": "always defer [defer+madvise] madvise never\n",
+        })
+        self.assertEqual("defer+madvise", result["active_defrag"])
 
 
 class TestParsingHelpers(unittest.TestCase):
@@ -962,12 +1159,133 @@ class TestDeploymentInference(unittest.TestCase):
         res = infer_deployment_method(nodes, {"total_nodes": 1})
         self.assertEqual(res.get("method"), "Helios Cloud Portal")
 
-    def test_linux_default_when_no_signals(self):
+    def test_unknown_when_no_signals(self):
         nodes = [
             {"hostname": "node-1", "metrics": {"ps": [{"cmd": "/usr/sbin/sshd"}]}, "config": {}},
         ]
         res = infer_deployment_method(nodes, {"total_nodes": 1})
-        self.assertIn(res.get("method"), ("Linux (sdb-deploy)", "Unknown"))
+        self.assertEqual({"method": "Unknown", "confidence": None, "signals": []}, res)
+
+    def _with_index(self, generated_by, nodes=None, kube_metadata=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "index.json"), "w") as fh:
+                json.dump({"generatedBy": generated_by, "hosts": {}}, fh)
+            if kube_metadata:
+                os.makedirs(os.path.join(tmp, "kube-metadata"))
+            nodes = nodes or [{"hostname": "node-1", "metrics": {}, "config": {}}]
+            return infer_deployment_method(nodes, {"total_nodes": 1}, report_root=tmp)
+
+    def test_sdb_report_collect_is_self_managed_evidence(self):
+        res = self._with_index("collect --host 10.0.0.1 --host 10.0.0.2")
+        self.assertEqual("Linux (sdb-deploy)", res["method"])
+        self.assertEqual("medium", res["confidence"])
+        self.assertEqual(["sdb-report:collect"], res["signals"])
+
+    def test_sdb_report_collect_kube_is_kubernetes_evidence(self):
+        res = self._with_index("collect-kube --namespace memsql")
+        self.assertEqual("Kubernetes Operator", res["method"])
+        self.assertEqual("high", res["confidence"])
+        self.assertIn("sdb-report:collect-kube", res["signals"])
+
+    def test_collect_local_alone_is_not_deployment_evidence(self):
+        res = self._with_index("collect-local --output-dir /tmp/x")
+        self.assertEqual("Unknown", res["method"])
+
+    def test_sdb_report_collect_outranks_docker_daemons(self):
+        for daemon in ("/usr/bin/dockerd -H fd://", "/usr/bin/containerd"):
+            with self.subTest(daemon=daemon):
+                nodes = [{"hostname": "node-1", "metrics": {"ps": [{"cmd": daemon}]}, "config": {}}]
+                res = self._with_index("collect --host node-1", nodes=nodes)
+                self.assertEqual("Linux (sdb-deploy)", res["method"])
+                self.assertEqual(["sdb-report:collect"], res["signals"])
+
+    def test_kubelet_in_ps_outranks_sdb_report_collect(self):
+        for daemon in ("/usr/bin/kubelet --config=/etc/k.yaml", "/usr/local/bin/kube-proxy"):
+            with self.subTest(daemon=daemon):
+                nodes = [{"hostname": "node-1", "metrics": {"ps": [{"cmd": daemon}]}, "config": {}}]
+                res = self._with_index("collect --host node-1", nodes=nodes)
+                self.assertEqual("Kubernetes Operator", res["method"])
+                self.assertEqual("high", res["confidence"])
+                self.assertEqual(["process:kubelet"], res["signals"])
+                self.assertEqual("not_assessed", memory_ceiling_assessment(res["method"])["status"])
+
+    def test_kubelet_and_docker_on_different_nodes_resolve_to_kubernetes(self):
+        nodes = [
+            {"hostname": "node-1", "metrics": {"ps": [{"cmd": "/usr/bin/dockerd"}]}, "config": {}},
+            {"hostname": "node-2", "metrics": {"ps": [{"cmd": "/usr/bin/kubelet"}]}, "config": {}},
+        ]
+        self.assertEqual("Kubernetes Operator", infer_deployment_method(nodes, {})["method"])
+        res = self._with_index("collect --host node-1", nodes=nodes)
+        self.assertEqual("Kubernetes Operator", res["method"])
+
+    def test_docker_without_collect_evidence_stays_docker(self):
+        nodes = [{"hostname": "node-1", "metrics": {"ps": [{"cmd": "/usr/bin/dockerd"}]}, "config": {}}]
+        for generated_by in ("collect-local --output-dir /tmp/x", ""):
+            with self.subTest(generated_by=generated_by):
+                res = self._with_index(generated_by, nodes=nodes)
+                self.assertEqual("Docker Dev Image", res["method"])
+                self.assertEqual(["process:docker"], res["signals"])
+
+    def test_kubernetes_and_helios_evidence_outrank_collect(self):
+        nodes = [{"hostname": "node-1", "metrics": {}, "config": {}}]
+        res = self._with_index("collect --host node-1", nodes=nodes, kube_metadata=True)
+        self.assertEqual("Kubernetes Operator", res["method"])
+        self.assertNotIn("sdb-report:collect", res["signals"])
+        helios = [{"hostname": "helios-leaf-1", "metrics": {}, "config": {}}]
+        res = self._with_index("collect --host helios-leaf-1", nodes=helios)
+        self.assertEqual("Helios Cloud Portal", res["method"])
+        self.assertNotIn("sdb-report:collect", res["signals"])
+
+    def test_subcommand_is_found_after_global_flags(self):
+        cases = {
+            "--yes collect --host 10.0.0.1": ("Linux (sdb-deploy)", "sdb-report:collect"),
+            "-v --yes collect-kube --namespace memsql": ("Kubernetes Operator", "sdb-report:collect-kube"),
+            "/usr/bin/sdb-report --yes collect --host 10.0.0.1": ("Linux (sdb-deploy)", "sdb-report:collect"),
+        }
+        for generated_by, (method, signal) in cases.items():
+            with self.subTest(generated_by=generated_by):
+                res = self._with_index(generated_by)
+                self.assertEqual(method, res["method"])
+                self.assertIn(signal, res["signals"])
+        for generated_by in ("--yes collect-local --output-dir /tmp/x",
+                             "collect-local --host collect", "--yes"):
+            with self.subTest(generated_by=generated_by):
+                self.assertEqual("Unknown", self._with_index(generated_by)["method"])
+
+    def test_preloaded_index_is_used_without_reading_index_json(self):
+        nodes = [{"hostname": "node-1", "metrics": {}, "config": {}}]
+        with patch("parsers.parse_json_file") as read:
+            res = infer_deployment_method(
+                nodes, {}, report_root="/nonexistent", index={"generatedBy": "collect --host node-1"}
+            )
+        read.assert_not_called()
+        self.assertEqual("Linux (sdb-deploy)", res["method"])
+
+    def test_parse_report_directory_reads_index_json_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "index.json"), "w") as fh:
+                json.dump({"generatedBy": "collect --host leaf-1", "hosts": {}}, fh)
+            os.makedirs(os.path.join(tmp, "leaf-1-LEAF"))
+            real = parsers_module.parse_json_file
+            with patch("parsers.parse_json_file", side_effect=real) as read:
+                parsed = parse_report_directory(tmp, "once")
+        index_reads = [c for c in read.call_args_list if c.args[1:2] == ("index.json",)]
+        self.assertEqual([], index_reads)
+        self.assertEqual("Linux (sdb-deploy)", parsed["deployment_method"])
+
+    def test_helios_hostname_with_kube_metadata_keeps_both_signals(self):
+        nodes = [{"hostname": "helios-prod-01", "metrics": {}, "config": {}}]
+        res = self._with_index("collect-kube --namespace x", nodes=nodes, kube_metadata=True)
+        self.assertEqual("Helios Cloud Portal", res["method"])
+        self.assertIn("hostname:helios", res["signals"])
+        self.assertIn("collector:kube-metadata", res["signals"])
+
+    def test_host_ram_is_memory_capacity_only_for_self_managed_linux(self):
+        self.assertTrue(host_ram_is_memory_capacity("Linux (sdb-deploy)"))
+        for method in ("Kubernetes Operator", "Helios Cloud Portal", "Docker Dev Image",
+                       "Unknown", "", None, "operator"):
+            with self.subTest(method=method):
+                self.assertFalse(host_ram_is_memory_capacity(method))
 
     def test_kubernetes_detected_from_kube_metadata_collector(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1107,7 +1425,10 @@ class TestDatabaseDiskUsageFallback(unittest.TestCase):
 
     def test_resolve_memory_utilization_prefers_stored(self):
         payload = {
-            "memory_utilization": {"per_node": {"host-1": {"os_used_pct": 42}}},
+            "memory_utilization": {
+                "per_node": {"host-1": {"os_used_pct": 42}},
+                "cluster_summary": {"engine_memory_source": None},
+            },
             "nodes": [{"hostname": "host-2"}],
         }
         resolved = resolve_memory_utilization(payload)
@@ -2199,6 +2520,63 @@ class TestExtractMemoryUtilizationTrend(unittest.TestCase):
         self.assertTrue(row["os_metrics_available"])
         self.assertTrue(result["cluster_summary"]["os_metrics_available"])
         self.assertFalse(result["cluster_summary"]["engine_metrics_available"])
+
+    def test_host_free_is_never_reported_as_engine_memory(self):
+        nodes = [{
+            "hostname": "node1",
+            "metrics": {"memory": {"total_mb": 16000, "used_mb": 15200, "used_pct": 95.0}},
+        }]
+        overview = {"nodes_detail": [{"ip_addr": "node1"}]}
+        result = extract_memory_utilization_trend(nodes, overview)
+        row = result["per_node"]["node1"]
+        self.assertIsNone(row["engine_used_mb"])
+        self.assertIsNone(row["engine_max_mb"])
+        self.assertIsNone(row["engine_used_pct"])
+        self.assertIsNone(row["engine_memory_source"])
+        self.assertEqual(row["os_total_mb"], 16000.0)
+        self.assertEqual(row["os_used_pct"], 95.0)
+        self.assertEqual(row["os_memory_source"], "free")
+        self.assertEqual(row["os_memory_scope"], "host")
+        summary = result["cluster_summary"]
+        self.assertEqual(summary["nodes_over_90pct"], 0)
+        self.assertIsNone(summary["total_engine_memory_mb"])
+        self.assertIsNone(summary["engine_memory_source"])
+
+    def test_table_memory_is_unknown_without_its_column(self):
+        nodes = [{"hostname": "node1", "free": {}}]
+        overview = {"nodes_detail": [{"ip_addr": "node1", "memory_used_mb": 4000, "max_memory_mb": 8000}]}
+        row = extract_memory_utilization_trend(nodes, overview)["per_node"]["node1"]
+        self.assertEqual(row["engine_used_pct"], 50.0)
+        self.assertEqual(row["engine_memory_source"], "MV_NODES")
+        self.assertIsNone(row["table_memory_mb"])
+        self.assertIsNone(row["non_table_memory_mb"])
+        self.assertIsNone(row["table_memory_source"])
+        self.assertIsNone(row["os_memory_source"])
+
+    def test_colocated_nodes_keep_engine_rows_and_count_host_ram_once(self):
+        free = {"total_mb": 16000, "used_mb": 8000, "used_pct": 50.0}
+        nodes = [
+            {"hostname": "host1", "role": "MA", "free": dict(free)},
+            {"hostname": "host1", "role": "LEAF", "free": dict(free)},
+        ]
+        overview = {"nodes_detail": [
+            {"ip_addr": "host1", "port": 3306, "memory_used_mb": 7600, "max_memory_mb": 8000},
+            {"ip_addr": "host1", "port": 3307, "memory_used_mb": 1200, "max_memory_mb": 6000},
+        ]}
+        result = extract_memory_utilization_trend(nodes, overview)
+        per_node = result["per_node"]
+        self.assertEqual(set(per_node), {"host1:3306", "host1:3307"})
+        self.assertEqual(per_node["host1:3306"]["engine_used_pct"], 95.0)
+        self.assertEqual(per_node["host1:3307"]["engine_used_pct"], 20.0)
+        for row in per_node.values():
+            self.assertEqual(row["host"], "host1")
+            self.assertEqual(row["os_total_mb"], 16000.0)
+        summary = result["cluster_summary"]
+        self.assertEqual(summary["total_os_memory_mb"], 16000.0)
+        self.assertEqual(summary["total_os_used_mb"], 8000.0)
+        self.assertEqual(summary["total_engine_memory_mb"], 14000.0)
+        self.assertEqual(summary["nodes_over_90pct"], 1)
+        self.assertEqual(summary["highest_utilization_node"], "host1:3306")
 
 
 class TestStreamingJsonRows(unittest.TestCase):

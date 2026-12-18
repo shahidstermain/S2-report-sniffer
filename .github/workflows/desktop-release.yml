@@ -36,8 +36,10 @@ jobs:
         include:
           - os: macos-15-intel
             target: mac-x64
+            arch: x86_64
           - os: macos-14
             target: mac-arm64
+            arch: arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     steps:
@@ -59,6 +61,7 @@ jobs:
         env:
           PYTHON_BIN: python
           S2RS_COMPONENTS_ONLY: "1"
+          S2RS_TARGET_ARCH: ${{ matrix.arch }}
         run: bash scripts/build-desktop.sh
       - name: Install locked desktop dependencies
         working-directory: desktop
@@ -73,6 +76,13 @@ jobs:
             mac-x64) npx --no-install electron-builder --mac dmg zip --x64 --publish never ;;
             mac-arm64) npx --no-install electron-builder --mac dmg zip --arm64 --publish never ;;
           esac
+      - name: Verify every Mach-O matches the target architecture
+        shell: bash
+        run: |
+          app="$(find desktop/dist -maxdepth 3 -name '*.app' -type d | head -n 1)"
+          test -n "$app"
+          python scripts/verify-macos-arch.py "$app" --arch "${{ matrix.arch }}" --codesign --quiet
+          codesign --verify --deep --strict "$app"
       - name: Preserve architecture update manifest
         shell: bash
         working-directory: desktop/dist

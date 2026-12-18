@@ -7,6 +7,10 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
+from finding_presentation import historical_advice_text, project_saved_findings
+from parsers import resolve_cluster_overview, resolve_memory_utilization
+from report_coverage import report_assessment_status, score_label
+
 # ---------------------------------------------------------------------------
 # Finding helpers (canonical finding types for RCA)
 # ---------------------------------------------------------------------------
@@ -960,9 +964,18 @@ def _compact_report_signals(
         if isinstance(e, dict) and e.get("category") in ("node_down", "failover")
     ][:5]
 
+    # Current reports store deployment_method; older inputs may supply deployment_type.
+    deployment_type = next((
+        value.strip()
+        for metadata in (payload, overview)
+        for value in (metadata.get("deployment_type"), metadata.get("deployment_method"))
+        if isinstance(value, str) and value.strip().lower() not in ("", "unknown")
+    ), "unknown")
+
     signals = {
         "cluster_name": overview.get("cluster_name", ""),
         "version": overview.get("version", ""),
+        "deployment_type": deployment_type,
         "log_errors": (log_summary.get("severity_counts", {}) or {}).get("ERROR", 0),
         "log_warnings": (log_summary.get("severity_counts", {}) or {}).get("WARN", 0),
         "detected_patterns": [
@@ -1053,7 +1066,7 @@ def build_investigation_bundle(
     finding_id: str | None = None,
 ) -> InvestigationBundle | None:
     """Assemble investigation context from report payload and triage metadata."""
-    payload = normalize_export_json_payload(payload)
+    payload = normalize_export_json_payload(project_saved_findings(payload))
     cluster = _find_cluster(payload, cluster_id)
     members = _member_recommendations(payload, cluster, finding_id)
 
@@ -1072,14 +1085,13 @@ def build_investigation_bundle(
         cluster = _synthetic_cluster_from_finding(members[0])
 
     version = (
-        payload.get("cluster_overview", {}).get("version")
+        (payload.get("cluster_overview") or {}).get("version")
         or payload.get("version")
         or ""
     )
     report_metadata = {
         "report_id": report_id,
         "version": version,
-        "deployment_type": payload.get("deployment_type", "unknown"),
     }
 
     findings: list[Finding] = []
@@ -1632,13 +1644,30 @@ def _build_glean_prompt(
     )
 
 
+def _with_resolved_memory(payload: dict[str, Any]) -> dict[str, Any]:
+    """Apply the API's read-time overview and memory resolution to an export copy.
+
+    Findings must be projected first: the projection reads the saved memory
+    values to tell which ones came from host `free`.
+    """
+    resolved = dict(payload)
+    if payload.get("cluster_overview"):
+        resolved["cluster_overview"] = resolve_cluster_overview(payload)
+    memory = resolve_memory_utilization(resolved)
+    if payload.get("memory_utilization") or memory.get("per_node"):
+        resolved["memory_utilization"] = memory
+    return resolved
+
+
 def build_glean_packet(payload: dict[str, Any], report_id: str = "") -> dict[str, str]:
     """
     Build a whole-report Markdown packet for handoff into Glean Chat.
 
     Returns ``{filename, markdown, prompt}``. No network calls; local-only.
     """
-    normalized = normalize_export_json_payload(payload or {})
+    normalized = _with_resolved_memory(
+        normalize_export_json_payload(project_saved_findings(payload or {}))
+    )
     clusters = resolve_incident_clusters(normalized)
     recs = [r for r in (normalized.get("recommendations") or []) if isinstance(r, dict)]
     top_findings = sorted(
@@ -1661,13 +1690,16 @@ def build_glean_packet(payload: dict[str, Any], report_id: str = "") -> dict[str
     ).strip() or "report"
     short_id = rid[:8] if len(rid) >= 8 else rid
     report_name = str(normalized.get("report_name") or overview.get("cluster_name") or rid)
-    health = normalized.get("health_score", overview.get("health_score", "?"))
+    status = report_assessment_status(normalized)
+    health = score_label(normalized.get("health_score", overview.get("health_score", "?")), status, missing="?")
     health_grade = (
         normalized.get("health_grade")
         or overview.get("health_grade")
         or "?"
     )
-    risk = normalized.get("cluster_risk_score", overview.get("cluster_risk_score", "?"))
+    risk = score_label(
+        normalized.get("cluster_risk_score", overview.get("cluster_risk_score", "?")), status, missing="?", limited=False
+    )
     node_count = overview.get("node_count") or overview.get("total_nodes") or len(
         normalized.get("nodes") or []
     )
@@ -1759,6 +1791,8 @@ def build_glean_packet(payload: dict[str, Any], report_id: str = "") -> dict[str
                 lines.append(f"- Doc: {source}")
         elif rec.get("doc_link"):
             lines.append(f"- Doc: {rec.get('doc_link')}")
+        if rec.get("historical_advice"):
+            lines.append(f"- Historical advice: {historical_advice_text(rec)}")
         lines.append("")
 
     lines += ["## Incident clusters", ""]
@@ -1968,7 +2002,9 @@ def build_ai_export_json(payload: dict[str, Any], report_id: str = "") -> dict[s
     active workload contention, log patterns, and system events. Suitable for
     Glean Chat, Claude, ChatGPT, or autonomous diagnostic subagents.
     """
-    normalized = normalize_export_json_payload(payload or {})
+    normalized = _with_resolved_memory(
+        normalize_export_json_payload(project_saved_findings(payload or {}))
+    )
     clusters = resolve_incident_clusters(normalized)
     recs = [r for r in (normalized.get("recommendations") or []) if isinstance(r, dict)]
 
@@ -2094,6 +2130,10 @@ def build_ai_export_json(payload: dict[str, Any], report_id: str = "") -> dict[s
                 "source": grounding.get("source") or r.get("doc_link") or "",
             } if (grounding or r.get("doc_link")) else None,
         })
+        if r.get("historical_advice"):
+            ai_findings[-1]["historical_advice"] = True
+        if r.get("historical_note"):
+            ai_findings[-1]["historical_note"] = r["historical_note"]
 
     detected_patterns = [
         p for p in (normalized.get("detected_log_patterns") or []) if isinstance(p, dict)
@@ -2103,9 +2143,10 @@ def build_ai_export_json(payload: dict[str, Any], report_id: str = "") -> dict[s
         e for e in (normalized.get("node_events") or []) if isinstance(e, dict)
     ][:MAX_NODE_EVENTS]
 
+    status = report_assessment_status(normalized)
     prompt = _build_glean_prompt(
         report_name,
-        health,
+        score_label(health, status, missing="?"),
         health_grade,
         len(clusters),
         len(top_findings),
@@ -2125,6 +2166,7 @@ def build_ai_export_json(payload: dict[str, Any], report_id: str = "") -> dict[s
             "finding_severity_index": health,
             "health_grade": health_grade,
             "cluster_risk_score": risk,
+            "assessment_status": status,
             "version": version,
             "uploaded_at": normalized.get("uploaded_at"),
             "parsed_at": normalized.get("parsed_at"),

@@ -97,6 +97,30 @@ def test_recover_interrupted_reports_finalizes_complete_payload():
     assert all(fields.get("status") != "error" for _, fields in store.updates)
 
 
+def test_recover_interrupted_reports_keeps_unknown_deployment_unknown():
+    store = FakeStore(
+        rows=[{"id": "unknown-deploy", "status": "processing"}],
+        payloads={
+            "unknown-deploy": {
+                "status": "ready",
+                "progress": {"stage": "complete", "pct": 100, "message": "done"},
+                "node_count": 1,
+                "deployment_method": "Unknown",
+                "deployment_confidence": None,
+                "deployment_signals": [],
+            }
+        },
+    )
+
+    asyncio.run(lifecycle.recover_interrupted_reports(store))
+
+    row = store.rows[0]
+    assert row["status"] == "ready"
+    assert row["deployment_method"] == "Unknown"
+    assert row["deployment_confidence"] is None
+    assert row["deployment_signals"] is None
+
+
 def test_recover_interrupted_reports_does_not_finalize_incomplete_payload():
     store = FakeStore(
         rows=[{"id": "partial", "status": "processing"}],

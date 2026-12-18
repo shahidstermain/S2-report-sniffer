@@ -1,6 +1,6 @@
 # Distribution and Local Installation
 
-> Current version: **v1.2.17** · [Latest release](https://github.com/shahidstermain/S2-report-sniffer/releases/latest) · [Release history](CHANGELOG.md)
+> Current version: **v1.2.19** · [Latest release](https://github.com/shahidstermain/S2-report-sniffer/releases/latest) · [Release history](CHANGELOG.md)
 
 This document explains how to package and share **S2 Report Sniffer** as a **locally-run** application (not intended for hosted deployment). It is written to help both:
 
@@ -386,3 +386,12 @@ On a machine with no internet access:
    - known issues
 4. Provide a rollback plan:
    - keep the previous installer available
+
+
+## Apple Silicon (arm64) native builds
+
+- `scripts/build-macos-arm64-dmg.sh` builds a native arm64 DMG. `scripts/build-desktop.sh` honors `S2RS_TARGET_ARCH` (`arm64` or `x86_64`); the target must equal the host and the Python interpreter, and Rosetta shells are rejected.
+- The backend is a PyInstaller onedir bundle (`Resources/backend/s2rs-backend` plus `_internal/`) with `target_arch` pinned in `backend/s2rs-backend.spec`.
+- `desktop/fix-permissions.js` (afterPack) fails the build if the backend architecture differs from the Electron app. `desktop/after-sign-verify.js` ad-hoc signs every backend Mach-O, then the app.
+- `scripts/verify-macos-arch.py APP --arch arm64 --codesign` fails on any non-arm64 or unsigned Mach-O. The CLI `--x64`/`--arm64` flag overrides the `mac.target.arch` default in `desktop/package.json`.
+- Running processes can be checked with `ps -o flags=` (P_TRANSLATED is `0x20000`) and `app.runningUnderARM64Translation`.

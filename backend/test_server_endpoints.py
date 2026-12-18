@@ -10,6 +10,7 @@ import json
 import tarfile
 import tempfile
 import uuid
+import zipfile
 from pathlib import Path
 from unittest.mock import patch, AsyncMock, MagicMock
 from fastapi.testclient import TestClient
@@ -43,6 +44,9 @@ TEST_DATA_DIR = tempfile.mkdtemp(prefix="s2rs_test_")
 
 with patch.dict('os.environ', {'MONGO_URL': 'mongodb://localhost:27017', 'S2RS_DATA_DIR': TEST_DATA_DIR}):
     from server import _parse_report_background, app, store
+
+from storage import LocalReportStore
+from test_report_parsing_regressions import write_max_memory_fixture, write_memory_fixture
 
 
 class TestRemovedRoutes(unittest.TestCase):
@@ -1002,11 +1006,7 @@ class TestLegacyHealthNormalization(unittest.TestCase):
         finally:
             asyncio.run(store.delete_report(rid))
 
-    def test_overview_parses_a_diagnostics_source_once(self):
-        import asyncio
-        from unittest.mock import patch
-        from server import store
-
+    def test_overview_caches_diagnostics_only_for_the_current_payload(self):
         rid = "a0000000-0000-0000-0000-000000000097"
         source = tempfile.TemporaryDirectory()
         self.addCleanup(source.cleanup)
@@ -1018,20 +1018,31 @@ class TestLegacyHealthNormalization(unittest.TestCase):
             "extended_diagnostics": {},
             "import_source_path": source.name,
         }
-        asyncio.run(store.create_report_stub(rid, "empty-diagnostics", 1, "directory"))
-        asyncio.run(store.write_report_payload(rid, payload))
-        try:
-            with patch("parsers.parse_report_directory", return_value={"extended_diagnostics": {}}) as parsed:
-                first = self.client.get(f"/api/reports/{rid}/overview")
-                second = self.client.get(f"/api/reports/{rid}/overview")
-            self.assertEqual(first.status_code, 200)
-            self.assertEqual(second.status_code, 200)
-            self.assertEqual(parsed.call_count, 1)
-            stored = asyncio.run(store.read_report_payload(rid))
-            self.assertEqual(stored["diagnostics_hydration"]["result"], "empty")
-            self.assertEqual(stored["diagnostics_hydration"]["source"], source.name)
-        finally:
-            asyncio.run(store.delete_report(rid))
+        test_store = LocalReportStore(Path(source.name) / "data")
+        asyncio.run(test_store.create_report_stub(rid, "empty-diagnostics", 1, "directory"))
+        populated = {"mv_events_timeline": {"total_count": 2}, "collector_availability": {"events": True}}
+        with patch("server.store", test_store):
+            for diagnostics in ({}, populated):
+                with self.subTest(diagnostics=diagnostics):
+                    asyncio.run(test_store.write_report_payload(rid, dict(payload)))
+                    path = test_store._report_payload_path(rid)
+                    original = path.read_bytes()
+                    with (
+                        patch("parsers.parse_report_directory", return_value={"extended_diagnostics": diagnostics}) as parsed,
+                        patch.object(test_store, "write_report_payload", wraps=test_store.write_report_payload) as write,
+                    ):
+                        for _ in range(2):
+                            response = self.client.get(f"/api/reports/{rid}/overview")
+                            self.assertEqual(response.status_code, 200)
+                            body = response.json()
+                            self.assertEqual(body["diagnostics_ready"], bool(diagnostics))
+                            if diagnostics:
+                                self.assertEqual(body["extended_diagnostics"]["mv_events_timeline"]["total_count"], 2)
+                                self.assertEqual(body["collector_availability"], {"events": True})
+                        parsed.assert_called_once()
+                        write.assert_not_called()
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(asyncio.run(test_store.read_report_payload(rid)), json.loads(original))
 
 
 class TestSecurityHardening(unittest.TestCase):
@@ -1197,6 +1208,559 @@ class TestQueryTracesApi(unittest.TestCase):
             self.assertIn("cpu_health", data)
             self.assertTrue(data["cpu_health"]["summary"]["has_current"])
             self.assertEqual(data["cpu_health"]["summary"]["current_avg_util_pct"], 12.0)
+
+
+class TestSavedFindingAdviceProjection(unittest.TestCase):
+    """Legacy TLS and audit advice is corrected on read and is not written back."""
+
+    def setUp(self):
+        self.client = TestClient(app, raise_server_exceptions=False)
+
+    def test_reads_and_exports_correct_legacy_advice_without_rewriting_the_file(self):
+        import asyncio
+        from server import store
+
+        rid = "c0000000-0000-0000-0000-0000000000a1"
+        tls = {
+            "id": 1,
+            "checker_id": "sdbHCReplicationTlsOnly",
+            "severity": "critical",
+            "category": "Security",
+            "title": "Replication TLS-only not enabled",
+            "description": "Intra-cluster replication should require SSL/TLS (node_replication_ssl_only=ON).",
+            "evidence": "node_replication_ssl_only=OFF",
+            "remediation": "SET GLOBAL node_replication_ssl_only=ON;",
+            "risk_score": 91,
+            "nodes": ["agg-1"],
+            "grounding": {
+                "basis": "toolbox-default",
+                "source": "https://docs.singlestore.com/db/v9.1/reference/singlestore-tools-reference/sdb-report-commands/check/",
+                "criterion": "node_replication_ssl_only should be ON.",
+            },
+            "triage": {
+                "impact": "outage-risk",
+                "effort": "low",
+                "blast_radius": "node",
+                "quick_win": False,
+                "priority": 1,
+                "recommended_action": "SET GLOBAL node_replication_ssl_only=ON;",
+            },
+        }
+        audit = {
+            "id": 2,
+            "checker_id": "sdbHCAuditlogRetentionPeriod",
+            "severity": "warning",
+            "category": "Security",
+            "title": "Audit log retention period is zero",
+            "description": "auditlog_retention_period=0 retains no audit history.",
+            "evidence": "auditlog_retention_period=0",
+            "remediation": "Set auditlog_retention_period to meet organizational retention policy.",
+            "risk_score": 55,
+            "nodes": ["agg-1"],
+            "grounding": {
+                "basis": "toolbox-default",
+                "source": "https://docs.singlestore.com/db/v9.1/reference/singlestore-tools-reference/sdb-report-commands/check/",
+                "criterion": "auditlog_retention_period should meet retention policy (not zero).",
+            },
+            "triage": {
+                "impact": "informational",
+                "effort": "medium",
+                "blast_radius": "node",
+                "quick_win": False,
+                "priority": 2,
+                "recommended_action": "Set auditlog_retention_period to meet organizational retention policy.",
+            },
+        }
+        payload = {
+            "report_name": "legacy-advice",
+            "status": "ready",
+            "health_score": 61,
+            "health_grade": "D",
+            "cluster_risk_score": 39,
+            "recommendations": [tls, audit],
+            "incident_clusters": [
+                {
+                    "cluster_id": "INC-001",
+                    "root_cause_checker_id": "sdbHCReplicationTlsOnly",
+                    "root_cause_title": "Replication TLS-only not enabled",
+                    "summary": "Intra-cluster replication should require SSL/TLS (node_replication_ssl_only=ON).",
+                    "member_ids": [1, 2],
+                    "max_risk_score": 91,
+                    "dominant_severity": "critical",
+                }
+            ],
+            "extended_diagnostics": {"mv_events_timeline": {"total_count": 1}},
+        }
+        asyncio.run(store.create_report_stub(rid, "legacy-advice", 1, "sparse"))
+        asyncio.run(store.write_report_payload(rid, payload))
+        stored_path = store._report_payload_path(rid)
+        before = stored_path.read_bytes()
+        try:
+            recommendations = self.client.get(f"/api/reports/{rid}/recommendations")
+            triage = self.client.get(f"/api/reports/{rid}/triage")
+            overview = self.client.get(f"/api/reports/{rid}/overview")
+            glean = self.client.get(f"/api/reports/{rid}/export/glean")
+            markdown = self.client.get(f"/api/reports/{rid}/export/markdown")
+            after = stored_path.read_bytes()
+        finally:
+            asyncio.run(store.delete_report(rid))
+
+        self.assertEqual(before, after)
+        self.assertEqual(200, recommendations.status_code)
+        self.assertEqual(200, triage.status_code)
+        self.assertEqual(200, overview.status_code)
+        self.assertEqual(200, glean.status_code)
+        self.assertEqual(200, markdown.status_code)
+
+        recs = recommendations.json()["recommendations"]
+        self.assertEqual(61, recommendations.json()["health_score"])
+        self.assertEqual("D", recommendations.json()["health_grade"])
+        self.assertEqual(39, recommendations.json()["cluster_risk_score"])
+        by_id = {row["id"]: row for row in recs}
+        self.assertEqual("critical", by_id[1]["severity"])
+        self.assertEqual("node_replication_ssl_only=OFF", by_id[1]["evidence"])
+        self.assertEqual(91, by_id[1]["risk_score"])
+        self.assertTrue(by_id[1]["historical_advice"])
+        self.assertIn("node startup", by_id[1]["description"])
+        self.assertNotIn("SET GLOBAL node_replication_ssl_only=ON;", by_id[1]["remediation"])
+        self.assertEqual("warning", by_id[2]["severity"])
+        self.assertEqual("auditlog_retention_period=0", by_id[2]["evidence"])
+        self.assertEqual(55, by_id[2]["risk_score"])
+        self.assertTrue(by_id[2]["historical_advice"])
+        self.assertIn("no time-based expiry", by_id[2]["description"])
+        self.assertIn("size cap", by_id[2]["description"])
+
+        triage_body = triage.json()
+        self.assertEqual(61, triage_body["health_score"])
+        self.assertEqual("D", triage_body["health_grade"])
+        act_now = triage_body["act_now"][0]
+        self.assertEqual(1, act_now["id"])
+        self.assertEqual(91, act_now["risk_score"])
+        self.assertIn("node startup", act_now["recommended_action"])
+        self.assertNotIn("SET GLOBAL node_replication_ssl_only=ON;", act_now["recommended_action"])
+        self.assertTrue(act_now["historical_advice"])
+        act_soon = triage_body["act_soon"][0]
+        self.assertEqual(2, act_soon["id"])
+        self.assertIn("no time-based expiry", act_soon["recommended_action"])
+        cluster = triage_body["incident_clusters"][0]
+        self.assertNotEqual("Replication TLS-only not enabled", cluster["root_cause_title"])
+        self.assertIn("node startup", cluster["summary"])
+
+        overview_body = overview.json()
+        self.assertEqual(61, overview_body["health_score"])
+        self.assertEqual("D", overview_body["health_grade"])
+        self.assertEqual(39, overview_body["cluster_risk_score"])
+        self.assertIn("no time-based expiry", overview_body["recommendations"][1]["description"])
+        self.assertIn("node startup", overview_body["incident_clusters"][0]["summary"])
+
+        packet = glean.json()
+        self.assertEqual("s2rs-incident-packet-c0000000.md", packet["filename"])
+        self.assertIn("node startup", packet["markdown"])
+        self.assertIn("no time-based expiry", packet["markdown"])
+        self.assertNotIn("SET GLOBAL node_replication_ssl_only=ON;", packet["markdown"])
+        self.assertNotIn("retains no audit history", packet["markdown"])
+        self.assertIn("61", packet["prompt"])
+        self.assertIn("no time-based expiry", markdown.text)
+        self.assertNotIn("SET GLOBAL node_replication_ssl_only=ON;", markdown.text)
+
+
+class TestMemoryProvenanceApi(unittest.TestCase):
+    """Engine memory comes only from MV_NODES; host `free` stays host-scoped."""
+
+    def setUp(self):
+        self.client = TestClient(app, raise_server_exceptions=False)
+
+    def _analyze(self, layout: str) -> tuple[dict, dict]:
+        from server import store
+
+        report_id = str(uuid.uuid4())
+        with tempfile.TemporaryDirectory() as temp_dir:
+            report = write_memory_fixture(Path(temp_dir) / "report", layout)
+
+            async def analyze():
+                await store.create_report_stub(report_id, layout, 1, "directory")
+                await _parse_report_background(
+                    report_id, str(report), 1, anonymize=False, report_name=layout,
+                )
+
+            try:
+                asyncio.run(analyze())
+                overview = self.client.get(f"/api/reports/{report_id}/overview")
+                nodes = self.client.get(f"/api/reports/{report_id}/nodes")
+            finally:
+                asyncio.run(store.delete_report(report_id))
+        self.assertEqual(200, overview.status_code, overview.text)
+        self.assertEqual(200, nodes.status_code, nodes.text)
+        return overview.json(), nodes.json()
+
+    def test_os_only_report_reaches_the_api_without_engine_memory(self):
+        overview, nodes = self._analyze("os_only")
+        co = overview["cluster_overview"]
+        self.assertIsNone(co["memory_source"])
+        self.assertIsNone(co["total_memory_mb"])
+        self.assertIsNone(co["used_memory_mb"])
+        self.assertIsNone(co.get("memory_used_pct"))
+        for detail in nodes["cluster_overview"]["nodes_detail"]:
+            self.assertIsNone(detail["max_memory_mb"])
+            self.assertIsNone(detail["memory_used_mb"])
+        row = overview["memory_utilization"]["per_node"]["host-a"]
+        self.assertIsNone(row["engine_used_pct"])
+        self.assertEqual(95.0, row["os_used_pct"])
+        self.assertEqual("free", row["os_memory_source"])
+        self.assertEqual("host", row["os_memory_scope"])
+        emitted = {r["checker_id"] for r in overview["recommendations"]}
+        self.assertNotIn("memoryUtilizationCritical", emitted)
+        self.assertNotIn("usedClusterCapacity", emitted)
+
+    def test_engine_only_report_reaches_the_api_with_mv_nodes_memory(self):
+        overview, nodes = self._analyze("engine_only")
+        self.assertEqual("MV_NODES", overview["cluster_overview"]["memory_source"])
+        self.assertEqual(14000, overview["cluster_overview"]["total_memory_mb"])
+        details = nodes["cluster_overview"]["nodes_detail"]
+        self.assertEqual({8000, 6000}, {d["max_memory_mb"] for d in details})
+        row = overview["memory_utilization"]["per_node"]["host1"]
+        self.assertEqual(95.0, row["engine_used_pct"])
+        self.assertEqual("MV_NODES", row["engine_memory_source"])
+        self.assertIsNone(row["os_memory_source"])
+
+    def test_colocated_report_reaches_the_api_with_host_ram_counted_once(self):
+        overview, _nodes = self._analyze("colocated")
+        mu = overview["memory_utilization"]
+        self.assertEqual({"host1:3306", "host1:3307"}, set(mu["per_node"]))
+        self.assertEqual(16000.0, mu["cluster_summary"]["total_os_memory_mb"])
+        self.assertEqual(14000.0, mu["cluster_summary"]["total_engine_memory_mb"])
+
+    def test_legacy_node_directory_report_hides_host_ram_engine_values_on_read(self):
+        from server import store
+
+        rid = "c0000000-0000-0000-0000-0000000000b2"
+        host_free = {"total_mb": 16000, "used_mb": 15200, "used_pct": 95.0}
+        finding = {
+            "id": 1,
+            "checker_id": "memoryUtilizationCritical",
+            "severity": "critical",
+            "title": "Critical memory pressure heuristic (1 node >90% of maximum_memory)",
+            "evidence": "Nodes: host-a: 95.0%",
+            "risk_score": 88,
+            "nodes": ["host-a"],
+        }
+        capacity = {
+            "id": 2,
+            "checker_id": "usedClusterCapacity",
+            "severity": "critical",
+            "title": "Licensed memory capacity utilization at 95.0% of allocated",
+            "evidence": "used=14.8 GB total_allocated=15.6 GB (95.0%)",
+            "risk_score": 80,
+            "nodes": [],
+        }
+        payload = {
+            "report_name": "legacy-minimal",
+            "status": "ready",
+            "health_score": 72,
+            "health_grade": "C",
+            "cluster_risk_score": 28,
+            "recommendations": [finding, capacity],
+            "nodes": [{"hostname": "host-a", "role": "MA", "metrics": {"memory": host_free}, "free": host_free}],
+            "cluster_overview": {
+                "topology_source": "node_directories",
+                "total_nodes": 1, "aggregators": 1, "leaves": 0,
+                "total_memory_mb": 16000, "used_memory_mb": 15200, "memory_used_pct": 95.0,
+                "nodes_detail": [{
+                    "id": "", "ip_addr": "host-a", "type": "MA",
+                    "max_memory_mb": 16000, "memory_used_mb": 15200, "table_memory_used_mb": 0,
+                }],
+            },
+            "memory_utilization": {
+                "per_node": {"host-a": {
+                    "engine_used_mb": 15200.0, "engine_max_mb": 16000.0, "engine_used_pct": 95.0,
+                    "os_total_mb": 16000.0, "os_used_mb": 15200.0, "os_used_pct": 95.0,
+                    "status": "critical",
+                }},
+                "cluster_summary": {"avg_engine_used_pct": 95.0, "nodes_over_90pct": 1, "nodes_over_80pct": 1},
+            },
+            "extended_diagnostics": {"mv_events_timeline": {"total_count": 1}},
+        }
+        asyncio.run(store.create_report_stub(rid, "legacy-minimal", 1, "directory"))
+        asyncio.run(store.write_report_payload(rid, payload))
+        stored_path = store._report_payload_path(rid)
+        before = stored_path.read_bytes()
+        try:
+            overview = self.client.get(f"/api/reports/{rid}/overview")
+            nodes = self.client.get(f"/api/reports/{rid}/nodes")
+            glean = self.client.get(f"/api/reports/{rid}/export/glean")
+            exported = self.client.get(f"/api/reports/{rid}/export/json")
+            after = stored_path.read_bytes()
+        finally:
+            asyncio.run(store.delete_report(rid))
+
+        self.assertEqual(before, after)
+        body = overview.json()
+        co = body["cluster_overview"]
+        self.assertIsNone(co["total_memory_mb"])
+        self.assertIsNone(co["used_memory_mb"])
+        self.assertIsNone(co.get("memory_used_pct"))
+        self.assertIsNone(co["nodes_detail"][0]["max_memory_mb"])
+        self.assertIsNone(nodes.json()["cluster_overview"]["nodes_detail"][0]["memory_used_mb"])
+        row = body["memory_utilization"]["per_node"]["host-a"]
+        self.assertIsNone(row["engine_used_pct"])
+        self.assertEqual(95.0, row["os_used_pct"])
+        self.assertEqual(0, body["memory_utilization"]["cluster_summary"]["nodes_over_90pct"])
+        self.assertEqual(72, body["health_score"])
+        self.assertEqual("C", body["health_grade"])
+        self.assertEqual(28, body["cluster_risk_score"])
+        recs = {r["checker_id"]: r for r in body["recommendations"]}
+        self.assertEqual({"memoryUtilizationCritical", "usedClusterCapacity"}, set(recs))
+        for checker_id, stored in (("memoryUtilizationCritical", finding), ("usedClusterCapacity", capacity)):
+            rec = recs[checker_id]
+            self.assertTrue(rec["historical_advice"])
+            self.assertIn("host memory", rec["historical_note"])
+            for key in ("id", "severity", "evidence", "risk_score"):
+                self.assertEqual(stored[key], rec[key])
+
+        self.assertEqual(200, glean.status_code, glean.text)
+        markdown = glean.json()["markdown"]
+        self.assertNotIn("Memory vs maximum_memory", markdown)
+        self.assertIn("host memory", markdown)
+        self.assertEqual(200, exported.status_code, exported.text)
+        vitals = exported.json()["capacity_and_vitals"]["memory_utilization"]
+        self.assertIsNone(vitals["per_node"]["host-a"]["engine_used_pct"])
+        self.assertIsNone(vitals["cluster_summary"]["avg_engine_used_pct"])
+        top = {f["checker_id"]: f for f in exported.json()["top_findings"]}
+        self.assertTrue(top["memoryUtilizationCritical"]["historical_advice"])
+        self.assertIn("host memory", top["memoryUtilizationCritical"]["historical_note"])
+
+    def test_legacy_mv_nodes_report_recomputes_unmatched_host_ram_rows_on_read(self):
+        from server import store
+
+        rid = "c0000000-0000-0000-0000-0000000000b3"
+        host2_free = {"total_mb": 16000, "used_mb": 15200, "used_pct": 95.0}
+        finding = {
+            "id": 1,
+            "checker_id": "memoryUtilizationCritical",
+            "severity": "critical",
+            "title": "Critical memory pressure heuristic (1 node >90% of maximum_memory)",
+            "evidence": "Nodes: host2: 95.0%",
+            "risk_score": 88,
+            "nodes": ["host2"],
+        }
+        payload = {
+            "report_name": "legacy-mv-nodes",
+            "status": "ready",
+            "health_score": 70,
+            "health_grade": "C",
+            "cluster_risk_score": 30,
+            "recommendations": [finding],
+            "nodes": [
+                {"hostname": "host1", "role": "MA",
+                 "metrics": {"memory": {"total_mb": 16000, "used_mb": 8000}},
+                 "free": {"total_mb": 16000, "used_mb": 8000}},
+                {"hostname": "host2", "role": "LEAF", "metrics": {"memory": host2_free}, "free": host2_free},
+            ],
+            "cluster_overview": {
+                "topology_source": "mv_nodes",
+                "total_nodes": 1, "aggregators": 1, "leaves": 0,
+                "total_memory_mb": 8000, "used_memory_mb": 4000, "memory_used_pct": 50.0,
+                "nodes_detail": [{
+                    "id": "1", "ip_addr": "host1", "port": 3306, "type": "MA",
+                    "max_memory_mb": 8000, "memory_used_mb": 4000, "table_memory_used_mb": 1000,
+                }],
+            },
+            "memory_utilization": {
+                "per_node": {
+                    "host1": {"engine_used_mb": 4000.0, "engine_max_mb": 8000.0, "engine_used_pct": 50.0,
+                              "os_total_mb": 16000.0, "os_used_mb": 8000.0, "os_used_pct": 50.0},
+                    "host2": {"engine_used_mb": 15200.0, "engine_max_mb": 16000.0, "engine_used_pct": 95.0,
+                              "os_total_mb": 16000.0, "os_used_mb": 15200.0, "os_used_pct": 95.0},
+                },
+                "cluster_summary": {"avg_engine_used_pct": 80.8, "nodes_over_90pct": 1, "nodes_over_80pct": 1,
+                                    "highest_utilization_node": "host2", "highest_utilization_pct": 95.0},
+            },
+            "extended_diagnostics": {"mv_events_timeline": {"total_count": 1}},
+        }
+        asyncio.run(store.create_report_stub(rid, "legacy-mv-nodes", 1, "directory"))
+        asyncio.run(store.write_report_payload(rid, payload))
+        stored_path = store._report_payload_path(rid)
+        before = stored_path.read_bytes()
+        try:
+            overview = self.client.get(f"/api/reports/{rid}/overview")
+            after = stored_path.read_bytes()
+        finally:
+            asyncio.run(store.delete_report(rid))
+
+        self.assertEqual(before, after)
+        body = overview.json()
+        per_node = body["memory_utilization"]["per_node"]
+        self.assertEqual(50.0, per_node["host1"]["engine_used_pct"])
+        self.assertEqual("MV_NODES", per_node["host1"]["engine_memory_source"])
+        self.assertIsNone(per_node["host2"]["engine_used_pct"])
+        self.assertIsNone(per_node["host2"]["engine_memory_source"])
+        self.assertEqual(95.0, per_node["host2"]["os_used_pct"])
+        self.assertEqual(0, body["memory_utilization"]["cluster_summary"]["nodes_over_90pct"])
+        rec = body["recommendations"][0]
+        self.assertTrue(rec["historical_advice"])
+        self.assertEqual(88, rec["risk_score"])
+        self.assertEqual("Nodes: host2: 95.0%", rec["evidence"])
+        self.assertEqual((70, "C", 30), (body["health_score"], body["health_grade"], body["cluster_risk_score"]))
+
+
+class TestArchiveDeploymentInference(unittest.TestCase):
+    """The worker keeps the parser's deployment fields; the scratch tree is gone by then."""
+
+    def _upload_and_analyze(self, deployment: str, anonymize: bool) -> dict:
+        import server as srv
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            report = write_max_memory_fixture(root / "src" / "report", deployment=deployment)
+            archive = root / "report.zip"
+            with zipfile.ZipFile(archive, "w") as zf:
+                for path in sorted(report.rglob("*")):
+                    if path.is_file():
+                        zf.write(path, path.relative_to(report.parent))
+            upload_dir = root / "uploads"
+            upload_dir.mkdir()
+            store = LocalReportStore(root / "data")
+            with patch.object(srv, "store", store), patch.object(srv, "UPLOAD_DIR", upload_dir):
+                srv._upload_counts.clear()
+                client = TestClient(srv.app, raise_server_exceptions=False)
+                response = client.post(
+                    f"/api/reports/upload?anonymize={str(anonymize).lower()}",
+                    files={"file": ("report.zip", archive.read_bytes(), "application/zip")},
+                )
+                self.assertEqual(200, response.status_code, response.text)
+                report_id = response.json()["id"]
+
+                async def run_job():
+                    claimed = await store.claim_analysis_job("test-worker", lease_seconds=60)
+                    self.assertEqual(report_id, claimed["report_id"])
+                    self.assertTrue(await srv._run_analysis_job(report_id, claimed["request"]))
+                    payload = await store.read_report_payload(report_id)
+                    fields = await store.get_report_fields(
+                        report_id,
+                        fields=["deployment_method", "deployment_confidence", "deployment_signals"],
+                    )
+                    return payload, fields
+
+                payload, fields = asyncio.run(run_job())
+                overview = client.get(f"/api/reports/{report_id}/overview")
+                status = client.get(f"/api/reports/{report_id}/status")
+                self.assertEqual(200, overview.status_code, overview.text)
+                self.assertEqual(200, status.status_code, status.text)
+                asyncio.run(store.delete_report(report_id))
+        return {"payload": payload, "fields": fields,
+                "overview": overview.json(), "status": status.json()}
+
+    def test_archive_upload_saves_the_deployment_that_scoring_used(self):
+        for anonymize in (True, False):
+            with self.subTest(anonymize=anonymize):
+                result = self._upload_and_analyze("kubernetes", anonymize)
+                payload, fields = result["payload"], result["fields"]
+                self.assertEqual("Kubernetes Operator", payload["deployment_method"])
+                self.assertIn("collector:kube-metadata", payload["deployment_signals"])
+                self.assertEqual("Kubernetes Operator", fields["deployment_method"])
+                self.assertIn("collector:kube-metadata", str(fields["deployment_signals"]))
+                emitted = {r["checker_id"] for r in payload["recommendations"]}
+                self.assertNotIn("maxMemorySettings", emitted)
+
+    def test_archive_upload_without_evidence_saves_unknown_not_linux(self):
+        result = self._upload_and_analyze("none", anonymize=True)
+        payload, fields = result["payload"], result["fields"]
+        self.assertEqual("Unknown", payload["deployment_method"])
+        self.assertEqual(
+            {"deployment_method": "Unknown", "deployment_confidence": None, "deployment_signals": None},
+            {k: fields[k] for k in ("deployment_method", "deployment_confidence", "deployment_signals")},
+        )
+        for body in (result["overview"], result["status"]):
+            self.assertEqual("Unknown", body["deployment_method"])
+            self.assertIsNone(body["deployment_confidence"])
+        self.assertEqual("not_assessed", result["overview"]["memory_ceiling_assessment"]["status"])
+        emitted = {r["checker_id"] for r in payload["recommendations"]}
+        self.assertNotIn("maxMemorySettings", emitted)
+        self.assertIn("consistentMaxMemory", emitted)
+
+    def test_archive_upload_of_helios_report_is_not_compared_to_host_ram(self):
+        result = self._upload_and_analyze("helios_kube", anonymize=True)
+        self.assertEqual("Helios Cloud Portal", result["fields"]["deployment_method"])
+        self.assertEqual("Helios Cloud Portal", result["overview"]["deployment_method"])
+        self.assertEqual("not_assessed", result["overview"]["memory_ceiling_assessment"]["status"])
+        self.assertEqual("not_assessed", result["overview"]["swap_assessment"]["status"])
+        self.assertEqual("not_assessed", result["payload"]["swap_assessment"]["status"])
+        emitted = {r["checker_id"] for r in result["payload"]["recommendations"]}
+        self.assertNotIn("maxMemorySettings", emitted)
+        self.assertNotIn("swapEnabled", emitted)
+
+    def test_archive_upload_of_self_managed_report_keeps_the_ceiling_check(self):
+        result = self._upload_and_analyze("self_managed", anonymize=True)
+        self.assertEqual("Linux (sdb-deploy)", result["fields"]["deployment_method"])
+        self.assertEqual("assessed", result["overview"]["memory_ceiling_assessment"]["status"])
+        self.assertEqual("assessed", result["overview"]["swap_assessment"]["status"])
+        emitted = {r["checker_id"] for r in result["payload"]["recommendations"]}
+        self.assertIn("maxMemorySettings", emitted)
+
+
+ALLOC_SYSINFO = {"MV_SYSINFO_MEM": {"rows": [
+    {"STATUS_NAME": "Alloc_query_execution", "Value": 3 * 1024 * 1024},
+    {"STATUS_NAME": "Alloc_table_memory", "Value": 1024 * 1024},
+]}}
+
+
+class TestAllocMemoryQueries(unittest.TestCase):
+    """Allocator metrics computed by the parser must reach /queries."""
+
+    def setUp(self):
+        self.client = TestClient(app, raise_server_exceptions=False)
+
+    def test_fresh_analysis_persists_alloc_memory_for_queries(self):
+        from server import store
+
+        report_id = str(uuid.uuid4())
+        with tempfile.TemporaryDirectory() as temp_dir:
+            report = Path(temp_dir) / "report"
+            node = report / "host1-MA"
+            node.mkdir(parents=True)
+            (node / "informationSchemaMvSysinfo.json").write_text(json.dumps(ALLOC_SYSINFO))
+
+            async def analyze():
+                await store.create_report_stub(report_id, "alloc", 1, "directory")
+                await _parse_report_background(report_id, str(report), 1, anonymize=False, report_name="alloc")
+                return await store.read_report_payload(report_id)
+
+            try:
+                payload = asyncio.run(analyze())
+                body = self.client.get(f"/api/reports/{report_id}/queries").json()
+            finally:
+                asyncio.run(store.delete_report(report_id))
+        self.assertEqual(["host1"], [row["hostname"] for row in payload["alloc_memory"]["per_node"]])
+        self.assertEqual(payload["alloc_memory"], body["alloc_memory"])
+        self.assertEqual(4 * 1024 * 1024, body["alloc_memory"]["per_node"][0]["total_bytes"])
+
+    def _queries_for_saved(self, payload: dict) -> dict:
+        from server import store
+
+        report_id = str(uuid.uuid4())
+        asyncio.run(store.create_report_stub(report_id, "legacy-alloc", 1, "zip"))
+        asyncio.run(store.write_report_payload(report_id, payload))
+        try:
+            response = self.client.get(f"/api/reports/{report_id}/queries")
+            stored = Path(store._report_payload_path(report_id)).read_bytes()
+        finally:
+            asyncio.run(store.delete_report(report_id))
+        self.assertEqual(200, response.status_code, response.text)
+        return {"body": response.json(), "stored": stored}
+
+    def test_legacy_report_derives_alloc_memory_from_saved_nodes(self):
+        payload = {"status": "ready", "nodes": [{"hostname": "leaf-1", "role": "LEAF", "metrics": {
+            "alloc_memory": [{"metric": "Alloc_query_execution", "value": 2048, "raw_value": "2048"}],
+        }}]}
+        result = self._queries_for_saved(payload)
+        alloc = result["body"]["alloc_memory"]
+        self.assertEqual(["leaf-1"], [row["hostname"] for row in alloc["per_node"]])
+        self.assertEqual(2048, alloc["per_node"][0]["total_bytes"])
+        self.assertNotIn(b"alloc_memory\": {\"per_node", result["stored"])
+
+    def test_report_without_allocator_samples_returns_empty_alloc_memory(self):
+        payload = {"status": "ready", "nodes": [{"hostname": "leaf-1", "metrics": {}}]}
+        self.assertEqual({}, self._queries_for_saved(payload)["body"]["alloc_memory"])
 
 
 if __name__ == "__main__":

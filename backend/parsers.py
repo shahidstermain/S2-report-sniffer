@@ -30,6 +30,18 @@ from archive_security import (
     validate_member_size,
     validate_zip_info,
 )
+from grounding import SDBCHECK as SDB_REPORT_CHECK_URL
+from grounding import SYSREQ as SYSTEM_REQUIREMENTS_URL
+from report_coverage import (
+    ABSENT,
+    AVAILABLE,
+    CAPTURED_EMPTY,
+    UNREADABLE,
+    UNSUPPORTED,
+    best_status,
+    build_collector_coverage,
+    collector_status,
+)
 from storage_retention import max_timeline_rows
 
 logger = logging.getLogger(__name__)
@@ -38,6 +50,8 @@ logger = logging.getLogger(__name__)
 MAX_RAW_LOGS = 50000
 MAX_EXTRACTED_BYTES = 50 * 1024 * 1024 * 1024  # Cap log accumulation during parsing
 MAX_JSON_FILE_BYTES_DEFAULT = 25 * 1024 * 1024
+# Single files analyzed without a Cluster Report root (uploaded directly or gzip-compressed).
+SPARSE_INPUT_SUFFIXES = frozenset({".log", ".txt", ".json", ".tsv", ".cnf", ".conf"})
 MAX_JSON_FILE_BYTES_BY_NAME = {
     "informationSchemaMvEvents.json": 25 * 1024 * 1024,
     "informationSchemaMvQueries.json": 25 * 1024 * 1024,
@@ -632,6 +646,29 @@ def _extract_rows_from_json_data(data) -> list:
     return []
 
 
+def _json_has_rows_list(data) -> bool:
+    """True when decoded collector JSON carries a ``rows`` list where row extraction looks."""
+    if isinstance(data, list):
+        return any(
+            isinstance(item, dict) and (
+                isinstance(item.get("rows"), list)
+                or any(isinstance(v, dict) and isinstance(v.get("rows"), list) for v in item.values())
+            )
+            for item in data
+        )
+    if isinstance(data, dict):
+        if isinstance(data.get("rows"), list):
+            return True
+        for val in data.values():
+            if not isinstance(val, dict):
+                continue
+            if isinstance(val.get("rows"), list):
+                return True
+            if any(isinstance(sub, dict) and isinstance(sub.get("rows"), list) for sub in val.values()):
+                return True
+    return False
+
+
 def _as_row_list(value) -> list:
     """Coerce persisted table payloads to a list (handles legacy ``{rows: [...]}`` wrappers)."""
     if not value:
@@ -855,12 +892,12 @@ def _extract_tar_members(tf: tarfile.TarFile, extract_dir: str, extracted_bytes:
                 dst.write(chunk)
 
 
-def _extract_gzip_payload(archive_path: str, extract_dir: str, extracted_bytes: dict) -> None:
+def _extract_gzip_payload(archive_path: str, extract_dir: str, extracted_bytes: dict) -> str | None:
     """Gunzip one payload without double-counting an intermediate tar.
 
     The expanded stream is bounded while it is written. If it is a tar, only
     the retained members are charged to the shared extraction budget; otherwise
-    the retained plain file is charged once.
+    the retained plain file is charged once and its path is returned.
     """
     output_name = os.path.basename(archive_path)[:-3] or "archive"
     output_path = os.path.join(extract_dir, output_name)
@@ -896,6 +933,7 @@ def _extract_gzip_payload(archive_path: str, extract_dir: str, extracted_bytes: 
                 os.unlink(output_path)
             except FileNotFoundError:
                 pass
+    return output_path if keep_plain_output else None
 
 
 def _extract_tar_gz_payload(
@@ -1011,7 +1049,11 @@ def parse_report_archive_streaming(archive_path: str, progress_callback=None, pe
             with tarfile.open(archive_path, 'r:') as tf:
                 _extract_tar_members(tf, extract_dir, extracted_bytes)
         elif detected_format == "gz":
-            _extract_gzip_payload(archive_path, extract_dir, extracted_bytes)
+            plain_file = _extract_gzip_payload(archive_path, extract_dir, extracted_bytes)
+            if plain_file:
+                result = parse_single_compressed_file(plain_file, os.path.basename(archive_path), log_spool)
+                result["detected_format"] = detected_format
+                return result
         else:
             raise ValueError(f"Unsupported archive format: {os.path.basename(archive_path)}")
 
@@ -1094,26 +1136,7 @@ def parse_sparse_report_file(file_path: str, report_name: str | None = None, log
     if path.stat().st_size > MAX_JSON_FILE_BYTES_DEFAULT:
         raise ValueError("Sparse report input exceeds the 25 MB safety limit")
 
-    result = {
-        "report_name": report_name or path.name,
-        "parsed_at": datetime.now(timezone.utc).isoformat(),
-        "input_mode": "sparse",
-        "detected_format": "sparse",
-        "nodes": [],
-        "cluster_overview": {},
-        "databases": [],
-        "storage": [],
-        "queries": [],
-        "events": [],
-        "pipelines": [],
-        "logs": [],
-        "log_summary": {},
-        "recommendations": [],
-        "incident_clusters": [],
-        "config_health": {},
-        "raw_node_count": 0,
-        "parse_warnings": ["Partial input: unavailable dashboard sections are disabled."],
-    }
+    result = _sparse_result(report_name or path.name)
     suffix = path.suffix.lower()
     if suffix in {".log", ".txt"}:
         flexible = re.compile(
@@ -1143,7 +1166,7 @@ def parse_sparse_report_file(file_path: str, report_name: str | None = None, log
                 }
                 logs.append(entry)
                 if spool is not None and spooled < timeline_limit:
-                    spool.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    spool.write(_encode_spool_entry(entry) + "\n")
                     spooled += 1
         logs = list(logs)
         result["logs"] = logs
@@ -1179,9 +1202,72 @@ def parse_sparse_report_file(file_path: str, report_name: str | None = None, log
             result["cluster_overview"]["version"] = version
 
     result["log_count"] = len(result["logs"])
+    # A single file carries no node directories, so every cluster collector is absent.
+    coverage = build_collector_coverage([])
+    if suffix in {".log", ".txt"}:
+        if result["logs"]:
+            coverage["tracelogs"]["status"] = AVAILABLE
+        else:
+            coverage["tracelogs"]["status"] = CAPTURED_EMPTY if path.stat().st_size == 0 else UNREADABLE
+    result["collector_coverage"] = coverage
     result["recommendations"], result["incident_clusters"] = generate_recommendations_with_clusters(result)
-    from product_features import build_capabilities
-    result["capabilities"] = build_capabilities(result)
+    result["capabilities"] = _sparse_capabilities(result)
+    return result
+
+
+def _sparse_result(report_name: str) -> dict:
+    return {
+        "report_name": report_name,
+        "parsed_at": datetime.now(timezone.utc).isoformat(),
+        "input_mode": "sparse",
+        "detected_format": "sparse",
+        "nodes": [],
+        "cluster_overview": {},
+        "databases": [],
+        "storage": [],
+        "queries": [],
+        "events": [],
+        "pipelines": [],
+        "logs": [],
+        "log_summary": {},
+        "recommendations": [],
+        "incident_clusters": [],
+        "config_health": {},
+        "raw_node_count": 0,
+        "parse_warnings": ["Partial input: unavailable dashboard sections are disabled."],
+    }
+
+
+def _sparse_capabilities(result: dict) -> dict:
+    from product_features import build_capabilities  # product_features imports superchecker, which imports parsers
+
+    return build_capabilities(result)
+
+
+def _bundle_capabilities(result: dict) -> dict | None:
+    from product_features import build_bundle_capabilities  # product_features imports superchecker, which imports parsers
+
+    return build_bundle_capabilities(result)
+
+
+def parse_single_compressed_file(file_path: str, report_name: str | None = None, log_spool=None) -> dict:
+    """A gunzipped file with no Cluster Report root: a sparse input if supported, otherwise unsupported."""
+    path = Path(file_path)
+    if path.suffix.lower() in SPARSE_INPUT_SUFFIXES and path.stat().st_size <= MAX_JSON_FILE_BYTES_DEFAULT:
+        result = parse_sparse_report_file(file_path, report_name, log_spool)
+        result["parse_warnings"].append(
+            "Single compressed file without a Cluster Report root; analyzed as a sparse input."
+        )
+        return result
+    result = _sparse_result(report_name or path.name)
+    result["parse_warnings"].append(
+        f"Single compressed file without a Cluster Report root: {path.name} is not a supported sparse input "
+        f"(.log, .txt, .json, .tsv, .cnf, or .conf up to {MAX_JSON_FILE_BYTES_DEFAULT // (1024 * 1024)} MB); "
+        "it was not analyzed."
+    )
+    result["log_count"] = 0
+    result["collector_coverage"] = build_collector_coverage([])
+    result["capabilities"] = _sparse_capabilities(result)
     return result
 
 
@@ -1204,7 +1290,11 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
     if os.path.exists(index_path) and path_is_within_root(index_path, report_root):
         try:
             with open(index_path) as f:
-                result["index"] = json.load(f)
+                index = json.load(f)
+            # The raw collection command can carry credentials; it must never reach persistence or exports.
+            if isinstance(index, dict):
+                index.pop("originalCommand", None)
+            result["index"] = index
         except Exception as exc:
             logger.debug("parser: ignoring non-fatal error", exc_info=exc)
 
@@ -1513,9 +1603,26 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
         result["blobs_referenced_delta"] = {}
         result["cluster_overhead"] = {}
 
+    # Host-RAM memory checks depend on the deployment, so infer it before scoring.
+    deployment = infer_deployment_method(
+        result["nodes"], result.get("cluster_overview", {}), report_root, index=result.get("index", {})
+    )
+    result["deployment_method"] = deployment.get("method")
+    result["deployment_confidence"] = deployment.get("confidence")
+    result["deployment_signals"] = deployment.get("signals")
+    result["memory_ceiling_assessment"] = memory_ceiling_assessment(result["deployment_method"])
+    result["swap_assessment"] = swap_assessment(result["deployment_method"])
+    result["collector_coverage"] = build_collector_coverage(
+        [node.get("collector_status") for node in result["nodes"]]
+    )
+
     # Generate recommendations (with incident clusters)
     result["recommendations"], result["incident_clusters"] = generate_recommendations_with_clusters(result)
     result["analysis_revision"] = ANALYSIS_REVISION
+    # Tabs are disabled only for collectors verified absent; see build_bundle_capabilities.
+    bundle_capabilities = _bundle_capabilities(result)
+    if bundle_capabilities is not None:
+        result["capabilities"] = bundle_capabilities
     if result["incident_clusters"]:
         try:
             from investigation import enrich_incident_clusters_with_logs
@@ -1529,6 +1636,7 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
     for node in result["nodes"]:
         node.pop("_node_path", None)
         node.pop("disk_du_buckets", None)
+        node.pop("collector_status", None)
         for key in ["trace_logs", "mv_nodes", "cluster_topology", "cluster_status",
                      "databases_extended", "mv_queries", "mv_events", "pipelines_data",
                      "blocked_queries", "workload_management", "replication_status",
@@ -1586,18 +1694,19 @@ def parse_node_directory(
     node["os_checks"]["thp"] = parse_thp(node_path)
     node["os_checks"]["sysctl"] = parse_sysctl_checks(node_path)
     sysctl_data = node["os_checks"].get("sysctl", {})
+    assess_min_free_kbytes(sysctl_data, node["metrics"]["memory"])
     cgroup_info = parse_cgroup_info(node_path)
     node["os_checks"]["cgroup_info"] = cgroup_info
     ssl_perm = parse_ssl_files_and_datadir_permissions(node_path)
     node["os_checks"]["ssl_files_and_datadir_permissions"] = ssl_perm
     node["metrics"]["sys_info"] = {
         "vm.min_free_kbytes": (sysctl_data.get("vm.min_free_kbytes") or {}).get("value"),
-        "kernel.sched_rt_runtime_us": (sysctl_data.get("kernel.sched_rt_runtime_us") or {}).get("value"),
-        "cpu_memory_bandwidth": "normal",
-        "disk_bandwidth": "normal",
-        "partitions_start": "aligned",
-        "installed_permissions": ssl_perm.get("status", "pass"),
-        "cgroup_memory": cgroup_info.get("memory_controller", "disabled"),
+        # No collector measures bandwidth or partition alignment yet.
+        "cpu_memory_bandwidth": None,
+        "disk_bandwidth": None,
+        "partitions_start": None,
+        "installed_permissions": None if ssl_perm.get("status") == "unknown" else ssl_perm.get("status"),
+        "cgroup_memory": cgroup_info.get("memory_controller", "unknown"),
         "cgroup_memory_usage": cgroup_info.get("usage_bytes"),
         "cgroup_memory_limit": cgroup_info.get("limit_bytes"),
         "cgroup_memory_usage_pct": cgroup_info.get("usage_pct"),
@@ -1719,6 +1828,7 @@ def parse_node_directory(
         spool_limit=spool_limit,
         spool_stats=spool_stats,
     )
+    node["collector_status"] = node_collector_statuses(node_path, node)
 
     return node
 
@@ -1866,6 +1976,35 @@ def parse_top(node_path: str) -> dict:
     return result
 
 
+# Toolbox `transparentHugepage`: enabled and defrag must each read [never] or
+# [madvise]. The documented recommendation is still to disable THP ([never]).
+_PRE_RELEASE_TOKEN = re.compile(r"(?<![a-z])(rc|beta|preview)(?![a-z])", re.IGNORECASE)
+
+
+def is_pre_release_version(version) -> bool:
+    """True when a version string carries an rc/beta/preview release tag."""
+    return bool(_PRE_RELEASE_TOKEN.search(str(version or "")))
+
+
+THP_TOOLBOX_ACCEPTED = ("never", "madvise")
+
+
+def thp_selected_value(raw) -> str | None:
+    """The bracketed selection in a THP sysfs file, or None when unreadable."""
+    m = re.search(r"\[([^\]\s]+)\]", str(raw or ""))
+    return m.group(1).lower() if m else None
+
+
+def thp_status(active, active_defrag) -> str:
+    """`disabled`, `madvise`, `enabled` (outside the Toolbox criterion) or `unknown`."""
+    known = [str(v).lower() for v in (active, active_defrag) if v and str(v).lower() != "unknown"]
+    if any(v not in THP_TOOLBOX_ACCEPTED for v in known):
+        return "enabled"
+    if len(known) < 2:
+        return "unknown"
+    return "disabled" if known == ["never", "never"] else "madvise"
+
+
 def parse_thp(node_path: str) -> dict:
     thp_dir = os.path.join(node_path, "transparentHugepage")
     if not os.path.isdir(thp_dir):
@@ -1884,14 +2023,10 @@ def parse_thp(node_path: str) -> dict:
             content = content.strip()
             result[f] = content
             if f == "enabled":
-                # Parse [never] / [always] / [madvise]
-                m = re.search(r'\[(\w+)\]', content)
-                result["active"] = m.group(1) if m else "unknown"
+                result["active"] = thp_selected_value(content) or "unknown"
             elif f == "defrag":
-                # Parse [never] / [always] / [madvise]
-                m = re.search(r'\[(\w+)\]', content)
-                result["active_defrag"] = m.group(1) if m else "unknown"
-    result["status"] = "disabled" if result.get("active") == "never" and result.get("active_defrag") == "never" else "enabled"
+                result["active_defrag"] = thp_selected_value(content) or "unknown"
+    result["status"] = thp_status(result.get("active"), result.get("active_defrag"))
     return result
 
 
@@ -1906,10 +2041,12 @@ def parse_sysctl_checks(node_path: str) -> dict:
         "net.core.somaxconn": {"min": 1024, "severity": "warning"},
         "net.core.wmem_max": {"min": 8388608, "severity": "warning"},
         "net.core.rmem_max": {"min": 8388608, "severity": "warning"},
-        "vm.overcommit_memory": {"min": 0, "max": 0, "severity": "warning"},
-        "vm.overcommit_ratio": {"min": 90, "max": 90, "severity": "warning"},
-        "vm.min_free_kbytes": {"min": 153600, "severity": "warning"},
-        "kernel.sched_rt_runtime_us": {"min": 950000, "severity": "warning"},
+        # Both judged together in _assess_overcommit(): 0 recommended, 2 with
+        # ratio 99 is caution, 1 is not recommended; the ratio only applies in mode 2.
+        "vm.overcommit_memory": {},
+        "vm.overcommit_ratio": {},
+        # The documented floor depends on host RAM; see assess_min_free_kbytes().
+        "vm.min_free_kbytes": {},
     }
     for line in content.split('\n'):
         line = line.strip()
@@ -1921,7 +2058,7 @@ def parse_sysctl_checks(node_path: str) -> dict:
                     checks[param] = {
                         "value": val,
                         "numeric": safe_int(val),
-                        "status": "pass",
+                        "status": "pass" if rules else "not_assessed",
                     }
                     if "min" in rules and safe_int(val) < rules["min"]:
                         checks[param]["status"] = "fail"
@@ -1929,7 +2066,57 @@ def parse_sysctl_checks(node_path: str) -> dict:
                     if "max" in rules and safe_int(val) > rules["max"]:
                         checks[param]["status"] = "warn"
                         checks[param]["severity"] = rules["severity"]
+    _assess_overcommit(checks)
     return checks
+
+
+def _assess_overcommit(checks: dict) -> None:
+    mode_entry = checks.get("vm.overcommit_memory")
+    mode = str(mode_entry["value"]).strip() if mode_entry else None
+    if mode_entry and mode in ("1", "2"):
+        mode_entry["status"] = "fail" if mode == "1" else "warn"
+        mode_entry["severity"] = "warning"
+    elif mode_entry and mode == "0":
+        mode_entry["status"] = "pass"
+    ratio_entry = checks.get("vm.overcommit_ratio")
+    if ratio_entry and mode == "2":
+        ok = str(ratio_entry["value"]).strip() == "99"
+        ratio_entry["status"] = "pass" if ok else "warn"
+        if not ok:
+            ratio_entry["severity"] = "warning"
+
+
+MIN_FREE_KBYTES_CAP = 4 * 1024 * 1024
+
+
+def min_free_kbytes_floor(total_mb) -> int | None:
+    """Documented vm.min_free_kbytes floor: 1% of host RAM or 4 GB, whichever is smaller."""
+    if isinstance(total_mb, bool):
+        return None
+    try:
+        ram_mb = float(total_mb)
+    except (TypeError, ValueError):
+        return None
+    if ram_mb <= 0:
+        return None
+    return min(int(ram_mb * 1024 * 0.01), MIN_FREE_KBYTES_CAP)
+
+
+def assess_min_free_kbytes(sysctl_checks: dict, memory: dict) -> None:
+    """Judge vm.min_free_kbytes against host RAM from `free`; unknown RAM stays unassessed."""
+    entry = sysctl_checks.get("vm.min_free_kbytes")
+    if not isinstance(entry, dict):
+        return
+    floor = min_free_kbytes_floor((memory or {}).get("total_mb"))
+    entry["recommended_min"] = floor
+    entry.pop("severity", None)
+    if floor is None or not str(entry.get("value", "")).strip().isdigit():
+        entry["status"] = "not_assessed"
+    elif int(entry["value"]) < floor:
+        entry["status"] = "fail"
+        entry["severity"] = "warning"
+    else:
+        entry["status"] = "pass"
 
 
 def _parse_cgroup_byte_value(raw: str) -> int | None:
@@ -1954,7 +2141,7 @@ def parse_cgroup_info(node_path: str) -> dict:
       memory_controller, usage_bytes, limit_bytes, usage_pct, source
     """
     result = {
-        "memory_controller": "disabled",
+        "memory_controller": "unknown",
         "usage_bytes": None,
         "limit_bytes": None,
         "usage_pct": None,
@@ -2033,7 +2220,7 @@ def parse_cgroup_info(node_path: str) -> dict:
 
 def parse_ssl_files_and_datadir_permissions(node_path: str) -> dict:
     """Parse sslFilesAndDatadirPermissions / installedPermissions collectors."""
-    result = {"status": "pass", "detail": "", "raw": ""}
+    result = {"status": "unknown", "detail": "", "raw": ""}
     texts: list[str] = []
     for dirname in (
         "sslFilesAndDatadirPermissions",
@@ -2057,6 +2244,7 @@ def parse_ssl_files_and_datadir_permissions(node_path: str) -> dict:
         return result
     raw = "\n".join(texts)
     result["raw"] = raw[:3000]
+    result["status"] = "pass"
     lower = raw.lower()
     fail_tokens = ("fail", "world-writable", "permission denied", "too open",
                    "insecure", "owned by root", "mode 777", "mode 666")
@@ -2090,11 +2278,10 @@ def parse_encrypted_block_devices(node_path: str) -> dict:
     joined = "\n".join(texts)
     result["evidence"] = joined[:500]
     lower = joined.lower()
+    # Only a positive marker is conclusive: cloud-volume and self-encrypting
+    # drive encryption is invisible to lsblk, so no marker stays unknown.
     if any(tok in lower for tok in ("crypt", "luks", "dm-crypt", "type=\"crypt\"")):
         result["encrypted"] = True
-    elif re.search(r"\b(rota|disk|part)\b", lower):
-        # Device inventory present but no crypt markers → treat as unencrypted
-        result["encrypted"] = False
     return result
 
 
@@ -2122,6 +2309,15 @@ def parse_process_limits(node_path: str) -> dict:
                     elif len(nums) == 1:
                         result["open_files_soft"] = nums[0]
                         result["open_files_hard"] = nums[0]
+                elif line.lstrip().startswith('Max nice priority'):
+                    # RLIMIT_NICE: the nice ceiling is 20 minus this value, so nice -10 reads 30.
+                    values = [
+                        p if p == "unlimited" else safe_int(p)
+                        for p in line.lstrip()[len('Max nice priority'):].split()
+                        if p.isdigit() or p == "unlimited"
+                    ]
+                    if len(values) >= 2:
+                        result["nice_priority_soft"], result["nice_priority_hard"] = values[:2]
     return result
 
 
@@ -2374,25 +2570,71 @@ def build_alloc_memory_overview(nodes: list) -> dict:
         for metric, value in sorted(totals.items(), key=lambda item: item[1], reverse=True)
     ]
 
+    if not per_node:
+        return {}
     return {
         "per_node": per_node,
         "totals": total_metrics[:12],
     }
 
 
+def resolve_alloc_memory(payload: dict) -> dict:
+    """Saved allocator overview, or one derived from saved node metrics for older reports."""
+    saved = payload.get("alloc_memory")
+    if isinstance(saved, dict) and saved:
+        return saved
+    nodes = [n for n in payload.get("nodes") or [] if isinstance(n, dict)]
+    return build_alloc_memory_overview(nodes)
+
+
+SELF_MANAGED_DEPLOYMENT = "Linux (sdb-deploy)"
+UNKNOWN_DEPLOYMENT = "Unknown"
+
+
+_SDB_REPORT_COLLECT_COMMANDS = frozenset({"collect", "collect-kube", "collect-local"})
+
+
+def _sdb_report_command(index) -> str:
+    """The sdb-report collect subcommand in index.json ``generatedBy``.
+
+    Global flags such as ``--yes`` can precede it, so the first collect
+    subcommand word wins, not the first word.
+    """
+    generated_by = index.get("generatedBy") if isinstance(index, dict) else None
+    for word in str(generated_by or "").lower().split():
+        if word in _SDB_REPORT_COLLECT_COMMANDS:
+            return word
+    return ""
+
+
 def infer_deployment_method(
     nodes: list,
     cluster_overview: dict,
     report_root: str | None = None,
+    *,
+    index=None,
 ) -> dict:
+    """Deployment from report evidence; ``Unknown`` with no confidence when there is none.
+
+    ``sdb-report collect`` (Toolbox over SSH) is the only self-managed evidence.
+    ``collect-local`` runs on every host, including Kubernetes pods, so it is not.
+    Pass an already-loaded ``index`` to avoid reading index.json again.
+    """
     signals = []
-    method = "Linux (sdb-deploy)"
-    confidence = "low"
+    method = None
+    confidence = None
+    if index is None and report_root:
+        index = parse_json_file(report_root, "index.json")
+    command = _sdb_report_command(index)
 
     if report_root and os.path.isdir(os.path.join(report_root, "kube-metadata")):
         method = "Kubernetes Operator"
         confidence = "high"
         signals.append("collector:kube-metadata")
+    if command == "collect-kube":
+        method = "Kubernetes Operator"
+        confidence = "high"
+        signals.append("sdb-report:collect-kube")
 
     for node in nodes or []:
         hostname = (node.get("hostname") or "").lower()
@@ -2402,23 +2644,30 @@ def infer_deployment_method(
             signals.append("hostname:helios")
             break
 
-    if method == "Linux (sdb-deploy)":
+    def process_commands():
         for node in nodes or []:
             procs = (node.get("ps") or (node.get("metrics", {}) or {}).get("ps") or [])
             for proc in procs:
-                cmd = str(proc.get("cmd", "")).lower()
-                if "kubelet" in cmd or "kube-proxy" in cmd:
-                    method = "Kubernetes Operator"
-                    confidence = "high"
-                    signals.append("process:kubelet")
-                    break
-                if "dockerd" in cmd or "containerd" in cmd:
-                    method = "Docker Dev Image"
-                    confidence = "medium"
-                    signals.append("process:docker")
-                    break
-            if method != "Linux (sdb-deploy)":
-                break
+                yield str(proc.get("cmd", "")).lower()
+
+    # kubelet means the host is a Kubernetes worker, whose memory limit is a
+    # pod limit, even when Toolbox also collected it.
+    if method is None and any("kubelet" in cmd or "kube-proxy" in cmd for cmd in process_commands()):
+        method = "Kubernetes Operator"
+        confidence = "high"
+        signals.append("process:kubelet")
+
+    # Toolbox over SSH manages memsqld on the host, so a host that also runs a
+    # Docker daemon is still self-managed.
+    if method is None and command == "collect":
+        method = SELF_MANAGED_DEPLOYMENT
+        confidence = "medium"
+        signals.append("sdb-report:collect")
+
+    if method is None and any("dockerd" in cmd or "containerd" in cmd for cmd in process_commands()):
+        method = "Docker Dev Image"
+        confidence = "medium"
+        signals.append("process:docker")
 
     uniq_signals = []
     seen = set()
@@ -2427,7 +2676,45 @@ def infer_deployment_method(
             seen.add(s)
             uniq_signals.append(s)
 
-    return {"method": method, "confidence": confidence, "signals": uniq_signals[:10]}
+    return {"method": method or UNKNOWN_DEPLOYMENT, "confidence": confidence, "signals": uniq_signals[:10]}
+
+
+def host_ram_is_memory_capacity(deployment_method: str | None) -> bool:
+    """Host ``free`` RAM is the engine's memory capacity only on evidenced self-managed Linux.
+
+    Kubernetes, Helios, and Docker cap memory at a pod or container limit the
+    report does not carry; with no deployment evidence the limit is unknown.
+    """
+    return str(deployment_method or "").strip().lower() == SELF_MANAGED_DEPLOYMENT.lower()
+
+
+def memory_ceiling_assessment(deployment_method: str | None) -> dict:
+    """Whether maximum_memory / maximum_table_memory were compared with host RAM."""
+    method = deployment_method or UNKNOWN_DEPLOYMENT
+    if host_ram_is_memory_capacity(method):
+        return {"status": "assessed", "deployment_method": method, "reason": None}
+    if method == UNKNOWN_DEPLOYMENT:
+        reason = "no deployment evidence in the report, so host free is not known to be the memory limit"
+    else:
+        reason = "host free is not the pod or container memory limit"
+    return {"status": "not_assessed", "deployment_method": method, "reason": reason}
+
+
+KUBERNETES_DEPLOYMENTS = ("Kubernetes Operator", "Helios Cloud Portal")
+SWAP_NOT_SUPPORTED_REASON = "the System Requirements state Kubernetes does not support swap"
+
+
+def swap_is_assessed(deployment_method: str | None) -> bool:
+    """Kubernetes (including Helios) does not support swap; other deployments keep swapEnabled."""
+    return deployment_method not in KUBERNETES_DEPLOYMENTS
+
+
+def swap_assessment(deployment_method: str | None) -> dict:
+    """Whether total swap was compared with the swapEnabled criterion."""
+    method = deployment_method or UNKNOWN_DEPLOYMENT
+    if swap_is_assessed(method):
+        return {"status": "assessed", "deployment_method": method, "reason": None}
+    return {"status": "not_assessed", "deployment_method": method, "reason": SWAP_NOT_SUPPORTED_REASON}
 
 
 def parse_partitions(node_path: str) -> dict:
@@ -2537,6 +2824,90 @@ def _default_sdb_json_row_cap(filename: str) -> int:
     return caps.get(filename, MAX_RESOURCE_POOLS_ROWS)
 
 
+def json_collector_status(node_path: str, filename: str, has_rows: bool) -> str:
+    """Coverage status of one JSON collector file on a node.
+
+    Rows already parsed mean ``available`` without re-reading. Otherwise the file
+    is decoded once more; only an explicit empty ``rows`` list counts as
+    ``captured_empty``, so error or unknown shapes are ``unreadable``.
+    """
+    if has_rows:
+        return AVAILABLE
+    fpath = os.path.join(node_path, filename)
+    if not os.path.isfile(fpath):
+        return ABSENT
+    if not path_is_within_root(fpath, node_path):
+        return UNREADABLE
+    try:
+        if os.path.getsize(fpath) > _json_file_size_limit(filename):
+            return UNREADABLE
+        with open(fpath) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return UNREADABLE
+    return CAPTURED_EMPTY if _json_has_rows_list(data) else UNREADABLE
+
+
+def tracelog_collector_status(node_path: str, entries: list) -> str:
+    """Coverage status of a node's ``memsqlTracelogs`` directory."""
+    if entries:
+        return AVAILABLE
+    logs_dir = os.path.join(node_path, "memsqlTracelogs")
+    if not os.path.isdir(logs_dir) or not path_is_within_root(logs_dir, node_path):
+        return ABSENT
+    files = [
+        os.path.join(logs_dir, name)
+        for name in os.listdir(logs_dir)
+        if _is_tracelog_file(name) and os.path.isfile(os.path.join(logs_dir, name))
+    ]
+    if not files:
+        return CAPTURED_EMPTY
+    if all(path.lower().endswith((".zst", ".lz4")) for path in files):
+        return UNSUPPORTED
+    try:
+        if all(os.path.getsize(path) == 0 for path in files):
+            return CAPTURED_EMPTY
+    except OSError:
+        return UNREADABLE
+    return UNREADABLE
+
+
+def text_collector_status(node_path: str, collector_name: str, parsed) -> str:
+    """Coverage status of a host command collector such as ``free`` or ``df``."""
+    if parsed:
+        return AVAILABLE
+    if read_stdout(node_path, collector_name):
+        return UNREADABLE
+    candidates = (
+        os.path.join(node_path, collector_name),
+        os.path.join(node_path, f"{collector_name}_stdout"),
+        os.path.join(node_path, f"{collector_name}.stdout"),
+    )
+    return UNREADABLE if any(os.path.exists(path) for path in candidates) else ABSENT
+
+
+def node_collector_statuses(node_path: str, node: dict) -> dict:
+    """Coverage observations for the collectors tracked in ``report_coverage``."""
+    def table(filename: str, key: str) -> str:
+        return json_collector_status(node_path, filename, bool(node.get(key)))
+
+    metrics = node.get("metrics") or {}
+    return {
+        "mv_nodes": table("informationSchemaMvNodes.json", "mv_nodes"),
+        "cluster_status": table("showClusterStatus.json", "cluster_status"),
+        "processlist": best_status(
+            table("informationSchemaMvProcesslist.json", "mv_processlist"),
+            table("informationSchemaProcesslist.json", "processlist"),
+        ),
+        "backup_history": table("informationSchemaMvBackupHistory.json", "backup_history"),
+        "availability_groups": table("informationSchemaAvailabilityGroups.json", "availability_groups"),
+        "show_variables": table("showVariables.json", "show_variables_all"),
+        "tracelogs": tracelog_collector_status(node_path, node.get("trace_logs") or []),
+        "free": text_collector_status(node_path, "free", metrics.get("memory")),
+        "df": text_collector_status(node_path, "df", metrics.get("disk")),
+    }
+
+
 def parse_cluster_topology(node_path: str) -> dict:
     data = parse_json_file(node_path, "clusterTopology.json")
     if not data or not isinstance(data, dict):
@@ -2630,6 +3001,10 @@ def _is_tracelog_file(filename: str) -> bool:
 
 
 _TRACELOG_HIGH_SIGNAL_SEVERITIES = frozenset({"ERROR", "FATAL", "WARN"})
+
+# Same output as json.dumps(entry, ensure_ascii=False), without rebuilding a
+# JSONEncoder for every spooled tracelog entry.
+_encode_spool_entry = json.JSONEncoder(ensure_ascii=False).encode
 _ROTATED_LOG_RE = re.compile(r"\.(\d+)(?:\.(?:gz|bz2|xz|zst|lz4))?$|\.tar\.gz$", re.I)
 
 
@@ -2676,7 +3051,7 @@ def parse_trace_logs(
                         and entry.get("severity") not in _TRACELOG_HIGH_SIGNAL_SEVERITIES
                     ):
                         continue
-                    spool.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    spool.write(_encode_spool_entry(entry) + "\n")
                     spooled += 1
             entries.extend(tail)
     if spool_stats is not None:
@@ -2695,22 +3070,26 @@ def _read_tracelog(path, filename, hostname, role):
 def _iter_log_entries(fh, hostname, role, filename):
     current = None
     endpoint = re.match(r"^(master|aggregator|child|leaf|ma|ca)-(\d+)-", filename, re.I)
+    node_port = None
     if endpoint:
         file_role = {"master": "MA", "ma": "MA", "child": "CA", "ca": "CA", "leaf": "LEAF"}
         role = file_role.get(endpoint.group(1).lower(), role)
+        node_port = endpoint.group(2)
+    match_line = LOG_LINE_PATTERN.match
     for line in fh:
-        m = LOG_LINE_PATTERN.match(line.strip())
+        m = match_line(line.strip())
         if m:
             if current is not None:
                 yield current
+            _seq, timestamp, severity, message = m.groups()
             current = {
-                "timestamp": m.group(2).strip(),
-                "severity": "WARN" if m.group(3) == "WARNING" else m.group(3),
-                "message": m.group(4).strip()[:1000],
+                "timestamp": timestamp.strip(),
+                "severity": "WARN" if severity == "WARNING" else severity,
+                "message": message.strip()[:1000],
                 "hostname": hostname, "role": role, "source": filename,
             }
-            if endpoint:
-                current["node_port"] = endpoint.group(2)
+            if node_port is not None:
+                current["node_port"] = node_port
         elif current is not None and len(current["message"]) < 4000:
             cont = line.rstrip()
             if cont:
@@ -4472,9 +4851,20 @@ def resolve_database_disk_usage(payload: dict) -> list:
 
 
 def resolve_memory_utilization(payload: dict) -> dict:
-    """Return per-node memory utilization, recomputing when missing or empty."""
+    """Return per-node memory utilization, recomputing when missing, empty, or legacy.
+
+    Memory saved before ``engine_memory_source`` existed may hold host `free`
+    values in engine fields: the minimal overview copied them, and nodes with
+    no MV_NODES row fell back to them. When saved nodes exist, those reports
+    are recomputed on read and never written back.
+    """
     existing = payload.get("memory_utilization") or {}
     per_node = existing.get("per_node") or {}
+    summary = existing.get("cluster_summary")
+    if payload.get("nodes") and "engine_memory_source" not in (summary if isinstance(summary, dict) else {}):
+        computed = extract_memory_utilization_trend(payload["nodes"], resolve_cluster_overview(payload))
+        if computed.get("per_node"):
+            return computed
     if isinstance(per_node, dict) and per_node:
         return existing
     if isinstance(per_node, list) and per_node:
@@ -5297,26 +5687,129 @@ def build_extended_diagnostics(
     return result
 
 
+ENGINE_MEMORY_SOURCE = "MV_NODES"
+HOST_MEMORY_SOURCE = "free"
+# `free` reads the memory visible to the collector's host or VM. Inside a
+# Kubernetes pod it is not the container memory limit.
+HOST_MEMORY_SCOPE = "host"
+
+
+def _optional_mb(value) -> float | None:
+    return _safe_float_val(value) if value is not None else None
+
+
+def _round_mb(value: float | None) -> float | None:
+    return round(value, 1) if value is not None else None
+
+
+def _used_pct(explicit, used: float | None, total: float | None) -> float | None:
+    if explicit is not None:
+        return _safe_float_val(explicit)
+    if total and total > 0 and used is not None:
+        return round(used / total * 100, 1)
+    return None
+
+
+def _host_memory(free_data: dict) -> dict:
+    """Host RAM and swap from `free`. Never a SingleStore engine value."""
+    total = _optional_mb(free_data.get("total_mb"))
+    used = _optional_mb(free_data.get("used_mb"))
+    swap_total = _optional_mb(free_data.get("swap_total_mb"))
+    swap_used = _optional_mb(free_data.get("swap_used_mb"))
+    memory = {
+        "os_total_mb": total,
+        "os_used_mb": used,
+        "os_available_mb": _optional_mb(free_data.get("available_mb")),
+        "os_used_pct": _used_pct(free_data.get("used_pct"), used, total),
+        "swap_total_mb": swap_total,
+        "swap_used_mb": swap_used,
+        "swap_used_pct": _used_pct(free_data.get("swap_used_pct"), swap_used, swap_total),
+    }
+    observed = any(value is not None for value in memory.values())
+    memory["os_memory_source"] = HOST_MEMORY_SOURCE if observed else None
+    memory["os_memory_scope"] = HOST_MEMORY_SCOPE if observed else None
+    return memory
+
+
+def _engine_memory(detail: dict | None) -> dict:
+    """Engine and table memory from one MV_NODES row; unknown when a column is absent."""
+    detail = detail or {}
+    used = _optional_mb(detail.get("memory_used_mb"))
+    maximum = _optional_mb(detail.get("max_memory_mb"))
+    table = _optional_mb(detail.get("table_memory_used_mb"))
+    source = detail.get("memory_source", ENGINE_MEMORY_SOURCE)
+    return {
+        "engine_used_mb": used,
+        "engine_max_mb": maximum,
+        "engine_used_pct": (
+            round(used / maximum * 100, 1) if maximum and maximum > 0 and used is not None else None
+        ),
+        "table_memory_mb": table,
+        "non_table_memory_mb": (
+            max(0.0, used - table) if used is not None and table is not None else None
+        ),
+        "engine_memory_source": source if used is not None or maximum is not None else None,
+        "table_memory_source": source if table is not None else None,
+    }
+
+
+def _memory_status(engine_pct: float | None, os_pct: float | None, swap_pct: float | None) -> str:
+    # Swap thresholds per SingleStore Toolbox: >5% caution, >10% not recommended.
+    if engine_pct is None and os_pct is None and swap_pct is None:
+        return "unknown"
+    if (engine_pct is not None and engine_pct > 90) or (os_pct is not None and os_pct > 90) or (
+        swap_pct is not None and swap_pct > 10
+    ):
+        return "critical"
+    if (engine_pct is not None and engine_pct > 80) or (os_pct is not None and os_pct > 80) or (
+        swap_pct is not None and swap_pct > 5
+    ):
+        return "warning"
+    return "healthy"
+
+
+def _engine_row_keys(host: str, rows: list) -> list:
+    """Key one engine row by host; colocated rows on one host by ``host:port``."""
+    if len(rows) <= 1:
+        return [(host, rows[0] if rows else None)]
+    keyed = []
+    for index, detail in enumerate(rows, start=1):
+        suffix = str(detail.get("port") or "").strip() or str(detail.get("id") or "").strip() or str(index)
+        keyed.append((f"{host}:{suffix}", detail))
+    return keyed
+
+
 def extract_memory_utilization_trend(nodes: list, cluster_overview: dict) -> dict:
-    """Per-node memory utilization summary combining MV_NODES + OS-level memory.
+    """Per-node memory utilization with engine, table, and host memory kept apart.
 
     Support bundles typically contain a single snapshot, not a time series.
-    This function builds a comprehensive per-node memory profile by combining:
-    - SingleStore engine memory (MV_NODES: memory_used_mb / max_memory_mb)
-    - OS-level memory (free_stdout: total/used/available)
-    - Table memory vs total memory (cache vs working set)
-    - Top process memory (top_stdout)
+    Each value keeps its source:
 
-    Returns::
+    - Engine memory (``engine_*``) and table memory come only from MV_NODES
+      (``memory_used_mb`` / ``max_memory_mb`` / ``table_memory_used_mb`` in
+      ``nodes_detail``). Without them they are ``None``; host RAM is never
+      substituted.
+    - Host memory (``os_*`` / ``swap_*``) comes from ``free`` on the node
+      directory's host. It is host-scoped: colocated nodes on one host share
+      it, and cluster totals count each host once. In Kubernetes it is not the
+      container memory limit.
+    - ``non_table_memory_mb`` is engine used minus table memory, only when both
+      are known.
+
+    Rows are keyed by hostname, or ``host:port`` when several MV_NODES rows
+    share one host. Returns::
 
         {
             "per_node": {
-                hostname: {
-                    "engine_used_mb": float,
-                    "engine_max_mb": float,
+                key: {
+                    "host": str,
+                    "engine_used_mb": float | None,
+                    "engine_max_mb": float | None,
                     "engine_used_pct": float | None,
-                    "table_memory_mb": float,
-                    "non_table_memory_mb": float,   # working set = engine - table
+                    "table_memory_mb": float | None,
+                    "non_table_memory_mb": float | None,
+                    "engine_memory_source": "MV_NODES" | None,
+                    "table_memory_source": "MV_NODES" | None,
                     "os_total_mb": float | None,
                     "os_used_mb": float | None,
                     "os_available_mb": float | None,
@@ -5324,6 +5817,8 @@ def extract_memory_utilization_trend(nodes: list, cluster_overview: dict) -> dic
                     "swap_total_mb": float | None,
                     "swap_used_mb": float | None,
                     "swap_used_pct": float | None,
+                    "os_memory_source": "free" | None,
+                    "os_memory_scope": "host" | None,
                     "status": "healthy" | "warning" | "critical" | "unknown",
                     "engine_metrics_available": bool,
                     "os_metrics_available": bool,
@@ -5331,209 +5826,141 @@ def extract_memory_utilization_trend(nodes: list, cluster_overview: dict) -> dic
                 }
             },
             "cluster_summary": {
-                "total_engine_memory_mb": float,
-                "total_used_engine_mb": float,
+                "total_engine_memory_mb": float | None,  # rows with both engine values
+                "total_used_engine_mb": float | None,
                 "avg_engine_used_pct": float | None,
-                "total_os_memory_mb": float,
-                "total_os_used_mb": float,
-                "nodes_over_80pct": int,
+                "total_os_memory_mb": float | None,   # each host once
+                "total_os_used_mb": float | None,
+                "nodes_over_80pct": int,              # engine vs maximum_memory only
                 "nodes_over_90pct": int,
                 "highest_utilization_node": str | None,
                 "highest_utilization_pct": float | None,
                 "engine_metrics_available": bool,
                 "os_metrics_available": bool,
+                "engine_memory_source": "MV_NODES" | None,
+                "os_memory_source": "free" | None,
+                "os_memory_scope": "host" | None,
             },
         }
     """
-    per_node: dict = {}
-    total_engine_max = 0.0
-    total_engine_used = 0.0
-    total_os_total = 0.0
-    total_os_used = 0.0
-    nodes_over_80 = 0
-    nodes_over_90 = 0
-    highest_pct = 0.0
-    highest_node = ""
-
-    # Build a lookup from nodes_detail (MV_NODES)
     nodes_detail = [nd for nd in _as_row_list(cluster_overview.get("nodes_detail")) if isinstance(nd, dict)]
-    detail_map: dict = {}
+    detail_index: dict[str, list] = {}
     for nd in nodes_detail:
         ip = str(nd.get("ip_addr", "")).strip()
-        nid = str(nd.get("id", "")).strip()
-        host = str(nd.get("hostname", "")).strip()
-        if ip:
-            detail_map[ip] = nd
-            if ":" in ip:
-                detail_map[ip.split(":")[0]] = nd
-        if nid:
-            detail_map[nid] = nd
-        if host:
-            detail_map[host] = nd
+        keys = [ip, ip.split(":")[0] if ":" in ip else "", str(nd.get("id", "")).strip(),
+                str(nd.get("hostname", "")).strip()]
+        for key in keys:
+            bucket = detail_index.setdefault(key, []) if key else None
+            if bucket is not None and not any(row is nd for row in bucket):
+                bucket.append(nd)
 
+    # Colocated node directories share one host and one `free` output.
+    hosts: dict[str, dict] = {}
     for node in nodes:
         if not isinstance(node, dict):
             continue
         hostname = node.get("hostname", "unknown")
         metrics = node.get("metrics", {}) or {}
         free_data = node.get("free") or metrics.get("memory") or {}
+        entry = hosts.setdefault(hostname, {"free": {}, "node_ids": []})
+        if not entry["free"] and free_data:
+            entry["free"] = free_data
+        node_id = str(node.get("node_id", "")).strip()
+        if node_id:
+            entry["node_ids"].append(node_id)
 
-        # Engine memory from MV_NODES (via cluster_overview nodes_detail)
-        nd = detail_map.get(hostname) or detail_map.get(str(node.get("node_id", ""))) or {}
-        engine_used_raw = nd.get("memory_used_mb")
-        if engine_used_raw is None:
-            engine_used_raw = (metrics.get("memory") or {}).get("used_mb")
-        engine_max_raw = nd.get("max_memory_mb")
-        if engine_max_raw is None:
-            engine_max_raw = (metrics.get("memory") or {}).get("total_mb")
-        engine_used = _safe_float_val(engine_used_raw) if engine_used_raw is not None else None
-        engine_max = _safe_float_val(engine_max_raw) if engine_max_raw is not None else None
-        table_mem_raw = nd.get("table_memory_used_mb")
-        table_mem = _safe_float_val(table_mem_raw) if table_mem_raw is not None else 0.0
-        if engine_max and engine_max > 0 and engine_used is not None:
-            engine_pct = round((engine_used / engine_max * 100), 1)
-        else:
-            engine_pct = None
-        non_table = max(0.0, (engine_used or 0.0) - table_mem) if engine_used is not None else 0.0
+    per_node: dict = {}
+    consumed: set[int] = set()
+    total_os_total: float | None = None
+    total_os_used: float | None = None
 
-        os_total = _safe_float_val(free_data.get("total_mb")) if free_data.get("total_mb") is not None else None
-        os_used = _safe_float_val(free_data.get("used_mb")) if free_data.get("used_mb") is not None else None
-        os_avail = _safe_float_val(free_data.get("available_mb")) if free_data.get("available_mb") is not None else None
-        if free_data.get("used_pct") is not None:
-            os_pct = _safe_float_val(free_data.get("used_pct"))
-        elif os_total and os_total > 0 and os_used is not None:
-            os_pct = round((os_used / os_total * 100), 1)
-        else:
-            os_pct = None
-        swap_total = _safe_float_val(free_data.get("swap_total_mb")) if free_data.get("swap_total_mb") is not None else None
-        swap_used = _safe_float_val(free_data.get("swap_used_mb")) if free_data.get("swap_used_mb") is not None else None
-        if free_data.get("swap_used_pct") is not None:
-            swap_pct = _safe_float_val(free_data.get("swap_used_pct"))
-        elif swap_total and swap_total > 0 and swap_used is not None:
-            swap_pct = round((swap_used / swap_total * 100), 1)
-        else:
-            swap_pct = None
+    def add_rows(host: str, rows: list, host_memory: dict) -> None:
+        for key, detail in _engine_row_keys(host, rows):
+            if detail is not None:
+                consumed.add(id(detail))
+            while key in per_node:
+                key = f"{key}#"
+            engine = _engine_memory(detail)
+            per_node[key] = {
+                "host": host,
+                **{name: _round_mb(value) if name.endswith("_mb") else value for name, value in engine.items()},
+                **{name: _round_mb(value) if name.endswith("_mb") else value for name, value in host_memory.items()},
+                "status": _memory_status(
+                    engine["engine_used_pct"], host_memory["os_used_pct"], host_memory["swap_used_pct"]
+                ),
+                "engine_metrics_available": engine["engine_used_pct"] is not None,
+                "os_metrics_available": host_memory["os_used_pct"] is not None,
+                "swap_metrics_available": host_memory["swap_used_pct"] is not None,
+            }
 
-        # Status classification (swap thresholds per SingleStore Toolbox: >5% caution, >10% not recommended)
-        # Count cumulatively so "nodes_over_80pct" includes nodes above 90%.
-        # The badge label is "over 80%", which must be a superset of "over 90%".
-        if engine_pct is not None and engine_pct > 80:
-            nodes_over_80 += 1
-        if engine_pct is not None and engine_pct > 90:
-            nodes_over_90 += 1
+    for hostname, entry in hosts.items():
+        host_memory = _host_memory(entry["free"])
+        if host_memory["os_total_mb"] is not None:
+            total_os_total = (total_os_total or 0.0) + host_memory["os_total_mb"]
+        if host_memory["os_used_mb"] is not None:
+            total_os_used = (total_os_used or 0.0) + host_memory["os_used_mb"]
+        matched = detail_index.get(hostname) or []
+        for node_id in entry["node_ids"]:
+            matched = matched or detail_index.get(node_id) or []
+        add_rows(hostname, [nd for nd in matched if id(nd) not in consumed], host_memory)
 
-        has_metric = engine_pct is not None or os_pct is not None or swap_pct is not None
-        if not has_metric:
-            status = "unknown"
-        elif (engine_pct is not None and engine_pct > 90) or (os_pct is not None and os_pct > 90) or (swap_pct is not None and swap_pct > 10):
-            status = "critical"
-        elif (engine_pct is not None and engine_pct > 80) or (os_pct is not None and os_pct > 80) or (swap_pct is not None and swap_pct > 5):
-            status = "warning"
-        else:
-            status = "healthy"
-
-        if engine_pct is not None and engine_pct > highest_pct:
-            highest_pct = engine_pct
-            highest_node = hostname
-
-        per_node[hostname] = {
-            "engine_used_mb": round(engine_used, 1) if engine_used is not None else None,
-            "engine_max_mb": round(engine_max, 1) if engine_max is not None else None,
-            "engine_used_pct": engine_pct,
-            "table_memory_mb": round(table_mem, 1),
-            "non_table_memory_mb": round(non_table, 1),
-            "os_total_mb": round(os_total, 1) if os_total is not None else None,
-            "os_used_mb": round(os_used, 1) if os_used is not None else None,
-            "os_available_mb": round(os_avail, 1) if os_avail is not None else None,
-            "os_used_pct": os_pct,
-            "swap_total_mb": round(swap_total, 1) if swap_total is not None else None,
-            "swap_used_mb": round(swap_used, 1) if swap_used is not None else None,
-            "swap_used_pct": swap_pct,
-            "status": status,
-            "engine_metrics_available": engine_pct is not None,
-            "os_metrics_available": os_pct is not None,
-            "swap_metrics_available": swap_pct is not None,
-        }
-
-        if engine_max is not None:
-            total_engine_max += engine_max
-        if engine_used is not None:
-            total_engine_used += engine_used
-        if os_total is not None:
-            total_os_total += os_total
-        if os_used is not None:
-            total_os_used += os_used
-
-    # Engine-only rows from nodes_detail when OS collectors / parsed nodes are absent.
-    # Never invent OS totals from maximum_memory.
+    # Engine-only rows when no node directory matched. Never invent host totals
+    # from maximum_memory.
+    leftover: dict[str, list] = {}
     for nd in nodes_detail:
-        hostname = str(nd.get("ip_addr") or nd.get("id") or "").strip()
-        if not hostname or hostname in per_node:
+        if id(nd) in consumed:
             continue
-        engine_used = _safe_float_val(nd.get("memory_used_mb")) if nd.get("memory_used_mb") is not None else None
-        engine_max = _safe_float_val(nd.get("max_memory_mb")) if nd.get("max_memory_mb") is not None else None
-        table_mem = _safe_float_val(nd.get("table_memory_used_mb")) if nd.get("table_memory_used_mb") is not None else 0.0
-        if engine_max and engine_max > 0 and engine_used is not None:
-            engine_pct = round((engine_used / engine_max * 100), 1)
-        else:
-            engine_pct = None
-        non_table = max(0.0, (engine_used or 0.0) - table_mem) if engine_used is not None else 0.0
+        host = str(nd.get("ip_addr") or nd.get("id") or "").strip()
+        if host:
+            leftover.setdefault(host, []).append(nd)
+    for host, rows in leftover.items():
+        add_rows(host, rows, _host_memory({}))
+
+    total_engine_max: float | None = None
+    total_engine_used: float | None = None
+    nodes_over_80 = 0
+    nodes_over_90 = 0
+    highest_pct = 0.0
+    highest_node = ""
+    for key, row in per_node.items():
+        # Same pairing rule as the cluster overview: one missing value would skew the average.
+        if row["engine_max_mb"] is not None and row["engine_used_mb"] is not None:
+            total_engine_max = (total_engine_max or 0.0) + row["engine_max_mb"]
+            total_engine_used = (total_engine_used or 0.0) + row["engine_used_mb"]
+        engine_pct = row["engine_used_pct"]
+        # Count cumulatively so "nodes_over_80pct" includes nodes above 90%.
         if engine_pct is not None and engine_pct > 80:
             nodes_over_80 += 1
         if engine_pct is not None and engine_pct > 90:
             nodes_over_90 += 1
-        if engine_pct is None:
-            status = "unknown"
-        elif engine_pct > 90:
-            status = "critical"
-        elif engine_pct > 80:
-            status = "warning"
-        else:
-            status = "healthy"
         if engine_pct is not None and engine_pct > highest_pct:
             highest_pct = engine_pct
-            highest_node = hostname
-        per_node[hostname] = {
-            "engine_used_mb": round(engine_used, 1) if engine_used is not None else None,
-            "engine_max_mb": round(engine_max, 1) if engine_max is not None else None,
-            "engine_used_pct": engine_pct,
-            "table_memory_mb": round(table_mem, 1),
-            "non_table_memory_mb": round(non_table, 1),
-            "os_total_mb": None,
-            "os_used_mb": None,
-            "os_available_mb": None,
-            "os_used_pct": None,
-            "swap_total_mb": None,
-            "swap_used_mb": None,
-            "swap_used_pct": None,
-            "status": status,
-            "engine_metrics_available": engine_pct is not None,
-            "os_metrics_available": False,
-            "swap_metrics_available": False,
-        }
-        if engine_max is not None:
-            total_engine_max += engine_max
-        if engine_used is not None:
-            total_engine_used += engine_used
+            highest_node = key
 
-    avg_engine_pct = round((total_engine_used / total_engine_max * 100), 1) if total_engine_max > 0 else None
-    engine_metrics_available = total_engine_max > 0
-    os_metrics_available = total_os_total > 0
+    engine_metrics_available = bool(total_engine_max and total_engine_max > 0)
+    avg_engine_pct = (
+        round((total_engine_used or 0.0) / total_engine_max * 100, 1) if engine_metrics_available else None
+    )
+    engine_observed = any(row["engine_memory_source"] for row in per_node.values())
+    os_observed = any(row["os_memory_source"] for row in per_node.values())
 
     return {
         "per_node": per_node,
         "cluster_summary": {
-            "total_engine_memory_mb": round(total_engine_max, 1),
-            "total_used_engine_mb": round(total_engine_used, 1),
+            "total_engine_memory_mb": _round_mb(total_engine_max),
+            "total_used_engine_mb": _round_mb(total_engine_used),
             "avg_engine_used_pct": avg_engine_pct,
-            "total_os_memory_mb": round(total_os_total, 1),
-            "total_os_used_mb": round(total_os_used, 1),
+            "total_os_memory_mb": _round_mb(total_os_total),
+            "total_os_used_mb": _round_mb(total_os_used),
             "nodes_over_80pct": nodes_over_80,
             "nodes_over_90pct": nodes_over_90,
             "highest_utilization_node": highest_node or None,
             "highest_utilization_pct": highest_pct if highest_node else None,
             "engine_metrics_available": engine_metrics_available,
-            "os_metrics_available": os_metrics_available,
+            "os_metrics_available": bool(total_os_total and total_os_total > 0),
+            "engine_memory_source": ENGINE_MEMORY_SOURCE if engine_observed else None,
+            "os_memory_source": HOST_MEMORY_SOURCE if os_observed else None,
+            "os_memory_scope": HOST_MEMORY_SCOPE if os_observed else None,
         },
     }
 
@@ -5664,14 +6091,31 @@ def extract_long_running_transactions(processlist: list, blocked_queries: list |
 
 # ─── Cluster overview builder ──────────────────────────────────────
 
+def _mv_nodes_memory_mb(node: dict, column: str) -> int | None:
+    """An MV_NODES memory column in MB, or None when the row does not carry it."""
+    value = node.get(column)
+    if value is None or str(value).strip() == "":
+        return None
+    return safe_int(value)
+
+
 def build_cluster_overview(mv_nodes: list, parsed_nodes: list) -> dict:
+    """Overview from MV_NODES rows (or clusterTopology rows when MV_NODES is absent).
+
+    Engine memory totals come only from MV_NODES memory columns and carry
+    ``memory_source="MV_NODES"``. Rows without those columns, such as
+    clusterTopology rows, leave engine memory unknown (``None``). Totals and
+    ``memory_used_pct`` count only rows that report both MAX_MEMORY_MB and
+    MEMORY_USED_MB; with no such row they stay ``None`` / absent.
+    """
     overview = {
         "total_nodes": len(mv_nodes), "leaves": 0, "aggregators": 0,
         "online_nodes": 0, "offline_nodes": 0,
-        "total_memory_mb": 0, "used_memory_mb": 0,
+        "total_memory_mb": 0, "used_memory_mb": 0, "memory_source": None,
         "total_disk_mb": 0, "available_disk_mb": 0, "total_cpus": 0,
         "version": None, "nodes_detail": [], "availability_groups": set(),
     }
+    memory_rows = 0
     for node in mv_nodes:
         node_type = _normalize_mv_node_type(node)
         if node_type == "LEAF":
@@ -5683,8 +6127,18 @@ def build_cluster_overview(mv_nodes: list, parsed_nodes: list) -> dict:
             overview["online_nodes"] += 1
         elif state and state not in ("unknown", "null", "none"):
             overview["offline_nodes"] += 1
-        overview["total_memory_mb"] += safe_int(node.get("MAX_MEMORY_MB", 0))
-        overview["used_memory_mb"] += safe_int(node.get("MEMORY_USED_MB", 0))
+        max_memory_mb = _mv_nodes_memory_mb(node, "MAX_MEMORY_MB")
+        memory_used_mb = _mv_nodes_memory_mb(node, "MEMORY_USED_MB")
+        memory_source = (
+            ENGINE_MEMORY_SOURCE if max_memory_mb is not None or memory_used_mb is not None else None
+        )
+        if memory_source:
+            overview["memory_source"] = memory_source
+        # A row missing either column would skew used/total, so it stays out of both.
+        if max_memory_mb is not None and memory_used_mb is not None:
+            memory_rows += 1
+            overview["total_memory_mb"] += max_memory_mb
+            overview["used_memory_mb"] += memory_used_mb
         overview["total_disk_mb"] += safe_int(node.get("TOTAL_DATA_DISK_MB", 0))
         overview["available_disk_mb"] += safe_int(node.get("AVAILABLE_DATA_DISK_MB", 0))
         overview["total_cpus"] += safe_int(node.get("NUM_CPUS", 0))
@@ -5704,9 +6158,10 @@ def build_cluster_overview(mv_nodes: list, parsed_nodes: list) -> dict:
             "state": str(node.get("STATE") or node.get("State") or node.get("state") or "").lower(),
             "availability_group": ag,
             "num_cpus": safe_int(node.get("NUM_CPUS", 0)),
-            "max_memory_mb": safe_int(node.get("MAX_MEMORY_MB", 0)),
-            "memory_used_mb": safe_int(node.get("MEMORY_USED_MB", 0)),
-            "table_memory_used_mb": safe_int(node.get("TABLE_MEMORY_USED_MB", 0)),
+            "max_memory_mb": max_memory_mb,
+            "memory_used_mb": memory_used_mb,
+            "table_memory_used_mb": _mv_nodes_memory_mb(node, "TABLE_MEMORY_USED_MB"),
+            "memory_source": memory_source,
             "total_disk_mb": safe_int(node.get("TOTAL_DATA_DISK_MB", 0)),
             "available_disk_mb": safe_int(node.get("AVAILABLE_DATA_DISK_MB", 0)),
             "uptime_seconds": safe_int(node.get("UPTIME", 0)),
@@ -5768,7 +6223,10 @@ def build_cluster_overview(mv_nodes: list, parsed_nodes: list) -> dict:
     if overview["total_disk_mb"] > 0:
         used_disk = overview["total_disk_mb"] - overview["available_disk_mb"]
         overview["disk_used_pct"] = round(used_disk / overview["total_disk_mb"] * 100, 1)
-    if overview["total_memory_mb"] > 0:
+    if not memory_rows:
+        overview["total_memory_mb"] = None
+        overview["used_memory_mb"] = None
+    elif overview["total_memory_mb"] > 0:
         overview["memory_used_pct"] = round(overview["used_memory_mb"] / overview["total_memory_mb"] * 100, 1)
     return overview
 
@@ -5802,14 +6260,39 @@ def build_cluster_overview_from_topology(cluster_topology: dict, parsed_nodes: l
     return overview
 
 
+def _has_unlabeled_engine_memory(overview: dict) -> bool:
+    """Saved overview built without MV_NODES before ``memory_source`` existed.
+
+    Those builds copied host `free` RAM (node directories) or placeholder zeros
+    (clusterTopology rows) into the engine memory fields.
+    """
+    return "memory_source" not in overview and overview.get("topology_source") in (
+        "node_directories", "cluster_topology",
+    )
+
+
+def _without_engine_memory(overview: dict) -> dict:
+    details = [
+        {**row, "max_memory_mb": None, "memory_used_mb": None,
+         "table_memory_used_mb": None, "memory_source": None}
+        if isinstance(row, dict) else row
+        for row in _as_row_list(overview.get("nodes_detail"))
+    ]
+    corrected = {key: value for key, value in overview.items() if key != "memory_used_pct"}
+    return {**corrected, "total_memory_mb": None, "used_memory_mb": None,
+            "memory_source": None, "nodes_detail": details}
+
+
 def resolve_cluster_overview(payload: dict) -> dict:
-    """Repair missing legacy topology roles from retained SHOW snapshots."""
+    """Repair legacy topology roles and engine memory on read, without writing back."""
     overview = payload.get("cluster_overview") or {}
     details = _as_row_list(overview.get("nodes_detail"))
     if (overview.get("topology") and overview.get("topology_source") != "mv_nodes"
             and (not details or any(_normalize_mv_node_type(row) not in {"MA", "MASTER", "CA", "LEAF", "AGGREGATOR"} for row in details))):
         rebuilt = build_cluster_overview_from_topology(overview["topology"], payload.get("nodes") or [])
         return {**overview, **rebuilt}
+    if _has_unlabeled_engine_memory(overview):
+        return _without_engine_memory(overview)
     return overview
 
 
@@ -5817,14 +6300,15 @@ def build_minimal_cluster_overview(parsed_nodes: list) -> dict:
     """Fallback overview derived from detected node directories.
 
     Used when no MV_NODES snapshot (informationSchemaMvNodes.json) is present but
-    node directories were found. Surfaces node counts, role split, and any memory
-    metrics read from the OS collectors so the dashboard shows basic topology
-    instead of an all-zero state.
+    node directories were found. Surfaces node counts and role split so the
+    dashboard shows basic topology. Engine and table memory stay unknown: OS
+    `free` output describes host RAM, not SingleStore memory, and remains in
+    ``memory_utilization`` as host-scoped values.
     """
     overview = {
         "total_nodes": len(parsed_nodes), "leaves": 0, "aggregators": 0,
         "online_nodes": 0, "offline_nodes": 0,
-        "total_memory_mb": 0, "used_memory_mb": 0,
+        "total_memory_mb": None, "used_memory_mb": None, "memory_source": None,
         "total_disk_mb": 0, "available_disk_mb": 0, "total_cpus": 0,
         "version": None, "nodes_detail": [], "availability_groups": [],
         "topology_source": "node_directories",
@@ -5838,11 +6322,6 @@ def build_minimal_cluster_overview(parsed_nodes: list) -> dict:
         version = node.get("version")
         if not overview["version"] and version:
             overview["version"] = version
-        mem = (node.get("metrics", {}) or {}).get("memory", {}) or {}
-        total_mb = safe_int(mem.get("total_mb", 0))
-        used_mb = safe_int(mem.get("used_mb", 0))
-        overview["total_memory_mb"] += total_mb
-        overview["used_memory_mb"] += used_mb
         overview["nodes_detail"].append({
             "id": node.get("memsql_id", "") or "",
             "ip_addr": node.get("hostname", "") or "",
@@ -5851,18 +6330,15 @@ def build_minimal_cluster_overview(parsed_nodes: list) -> dict:
             "state": "",
             "availability_group": "",
             "num_cpus": 0,
-            "max_memory_mb": total_mb,
-            "memory_used_mb": used_mb,
-            "table_memory_used_mb": 0,
+            "max_memory_mb": None,
+            "memory_used_mb": None,
+            "table_memory_used_mb": None,
+            "memory_source": None,
             "total_disk_mb": 0,
             "available_disk_mb": 0,
             "uptime_seconds": 0,
             "version": version or "",
         })
-    if overview["total_memory_mb"] > 0:
-        overview["memory_used_pct"] = round(
-            overview["used_memory_mb"] / overview["total_memory_mb"] * 100, 1
-        )
     return overview
 
 
@@ -5873,7 +6349,7 @@ def build_config_health(nodes: list) -> dict:
     health = {"os_checks": [], "variable_consistency": {}, "license": None}
 
     # Aggregate OS checks
-    thp_status = {}
+    thp_by_host = {}
     sysctl_checks = {}
     process_limits_checks = {}
 
@@ -5883,10 +6359,12 @@ def build_config_health(nodes: list) -> dict:
         hostname = node["hostname"]
         # THP
         thp = node.get("os_checks", {}).get("thp", {})
-        thp_status[hostname] = thp.get("status", "unknown")
+        thp_by_host[hostname] = thp.get("status", "unknown")
 
         # Sysctl
         for param, check in node.get("os_checks", {}).get("sysctl", {}).items():
+            if check.get("status") == "not_assessed":
+                continue
             if param not in sysctl_checks:
                 sysctl_checks[param] = {}
             sysctl_checks[param][hostname] = check
@@ -5905,20 +6383,23 @@ def build_config_health(nodes: list) -> dict:
     # Build OS checks list
     # THP check — parse_thp() returns status=unknown when the collector
     # directory is missing. That sentinel is not evidence THP is enabled.
-    thp_failures = [h for h, s in thp_status.items() if s == "enabled"]
-    thp_unknown = [h for h, s in thp_status.items() if s == "unknown"]
+    thp_failures = [h for h, s in thp_by_host.items() if s == "enabled"]
+    thp_measured = [h for h, s in thp_by_host.items() if s in ("disabled", "madvise")]
     if thp_failures:
         thp_detail = f"THP enabled on: {', '.join(thp_failures)}"
-    elif thp_unknown and not any(s == "disabled" for s in thp_status.values()):
+        thp_check_status = "fail"
+    elif not thp_measured:
         thp_detail = "THP collector unavailable; status unknown"
+        thp_check_status = "unknown"
     else:
-        thp_detail = "THP disabled on all measured nodes"
+        thp_detail = "THP enabled and defrag read [never] or [madvise] on all measured nodes"
+        thp_check_status = "pass"
     health["os_checks"].append({
         "name": "Transparent Huge Pages",
-        "status": "fail" if thp_failures else "pass",
-        "severity": "critical" if thp_failures else "pass",
+        "status": thp_check_status,
+        "severity": {"fail": "critical", "unknown": "unknown"}.get(thp_check_status, "pass"),
         "detail": thp_detail,
-        "doc_link": "https://docs.singlestore.com/db/v9.0/setup/before-you-start/system-requirements/",
+        "doc_link": SYSTEM_REQUIREMENTS_URL,
         "remediation": "echo never > /sys/kernel/mm/transparent_hugepage/enabled and persist in rc.local / tuned profile."
     })
 
@@ -5935,13 +6416,27 @@ def build_config_health(nodes: list) -> dict:
         })
 
     # Process limits
-    low_nofile = {h: v for h, v in process_limits_checks.items() if 0 < v < 1024000}
+    # open_files_soft is 0 when memsqldProcessLimits is missing or has no nofile line.
+    measured_nofile = {h: v for h, v in process_limits_checks.items() if v > 0}
+    unmeasured_nofile = sorted(h for h in process_limits_checks if h not in measured_nofile)
+    low_nofile = {h: v for h, v in measured_nofile.items() if v < 1024000}
+    if low_nofile:
+        nofile_status = "fail"
+        nofile_detail = f"Low nofile on: {', '.join(f'{h}={v}' for h, v in low_nofile.items())}"
+    elif not measured_nofile:
+        nofile_status = "unknown"
+        nofile_detail = "memsqldProcessLimits collector unavailable; nofile unknown"
+    else:
+        nofile_status = "pass"
+        nofile_detail = "nofile >= 1,024,000 on all measured nodes"
+        if unmeasured_nofile:
+            nofile_detail += f" (not measured: {', '.join(unmeasured_nofile)})"
     health["os_checks"].append({
         "name": "Open Files Limit (nofile)",
-        "status": "fail" if low_nofile else "pass",
-        "severity": "critical" if low_nofile else "pass",
-        "detail": f"Low nofile on: {', '.join(f'{h}={v}' for h,v in low_nofile.items())}" if low_nofile else "nofile >= 1,024,000 on all nodes",
-        "doc_link": "https://docs.singlestore.com/db/v9.0/setup/before-you-start/system-requirements/",
+        "status": nofile_status,
+        "severity": {"fail": "critical", "unknown": "unknown"}.get(nofile_status, "pass"),
+        "detail": nofile_detail,
+        "doc_link": SYSTEM_REQUIREMENTS_URL,
         "remediation": 'Add "memsql soft nofile 1024000" and "memsql hard nofile 1024000" to /etc/security/limits.conf and restart memsqld.'
     })
 
@@ -6010,7 +6505,7 @@ def generate_recommendations(report: dict) -> list:
                 description="THP causes latency spikes and memory fragmentation for SingleStore. This is a critical production configuration issue.",
                 evidence=check["detail"],
                 remediation="echo never > /sys/kernel/mm/transparent_hugepage/enabled and persist in rc.local / tuned profile.",
-                doc_link="https://docs.singlestore.com/db/v9.0/setup/before-you-start/system-requirements/",
+                doc_link=SYSTEM_REQUIREMENTS_URL,
                 related_views=["transparentHugepage"], nodes=[],
             )
 
@@ -6098,10 +6593,10 @@ def generate_recommendations(report: dict) -> list:
         add_rec(
             severity="warning", category="Configuration",
             title="Mixed node versions detected",
-            description=f"Versions: {', '.join(sorted(versions))}. Do not leave the cluster in mixed-version state for >1 hour.",
+            description=f"Versions: {', '.join(sorted(versions))}. SingleStore recommends the same version on all hosts and nodes.",
             evidence="MV_NODES VERSION column",
-            remediation="Complete or rollback the in-progress upgrade. Do not leave the cluster in mixed-version state for >1 hour.",
-            doc_link="https://docs.singlestore.com/db/v9.0/user-and-cluster-administration/cluster-management/upgrade/",
+            remediation="Run the same SingleStore version on every host and node.",
+            doc_link=SDB_REPORT_CHECK_URL,
             related_views=["MV_NODES", "MV_VERSION_HISTORY"], nodes=[],
         )
 
@@ -6113,8 +6608,8 @@ def generate_recommendations(report: dict) -> list:
                 title="Open files limit (nofile) too low",
                 description="SingleStore requires high file descriptor limits. Insufficient limits cause failures under load, especially for columnstore workloads.",
                 evidence=check["detail"],
-                remediation='Add "memsql soft nofile 1000000" and "memsql hard nofile 1000000" to /etc/security/limits.conf and restart memsqld.',
-                doc_link="https://docs.singlestore.com/db/v9.0/setup/before-you-start/system-requirements/",
+                remediation='Add "memsql soft nofile 1024000" and "memsql hard nofile 1024000" to /etc/security/limits.conf and restart memsqld.',
+                doc_link=SYSTEM_REQUIREMENTS_URL,
                 related_views=["memsqldProcessLimits", "securityLimits"], nodes=[],
             )
 
@@ -6141,7 +6636,7 @@ def generate_recommendations(report: dict) -> list:
                     )
             except Exception as exc:
                 logger.debug("parser: ignoring non-fatal error", exc_info=exc)
-    elif not backups:
+    elif collector_status(report, "backup_history") == CAPTURED_EMPTY:
         add_rec(
             severity="warning", category="Backup",
             title="No backup history found",
@@ -6167,14 +6662,16 @@ def generate_recommendations(report: dict) -> list:
                 doc_link="https://docs.singlestore.com/db/v9.0/user-and-cluster-administration/cluster-management/memory-management/",
                 related_views=["free", "MV_SYSINFO_MEM", "showVariables"], nodes=[hostname],
             )
-        if mem.get("swap_used_mb", 0) > 0:
+        # Toolbox swapUsage: <5% recommended, >5% caution, >10% not recommended.
+        swap_used_pct = mem.get("swap_used_pct")
+        if isinstance(swap_used_pct, (int, float)) and swap_used_pct > 5:
             add_rec(
-                severity="warning", category="Memory",
-                title=f"Swap usage on {hostname} ({mem.get('swap_used_mb', 0)} MB)",
-                description="Any swap usage on a SingleStore node indicates memory pressure has spilled to disk, degrading query performance.",
-                evidence=f"free -m: swap used={mem.get('swap_used_mb', 0)} MB",
-                remediation="Investigate memory pressure. Consider vm.swappiness=0 and adding RAM.",
-                doc_link="https://docs.singlestore.com/db/v9.0/user-and-cluster-administration/cluster-management/memory-management/",
+                severity="critical" if swap_used_pct > 10 else "warning", category="Memory",
+                title=f"Swap usage on {hostname} ({swap_used_pct}% of swap)",
+                description="Swap in active use above 5% indicates the host may be under memory pressure.",
+                evidence=f"free -m: swap used={mem.get('swap_used_mb', 0)} MB ({swap_used_pct}%)",
+                remediation="Investigate memory pressure and add RAM or reduce memory use. Keep vm.swappiness between 1 and 10; never set it to 0.",
+                doc_link=SYSTEM_REQUIREMENTS_URL,
                 related_views=["free", "sysctl"], nodes=[hostname],
             )
 

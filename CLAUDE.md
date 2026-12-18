@@ -371,3 +371,8 @@ Key routing rules:
 - Save progress → invoke /context-save
 - Resume context → invoke /context-restore
 - Author a backlog-ready spec/issue → invoke /spec
+
+
+## Native arm64 build and bounded memory (notes)
+- macOS desktop builds are single-architecture and native (`S2RS_TARGET_ARCH`); the backend is a PyInstaller onedir bundle; see `PACKAGING.md`. Do not reintroduce `PYI_TMPDIR` or an onefile backend.
+- `LocalReportStore._payload_cache` is a `bounded_cache.BoundedLRUCache` (entries and estimated bytes; env `S2RS_PAYLOAD_CACHE_ENTRIES`, `S2RS_PAYLOAD_CACHE_MB`). New module-level caches must be bounded and released on report delete. `GET /api/metrics/memory` exposes counters only. New runtime backend modules must be added to `_RUNTIME_SOURCE_FILES` in `backend/s2rs-backend.spec`.

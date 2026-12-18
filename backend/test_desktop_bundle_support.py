@@ -73,3 +73,23 @@ def test_sync_bundle_runtime_sources_copies_and_purges_stale_paths(tmp_path: Pat
 
     assert not (extracted / "stale.py").exists()
     assert not (extracted / "legacy_pkg").exists()
+
+
+def test_sync_bundle_runtime_sources_keeps_bytecode_caches_but_purges_stale_trees(tmp_path: Path):
+    bundle = tmp_path / "bundle_backend"
+    extracted = tmp_path / "extracted"
+
+    _write(bundle / "server.py", "app = object()\n")
+    _write(bundle / "services" / "__init__.py")
+    _write(bundle / "services" / "analysis_jobs.py")
+
+    _write(extracted / "__pycache__" / "app.cpython-311.pyc", "cache")
+    _write(extracted / "services" / "__pycache__" / "analysis_jobs.cpython-311.pyc", "cache")
+    _write(extracted / "legacy_pkg" / "old.py")
+    _write(extracted / "legacy_pkg" / "__pycache__" / "old.cpython-311.pyc", "cache")
+
+    sync_bundle_runtime_sources(str(bundle), str(extracted))
+
+    assert (extracted / "__pycache__" / "app.cpython-311.pyc").is_file()
+    assert (extracted / "services" / "__pycache__" / "analysis_jobs.cpython-311.pyc").is_file()
+    assert not (extracted / "legacy_pkg").exists()
