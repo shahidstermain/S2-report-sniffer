@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 from finding_presentation import historical_advice_text, project_saved_findings
-from report_coverage import report_assessment_status, score_label
+from report_coverage import EVALUATED_STATUSES, PARTIAL, collector_status, report_assessment_status, score_label
 from superchecker import compute_diff
 
 
@@ -212,6 +212,90 @@ def build_capabilities(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "mode": mode,
         "partial": mode == "sparse" or not all(sources.values()),
+        "engine_version": version or None,
+        "version_support": _version_support(version),
+        "features": features,
+    }
+
+
+# Dashboard tab -> collectors that power it, and saved payload keys showing it has data anyway.
+# "charts" and "recommendations" have no single source collector, so they are always available.
+_BUNDLE_FEATURE_SOURCES: dict[str, tuple[str, ...]] = {
+    "overview": ("mv_nodes", "cluster_status"),
+    "nodes": ("mv_nodes", "cluster_status", "show_variables", "tracelogs", "free", "df"),
+    "storage": ("df", "cluster_status"),
+    "queries": ("processlist",),
+    "logs": ("tracelogs",),
+    "log-search": ("tracelogs",),
+    "config": ("show_variables",),
+}
+_BUNDLE_FEATURE_DATA: dict[str, tuple[str | tuple[str, tuple[str, ...]], ...]] = {
+    "overview": ("cluster_overview", "nodes"),
+    "nodes": ("nodes",),
+    "storage": ("storage", "database_disk_usage", "databases", "table_storage"),
+    "queries": (
+        "queries",
+        ("query_patterns", ("slow_queries", "runaway_queries", "top_by_memory", "repeated_patterns")),
+        ("query_analysis", ("long_running", "runaway_patterns", "lock_holders")),
+    ),
+    "logs": ("logs", "log_count", "log_summary"),
+    "log-search": ("logs", "log_count", "extracted_path"),
+}
+_BUNDLE_FEATURE_ORDER = (
+    "overview", "charts", "nodes", "storage", "queries", "logs", "log-search", "config", "recommendations",
+)
+
+
+def _bundle_feature_has_data(payload: dict[str, Any], feature: str) -> bool:
+    if feature == "config":
+        return any(
+            isinstance(node, dict) and (node.get("show_variables") or node.get("config"))
+            for node in payload.get("nodes") or []
+        )
+    for source in _BUNDLE_FEATURE_DATA.get(feature, ()):
+        if isinstance(source, str):
+            if payload.get(source):
+                return True
+            continue
+        # Analytics blocks keep empty skeleton keys, so only their row lists count as data.
+        key, row_keys = source
+        block = payload.get(key)
+        if isinstance(block, dict) and any(block.get(row_key) for row_key in row_keys):
+            return True
+    return False
+
+
+def build_bundle_capabilities(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Capabilities for a full Cluster Report, computed from its recorded collector coverage.
+
+    A tab is unavailable only when every collector behind it is verified absent, unreadable,
+    or unsupported and the report holds no data for it either. Collectors with unrecorded
+    status, and tabs with no single source collector, stay available. Returns ``None`` when
+    the report recorded no coverage, so callers keep any stored value.
+    """
+    coverage = payload.get("collector_coverage")
+    if not isinstance(coverage, dict) or not coverage:
+        return None
+    features: dict[str, dict[str, Any]] = {}
+    for feature in _BUNDLE_FEATURE_ORDER:
+        sources = _BUNDLE_FEATURE_SOURCES.get(feature, ())
+        statuses = [collector_status(payload, name) for name in sources]
+        known = [status for status in statuses if status is not None]
+        verified_missing = (
+            bool(known)
+            and len(known) == len(statuses)
+            and not any(status in EVALUATED_STATUSES or status == PARTIAL for status in known)
+            and not _bundle_feature_has_data(payload, feature)
+        )
+        if verified_missing:
+            reason = f"Missing {', '.join(sources)} collector output in this input"
+        else:
+            reason = "Available"
+        features[feature] = {"available": not verified_missing, "reason": reason}
+    version = _engine_version(payload)
+    return {
+        "mode": "bundle",
+        "partial": not all(state["available"] for state in features.values()),
         "engine_version": version or None,
         "version_support": _version_support(version),
         "features": features,

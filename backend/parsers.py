@@ -1244,6 +1244,12 @@ def _sparse_capabilities(result: dict) -> dict:
     return build_capabilities(result)
 
 
+def _bundle_capabilities(result: dict) -> dict | None:
+    from product_features import build_bundle_capabilities  # product_features imports superchecker, which imports parsers
+
+    return build_bundle_capabilities(result)
+
+
 def parse_single_compressed_file(file_path: str, report_name: str | None = None, log_spool=None) -> dict:
     """A gunzipped file with no Cluster Report root: a sparse input if supported, otherwise unsupported."""
     path = Path(file_path)
@@ -1613,6 +1619,10 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
     # Generate recommendations (with incident clusters)
     result["recommendations"], result["incident_clusters"] = generate_recommendations_with_clusters(result)
     result["analysis_revision"] = ANALYSIS_REVISION
+    # Tabs are disabled only for collectors verified absent; see build_bundle_capabilities.
+    bundle_capabilities = _bundle_capabilities(result)
+    if bundle_capabilities is not None:
+        result["capabilities"] = bundle_capabilities
     if result["incident_clusters"]:
         try:
             from investigation import enrich_incident_clusters_with_logs

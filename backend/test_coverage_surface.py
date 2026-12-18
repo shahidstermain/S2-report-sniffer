@@ -254,12 +254,14 @@ class AnalyzedCoverageViewTests(unittest.TestCase):
         self.assertIn("Finding Severity Index (Sniffer) not scored", slack["title"])
         self.assertNotIn("None", slack["title"])
 
-    def test_bundle_without_recorded_capabilities_returns_null(self):
+    def test_full_archive_capabilities_come_from_collector_coverage(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             result = self._analyze(write_coverage_fixture(Path(temp_dir) / "report"), "directory")
         overview = result["overview"]
         self.assertEqual("bundle", overview["input_mode"])
-        self.assertIsNone(overview["capabilities"])
+        features = overview["capabilities"]["features"]
+        self.assertTrue(features["overview"]["available"])
+        self.assertFalse(features["queries"]["available"])
         coverage = overview["coverage"]
         self.assertEqual(PARTIAL, coverage["assessment_status"])
         self.assertEqual("observed_findings", coverage["score_scope"])
