@@ -9,6 +9,10 @@ from typing import Callable
 
 _RUNTIME_PACKAGE_DIRS = ("services", "local_ai")
 _RUNTIME_MIGRATIONS_DIR = "migrations"
+# Bytecode caches written next to the synced sources. Keeping them lets the next
+# launch skip recompiling unchanged modules; Python validates each .pyc against
+# the source mtime and size, and copy2() preserves the bundle's mtime.
+_BYTECODE_CACHE_DIR = "__pycache__"
 
 
 def _is_runtime_root_module(filename: str) -> bool:
@@ -71,6 +75,8 @@ def _purge_stale_runtime_tree(extracted_dir: Path, expected_relative_files: set[
     for root, dirs, files in os.walk(extracted_dir, topdown=False):
         rel_root = os.path.relpath(root, extracted_dir)
         rel_root = "" if rel_root == "." else rel_root
+        if _BYTECODE_CACHE_DIR in Path(rel_root).parts:
+            continue
 
         for filename in files:
             rel_path = f"{rel_root}/{filename}" if rel_root else filename
@@ -78,6 +84,8 @@ def _purge_stale_runtime_tree(extracted_dir: Path, expected_relative_files: set[
                 os.remove(Path(root) / filename)
 
         for dirname in dirs:
+            if dirname == _BYTECODE_CACHE_DIR:
+                continue
             rel_dir = f"{rel_root}/{dirname}" if rel_root else dirname
             dir_path = Path(root) / dirname
             if rel_dir not in expected_dirs:

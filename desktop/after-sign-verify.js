@@ -46,6 +46,40 @@ function isDeveloperIdBuild() {
   return Boolean(process.env.CSC_LINK || process.env.APPLE_TEAM_ID);
 }
 
+// Ad-hoc signature for every Mach-O under the PyInstaller backend directory
+// (the executable and the interpreter/extension modules in _internal/). The
+// seal of the app bundle covers these files as resources, so they must be final
+// before the bundle itself is signed.
+function listBackendMachOFiles(backendDir) {
+  const found = [];
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && isMachO(full)) {
+        found.push(full);
+      }
+    }
+  };
+  walk(backendDir);
+  return found;
+}
+
+function isMachO(filePath) {
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const head = Buffer.alloc(4);
+    if (fs.readSync(fd, head, 0, 4, 0) < 4) return false;
+    const magic = head.readUInt32BE(0);
+    // 64-bit thin (either byte order) or a fat header (0xCAFEBABE also matches Java class files,
+    // which a PyInstaller backend directory does not contain).
+    return [0xfeedfacf, 0xcffaedfe, 0xcafebabe, 0xcafebabf].includes(magic);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function adHocSign(targetPath, { deep = false, entitlements = null } = {}) {
   const args = ['--force', '--sign', '-', '--timestamp=none'];
   if (deep) args.splice(1, 0, '--deep');
@@ -67,7 +101,8 @@ exports.default = async function afterSign(context) {
   }
 
   const entitlements = path.join(__dirname, 'assets', 'entitlements.mac.plist');
-  const backendPath = path.join(appPath, 'Contents', 'Resources', 'backend', 's2rs-backend');
+  const backendDir = path.join(appPath, 'Contents', 'Resources', 'backend');
+  const backendPath = path.join(backendDir, 's2rs-backend');
 
   try {
     execFileSync('/usr/bin/xattr', ['-cr', appPath]);
@@ -89,8 +124,11 @@ exports.default = async function afterSign(context) {
   // Unsigned / internal distribution: always reseal with ad-hoc identity.
   console.log('afterSign: applying ad-hoc app-bundle signature (unsigned distribution build)');
 
-  if (fs.existsSync(backendPath)) {
-    adHocSign(backendPath);
+  if (fs.existsSync(backendDir)) {
+    for (const machO of listBackendMachOFiles(backendDir)) {
+      // Only the launcher needs the app entitlements; libraries inherit its process.
+      adHocSign(machO, machO === backendPath ? { entitlements } : {});
+    }
   }
 
   adHocSign(appPath, { deep: true, entitlements });

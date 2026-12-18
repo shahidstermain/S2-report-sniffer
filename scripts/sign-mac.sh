@@ -30,11 +30,15 @@ for helper in "$APP_PATH"/Contents/Frameworks/*.app; do
   codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID" "$helper"
 done
 
-# Sign the backend binary
-BACKEND_BIN="$APP_PATH/Contents/Resources/backend/s2rs-backend"
-if [[ -f "$BACKEND_BIN" ]]; then
-  echo "  Signing: s2rs-backend"
-  codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID" "$BACKEND_BIN"
+# Sign every Mach-O in the onedir backend (launcher, Python runtime, extension modules)
+BACKEND_DIR="$APP_PATH/Contents/Resources/backend"
+if [[ -d "$BACKEND_DIR" ]]; then
+  echo "  Signing: backend Mach-O files"
+  while IFS= read -r -d '' file; do
+    if [[ "$(file -b "$file")" == *"Mach-O"* ]]; then
+      codesign --force --options runtime --timestamp --sign "$APPLE_DEVELOPER_ID" "$file"
+    fi
+  done < <(/usr/bin/find "$BACKEND_DIR" -type f -print0)
 fi
 
 echo "▸ Signing main .app bundle..."

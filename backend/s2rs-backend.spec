@@ -1,4 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
+import platform
+import sys
 from pathlib import Path
 
 block_cipher = None
@@ -6,6 +9,7 @@ _SOURCE_DIR = Path(SPEC).resolve().parent
 _RUNTIME_SOURCE_FILES = (
     'api_models.py',
     'archive_security.py',
+    'bounded_cache.py',
     'desktop_entry.py',
     'desktop_runtime_lock.py',
     'disk_reclamation.py',
@@ -36,6 +40,36 @@ _RUNTIME_SOURCE_FILES = (
 _MIGRATION_SOURCE_FILES = (
     '001_add_recommendations_metadata.py',
 )
+
+
+def _resolve_target_arch():
+    """Pin the macOS build to one explicit architecture.
+
+    ``S2RS_TARGET_ARCH`` (arm64 or x86_64) defaults to the interpreter that is
+    running PyInstaller. PyInstaller cannot cross-compile, so the request must
+    match that interpreter: an x86_64 Python (for example under Rosetta 2) can
+    never produce an arm64 bundle. Non-macOS builds are left at the PyInstaller
+    default.
+    """
+    if sys.platform != 'darwin':
+        return None
+    aliases = {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'x86_64', 'x64': 'x86_64', 'amd64': 'x86_64'}
+    host = aliases.get(platform.machine().lower())
+    requested = aliases.get(os.environ.get('S2RS_TARGET_ARCH', host or '').strip().lower())
+    if host is None or requested is None:
+        raise SystemExit(
+            f"Unsupported macOS architecture: interpreter={platform.machine()!r} "
+            f"S2RS_TARGET_ARCH={os.environ.get('S2RS_TARGET_ARCH')!r} (use arm64 or x86_64)"
+        )
+    if requested != host:
+        raise SystemExit(
+            f"S2RS_TARGET_ARCH={requested} but this Python is {host}. PyInstaller cannot cross-compile; "
+            f"run a native {requested} Python (not under Rosetta 2)."
+        )
+    return requested
+
+
+_TARGET_ARCH = _resolve_target_arch()
 
 
 def _collect_backend_datas():
@@ -151,6 +185,7 @@ a = Analysis(
         'log_timeline',
         'api_models',
         'archive_security',
+        'bounded_cache',
         'services.analysis_jobs',
         'services.isolated_parser',
         'local_ai.service',
@@ -183,23 +218,33 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
+# One-directory layout: the interpreter, extension modules and data stay on disk
+# next to the executable (dist/backend/s2rs-backend + dist/backend/_internal)
+# instead of being unpacked into a temp directory on every launch.
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='s2rs-backend',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    upx_exclude=[],
-    runtime_tmpdir=None,
     console=True,
     disable_windowed_traceback=False,
     argv_emulation=False,
-    target_arch=None,
+    target_arch=_TARGET_ARCH,
     codesign_identity=None,
     entitlements_file=None,
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name='s2rs-backend',
 )
