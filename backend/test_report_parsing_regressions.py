@@ -23,6 +23,7 @@ from parsers import (
     parse_sdb_json_table,
     read_stdout,
 )
+from product_features import anonymize_report
 
 
 class TestJsonRowExtraction(unittest.TestCase):
@@ -363,6 +364,165 @@ class TestDfDashSizeEnrichment(unittest.TestCase):
         self.assertEqual(parsed["raw_node_count"], 1)
         detail = parsed["cluster_overview"]["nodes_detail"][0]
         self.assertGreater(detail["total_disk_mb"], 0)
+
+
+def free_stdout(total_mb: int, used_mb: int) -> str:
+    available = total_mb - used_mb
+    return (
+        "              total        used        free      shared  buff/cache   available\n"
+        f"Mem:          {total_mb}       {used_mb}         {available}          0           0  {available}\n"
+        "Swap:             0           0           0\n"
+    )
+
+
+def write_memory_fixture(report: Path, layout: str) -> Path:
+    """Write a Cluster Report directory for one memory-provenance layout.
+
+    ``os_only``: two hosts with ``free`` output and no MV_NODES (host RAM 95% used).
+    ``engine_only``: MV_NODES on the MA and no ``free`` output.
+    ``colocated``: an MA and a leaf on ``host1`` sharing one host's ``free`` output.
+    """
+    (report / "globalInfo").mkdir(parents=True)
+    if layout == "os_only":
+        for dirname in ("host-a-MA", "host-b-LEAF"):
+            node = report / dirname
+            node.mkdir()
+            (node / "free_stdout").write_text(free_stdout(16000, 15200))
+        return report
+    mv_rows = [
+        {"ID": 1, "IP_ADDR": "host1", "PORT": 3306, "TYPE": "MA", "STATE": "online",
+         "MAX_MEMORY_MB": 8000, "MEMORY_USED_MB": 7600, "TABLE_MEMORY_USED_MB": 5000},
+        {"ID": 2, "IP_ADDR": "host1" if layout == "colocated" else "host2", "PORT": 3307,
+         "TYPE": "LEAF", "STATE": "online",
+         "MAX_MEMORY_MB": 6000, "MEMORY_USED_MB": 1200, "TABLE_MEMORY_USED_MB": 200},
+    ]
+    if layout == "engine_only":
+        dirs = ("host1-MA", "host2-LEAF")
+    elif layout == "colocated":
+        dirs = ("host1-MA", "host1-LEAF")
+    else:
+        raise ValueError(layout)
+    for dirname in dirs:
+        node = report / dirname
+        node.mkdir()
+        if dirname.endswith("-MA"):
+            (node / "informationSchemaMvNodes.json").write_text(json.dumps({"rows": mv_rows}))
+        if layout == "colocated":
+            (node / "free_stdout").write_text(free_stdout(16000, 8000))
+    return report
+
+
+def write_max_memory_fixture(report: Path, *, kubernetes: bool) -> Path:
+    """One leaf whose maximum_memory (95,000 MB) exceeds the self-managed ceiling for 100,000 MB host RAM."""
+    (report / "globalInfo").mkdir(parents=True)
+    if kubernetes:
+        (report / "kube-metadata").mkdir()
+    node = report / "leaf-1-LEAF"
+    node.mkdir()
+    (node / "free_stdout").write_text(free_stdout(100000, 20000))
+    (node / "showVariables.json").write_text(json.dumps([{"rows": [
+        {"Variable_name": "maximum_memory", "Value": "95000"},
+    ]}]))
+    return report
+
+
+MEMORY_PRESSURE_CHECKERS = {"memoryUtilizationCritical", "memoryUtilizationWarning", "usedClusterCapacity"}
+
+
+class TestMemoryProvenance(unittest.TestCase):
+    def _parse(self, layout: str) -> dict:
+        root = Path(tempfile.mkdtemp(prefix=f"s2rs_mem_{layout}_"))
+        return parse_report_directory(str(write_memory_fixture(root / "report", layout)), layout)
+
+    def test_os_only_report_leaves_engine_memory_unknown(self):
+        parsed = self._parse("os_only")
+        co = parsed["cluster_overview"]
+        self.assertEqual(co["topology_source"], "node_directories")
+        self.assertIsNone(co["memory_source"])
+        self.assertIsNone(co["total_memory_mb"])
+        self.assertIsNone(co["used_memory_mb"])
+        self.assertIsNone(co.get("memory_used_pct"))
+        for detail in co["nodes_detail"]:
+            self.assertIsNone(detail["max_memory_mb"])
+            self.assertIsNone(detail["memory_used_mb"])
+            self.assertIsNone(detail["table_memory_used_mb"])
+            self.assertIsNone(detail["memory_source"])
+        mu = parsed["memory_utilization"]
+        row = mu["per_node"]["host-a"]
+        self.assertIsNone(row["engine_used_pct"])
+        self.assertIsNone(row["engine_max_mb"])
+        self.assertIsNone(row["engine_memory_source"])
+        self.assertEqual(row["os_used_pct"], 95.0)
+        self.assertEqual(row["os_memory_source"], "free")
+        self.assertEqual(row["os_memory_scope"], "host")
+        self.assertIsNone(mu["cluster_summary"]["avg_engine_used_pct"])
+        self.assertEqual(mu["cluster_summary"]["nodes_over_90pct"], 0)
+        emitted = {f["checker_id"] for f in parsed["recommendations"]}
+        self.assertEqual(set(), emitted & MEMORY_PRESSURE_CHECKERS)
+
+    def test_engine_only_report_labels_mv_nodes_memory(self):
+        parsed = self._parse("engine_only")
+        co = parsed["cluster_overview"]
+        self.assertEqual(co["memory_source"], "MV_NODES")
+        self.assertEqual(co["total_memory_mb"], 14000)
+        self.assertEqual(co["used_memory_mb"], 8800)
+        self.assertEqual({d["memory_source"] for d in co["nodes_detail"]}, {"MV_NODES"})
+        row = parsed["memory_utilization"]["per_node"]["host1"]
+        self.assertEqual(row["engine_used_pct"], 95.0)
+        self.assertEqual(row["engine_memory_source"], "MV_NODES")
+        self.assertEqual(row["table_memory_mb"], 5000.0)
+        self.assertEqual(row["non_table_memory_mb"], 2600.0)
+        self.assertEqual(row["table_memory_source"], "MV_NODES")
+        self.assertIsNone(row["os_total_mb"])
+        self.assertIsNone(row["os_memory_source"])
+        emitted = {f["checker_id"] for f in parsed["recommendations"]}
+        self.assertIn("memoryUtilizationCritical", emitted)
+
+    def test_colocated_nodes_share_one_host_ram_total(self):
+        parsed = self._parse("colocated")
+        mu = parsed["memory_utilization"]
+        self.assertEqual(set(mu["per_node"]), {"host1:3306", "host1:3307"})
+        self.assertEqual(mu["per_node"]["host1:3306"]["engine_used_pct"], 95.0)
+        self.assertEqual(mu["per_node"]["host1:3307"]["engine_used_pct"], 20.0)
+        self.assertEqual(mu["cluster_summary"]["total_os_memory_mb"], 16000.0)
+        self.assertEqual(mu["cluster_summary"]["total_engine_memory_mb"], 14000.0)
+        self.assertEqual(parsed["cluster_overview"]["total_memory_mb"], 14000)
+
+    def test_anonymized_colocated_memory_rows_do_not_keep_hostnames(self):
+        cleaned, _manifest = anonymize_report(self._parse("colocated"))
+        text = json.dumps(cleaned["memory_utilization"])
+        self.assertNotIn("host1", text)
+        self.assertEqual(2, len(cleaned["memory_utilization"]["per_node"]))
+
+    def test_topology_without_memory_columns_leaves_engine_memory_unknown(self):
+        topology = {
+            "aggregators": [{"Host": "ma", "Port": 3306, "Master_Aggregator": 1}],
+            "leaves": [{"Host": "leaf", "Port": 3307}],
+        }
+        parsed_nodes = [{"hostname": "ma", "metrics": {"memory": {"total_mb": 1000, "used_mb": 900}}}]
+        overview = build_cluster_overview_from_topology(topology, parsed_nodes)
+        self.assertIsNone(overview["memory_source"])
+        self.assertIsNone(overview["total_memory_mb"])
+        for detail in overview["nodes_detail"]:
+            self.assertIsNone(detail["max_memory_mb"])
+            self.assertIsNone(detail["memory_used_mb"])
+
+    def test_kubernetes_evidence_is_available_before_scoring(self):
+        root = Path(tempfile.mkdtemp(prefix="s2rs_mem_k8s_"))
+        parsed = parse_report_directory(
+            str(write_max_memory_fixture(root / "report", kubernetes=True)), "k8s"
+        )
+        self.assertEqual(parsed["deployment_method"], "Kubernetes Operator")
+        emitted = {f["checker_id"] for f in parsed["recommendations"]}
+        self.assertNotIn("maxMemorySettings", emitted)
+
+    def test_self_managed_maximum_memory_is_still_checked_against_host_ram(self):
+        root = Path(tempfile.mkdtemp(prefix="s2rs_mem_linux_"))
+        parsed = parse_report_directory(
+            str(write_max_memory_fixture(root / "report", kubernetes=False)), "linux"
+        )
+        emitted = {f["checker_id"] for f in parsed["recommendations"]}
+        self.assertIn("maxMemorySettings", emitted)
 
 
 if __name__ == "__main__":

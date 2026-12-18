@@ -1110,7 +1110,12 @@ class _CheckerState:
             return vars_all
         return node.get("show_variables", {}) or {}
 
+    def _is_kubernetes_deployment(self) -> bool:
+        deployment = str(self.report.get("deployment_method") or "").lower()
+        return "kubernetes" in deployment or "operator" in deployment
+
     def _check_cluster_memory_usage(self):
+        host_ram_is_capacity = not self._is_kubernetes_deployment()
         for node in self.report.get("nodes", []):
             host = node.get("hostname", "unknown")
             mem = node.get("metrics", {}).get("memory", {}) or {}
@@ -1122,7 +1127,11 @@ class _CheckerState:
             max_mem_raw = str(vars_map.get("maximum_memory", "0"))
             max_mem_mb = _to_mb(max_mem_raw)
             total_mb = float(mem.get("total_mb", 0) or 0)
-            ratio = (max_mem_mb / total_mb * 100) if total_mb > 0 and max_mem_mb > 0 else 0
+            ratio = (
+                max_mem_mb / total_mb * 100
+                if host_ram_is_capacity and total_mb > 0 and max_mem_mb > 0
+                else 0
+            )
             if ratio > 90 and severity == "warning":
                 severity = "critical"
             rec = f"Node {host}: memory {used_pct:.1f}% used"
@@ -2188,7 +2197,10 @@ class _CheckerState:
                     related_views=["showVariables"],
                     tags={"configuration", "memory"},
                 )
-        for node in self.report.get("nodes", []):
+        # Host `free` is not a pod's memory limit, and the Operator capacity
+        # basis is unverified, so Kubernetes nodes stay unassessed here.
+        ram_nodes = [] if self._is_kubernetes_deployment() else self.report.get("nodes", [])
+        for node in ram_nodes:
             host = node.get("hostname", "unknown")
             mem = node.get("metrics", {}).get("memory", {}) or {}
             total = _to_float(mem.get("total_mb"))
@@ -2196,16 +2208,9 @@ class _CheckerState:
             max_mem = _to_mb(vars_map.get("maximum_memory", 0))
             max_table_mem = _to_mb(vars_map.get("maximum_table_memory", 0))
             if total > 0 and max_mem > 0:
-                deployment = str(self.report.get("deployment_method", "")).lower()
-                is_kubernetes = "kubernetes" in deployment or "operator" in deployment
-                if is_kubernetes:
-                    # Operator ceiling documented by current SYSREQ.
-                    ceiling_mb = max(0.80 * total, total - 10 * 1024)
-                    ceiling_label = "max(0.80 × RAM, RAM − 10 GB)"
-                else:
-                    # Self-managed Toolbox ceiling.
-                    ceiling_mb = max(0.91 * total - (1.0 / 1024.0), total - 10 * 1024)
-                    ceiling_label = "max(0.91 × RAM − 1 MB, RAM − 10 GB)"
+                # Self-managed Toolbox ceiling.
+                ceiling_mb = max(0.91 * total - (1.0 / 1024.0), total - 10 * 1024)
+                ceiling_label = "max(0.91 × RAM − 1 MB, RAM − 10 GB)"
                 if max_mem > ceiling_mb:
                     rec_gb = math.floor(ceiling_mb / 1024)
                     ratio = max_mem / total * 100
@@ -3247,8 +3252,9 @@ class _CheckerState:
             worst = max(swap_nodes, key=lambda x: x[1])
             health_signals.append(f"swap: {worst[0]} at {worst[1]:.1f}%")
 
-        # maximum_memory near RAM ceiling (~90%)
-        for node in self.report.get("nodes") or []:
+        # maximum_memory near RAM ceiling (~90%); host RAM is not a pod limit.
+        ram_nodes = [] if self._is_kubernetes_deployment() else self.report.get("nodes") or []
+        for node in ram_nodes:
             if not isinstance(node, dict):
                 continue
             host = str(node.get("hostname") or "")

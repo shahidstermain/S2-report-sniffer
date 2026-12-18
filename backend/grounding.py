@@ -312,7 +312,9 @@ GROUNDING: dict[str, dict] = {
         "Toolbox requires total maximum_memory below max(0.91 * RAM - 1 MB, "
         "RAM - 10 GB), and maximum_table_memory <91%. The engine's deployment "
         "default is separately max(90% of RAM, RAM - 10 GB). For Kubernetes "
-        "Operator deployments, SYSREQ specifies max(80% of RAM, RAM - 10 GB).",
+        "Operator deployments, SYSREQ specifies max(80% of RAM, RAM - 10 GB); "
+        "Sniffer leaves those unassessed because host free is not the pod "
+        "memory limit.",
     ),
     "consistentMaxMemory": _g(
         DOCUMENTED, MAXMEM,

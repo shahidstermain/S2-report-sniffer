@@ -44,6 +44,8 @@ TEST_DATA_DIR = tempfile.mkdtemp(prefix="s2rs_test_")
 with patch.dict('os.environ', {'MONGO_URL': 'mongodb://localhost:27017', 'S2RS_DATA_DIR': TEST_DATA_DIR}):
     from server import _parse_report_background, app, store
 
+from test_report_parsing_regressions import write_memory_fixture
+
 
 class TestRemovedRoutes(unittest.TestCase):
     def setUp(self):
@@ -1351,6 +1353,142 @@ class TestSavedFindingAdviceProjection(unittest.TestCase):
         self.assertIn("61", packet["prompt"])
         self.assertIn("no time-based expiry", markdown.text)
         self.assertNotIn("SET GLOBAL node_replication_ssl_only=ON;", markdown.text)
+
+
+class TestMemoryProvenanceApi(unittest.TestCase):
+    """Engine memory comes only from MV_NODES; host `free` stays host-scoped."""
+
+    def setUp(self):
+        self.client = TestClient(app, raise_server_exceptions=False)
+
+    def _analyze(self, layout: str) -> tuple[dict, dict]:
+        from server import store
+
+        report_id = str(uuid.uuid4())
+        with tempfile.TemporaryDirectory() as temp_dir:
+            report = write_memory_fixture(Path(temp_dir) / "report", layout)
+
+            async def analyze():
+                await store.create_report_stub(report_id, layout, 1, "directory")
+                await _parse_report_background(
+                    report_id, str(report), 1, anonymize=False, report_name=layout,
+                )
+
+            try:
+                asyncio.run(analyze())
+                overview = self.client.get(f"/api/reports/{report_id}/overview")
+                nodes = self.client.get(f"/api/reports/{report_id}/nodes")
+            finally:
+                asyncio.run(store.delete_report(report_id))
+        self.assertEqual(200, overview.status_code, overview.text)
+        self.assertEqual(200, nodes.status_code, nodes.text)
+        return overview.json(), nodes.json()
+
+    def test_os_only_report_reaches_the_api_without_engine_memory(self):
+        overview, nodes = self._analyze("os_only")
+        co = overview["cluster_overview"]
+        self.assertIsNone(co["memory_source"])
+        self.assertIsNone(co["total_memory_mb"])
+        self.assertIsNone(co["used_memory_mb"])
+        self.assertIsNone(co.get("memory_used_pct"))
+        for detail in nodes["cluster_overview"]["nodes_detail"]:
+            self.assertIsNone(detail["max_memory_mb"])
+            self.assertIsNone(detail["memory_used_mb"])
+        row = overview["memory_utilization"]["per_node"]["host-a"]
+        self.assertIsNone(row["engine_used_pct"])
+        self.assertEqual(95.0, row["os_used_pct"])
+        self.assertEqual("free", row["os_memory_source"])
+        self.assertEqual("host", row["os_memory_scope"])
+        emitted = {r["checker_id"] for r in overview["recommendations"]}
+        self.assertNotIn("memoryUtilizationCritical", emitted)
+        self.assertNotIn("usedClusterCapacity", emitted)
+
+    def test_engine_only_report_reaches_the_api_with_mv_nodes_memory(self):
+        overview, nodes = self._analyze("engine_only")
+        self.assertEqual("MV_NODES", overview["cluster_overview"]["memory_source"])
+        self.assertEqual(14000, overview["cluster_overview"]["total_memory_mb"])
+        details = nodes["cluster_overview"]["nodes_detail"]
+        self.assertEqual({8000, 6000}, {d["max_memory_mb"] for d in details})
+        row = overview["memory_utilization"]["per_node"]["host1"]
+        self.assertEqual(95.0, row["engine_used_pct"])
+        self.assertEqual("MV_NODES", row["engine_memory_source"])
+        self.assertIsNone(row["os_memory_source"])
+
+    def test_colocated_report_reaches_the_api_with_host_ram_counted_once(self):
+        overview, _nodes = self._analyze("colocated")
+        mu = overview["memory_utilization"]
+        self.assertEqual({"host1:3306", "host1:3307"}, set(mu["per_node"]))
+        self.assertEqual(16000.0, mu["cluster_summary"]["total_os_memory_mb"])
+        self.assertEqual(14000.0, mu["cluster_summary"]["total_engine_memory_mb"])
+
+    def test_legacy_node_directory_report_hides_host_ram_engine_values_on_read(self):
+        from server import store
+
+        rid = "c0000000-0000-0000-0000-0000000000b2"
+        host_free = {"total_mb": 16000, "used_mb": 15200, "used_pct": 95.0}
+        finding = {
+            "id": 1,
+            "checker_id": "memoryUtilizationCritical",
+            "severity": "critical",
+            "title": "Critical memory pressure heuristic (1 node >90% of maximum_memory)",
+            "evidence": "Nodes: host-a: 95.0%",
+            "risk_score": 88,
+            "nodes": ["host-a"],
+        }
+        payload = {
+            "report_name": "legacy-minimal",
+            "status": "ready",
+            "health_score": 72,
+            "health_grade": "C",
+            "cluster_risk_score": 28,
+            "recommendations": [finding],
+            "nodes": [{"hostname": "host-a", "role": "MA", "metrics": {"memory": host_free}, "free": host_free}],
+            "cluster_overview": {
+                "topology_source": "node_directories",
+                "total_nodes": 1, "aggregators": 1, "leaves": 0,
+                "total_memory_mb": 16000, "used_memory_mb": 15200, "memory_used_pct": 95.0,
+                "nodes_detail": [{
+                    "id": "", "ip_addr": "host-a", "type": "MA",
+                    "max_memory_mb": 16000, "memory_used_mb": 15200, "table_memory_used_mb": 0,
+                }],
+            },
+            "memory_utilization": {
+                "per_node": {"host-a": {
+                    "engine_used_mb": 15200.0, "engine_max_mb": 16000.0, "engine_used_pct": 95.0,
+                    "os_total_mb": 16000.0, "os_used_mb": 15200.0, "os_used_pct": 95.0,
+                    "status": "critical",
+                }},
+                "cluster_summary": {"avg_engine_used_pct": 95.0, "nodes_over_90pct": 1, "nodes_over_80pct": 1},
+            },
+            "extended_diagnostics": {"mv_events_timeline": {"total_count": 1}},
+        }
+        asyncio.run(store.create_report_stub(rid, "legacy-minimal", 1, "directory"))
+        asyncio.run(store.write_report_payload(rid, payload))
+        stored_path = store._report_payload_path(rid)
+        before = stored_path.read_bytes()
+        try:
+            overview = self.client.get(f"/api/reports/{rid}/overview")
+            nodes = self.client.get(f"/api/reports/{rid}/nodes")
+            after = stored_path.read_bytes()
+        finally:
+            asyncio.run(store.delete_report(rid))
+
+        self.assertEqual(before, after)
+        body = overview.json()
+        co = body["cluster_overview"]
+        self.assertIsNone(co["total_memory_mb"])
+        self.assertIsNone(co["used_memory_mb"])
+        self.assertIsNone(co["memory_used_pct"])
+        self.assertIsNone(co["nodes_detail"][0]["max_memory_mb"])
+        self.assertIsNone(nodes.json()["cluster_overview"]["nodes_detail"][0]["memory_used_mb"])
+        row = body["memory_utilization"]["per_node"]["host-a"]
+        self.assertIsNone(row["engine_used_pct"])
+        self.assertEqual(95.0, row["os_used_pct"])
+        self.assertEqual(0, body["memory_utilization"]["cluster_summary"]["nodes_over_90pct"])
+        self.assertEqual(72, body["health_score"])
+        self.assertEqual("C", body["health_grade"])
+        self.assertEqual(28, body["cluster_risk_score"])
+        self.assertEqual(["memoryUtilizationCritical"], [r["checker_id"] for r in body["recommendations"]])
 
 
 if __name__ == "__main__":

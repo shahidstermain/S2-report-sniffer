@@ -173,23 +173,49 @@ class CheckerAlignmentTests(unittest.TestCase):
         self.assertEqual(1, len(disk_findings))
         self.assertIn("/data", disk_findings[0]["evidence"])
 
-    def test_kubernetes_uses_operator_maximum_memory_ceiling(self):
+    def test_kubernetes_maximum_memory_is_not_compared_to_host_ram(self):
         report = {
             "deployment_method": "Kubernetes Operator",
             "nodes": [{
                 "hostname": "leaf-1",
-                "show_variables": {"maximum_memory": 90_000},
+                "show_variables": {"maximum_memory": 99_000, "maximum_table_memory": 95_000},
                 "metrics": {"memory": {"total_mb": 100_000}},
             }],
         }
         findings = _findings_for(report, "_check_versions_license_and_max_memory")
-        maximum_memory = [
-            f for f in findings
-            if f["checker_id"] == "maxMemorySettings"
-            and "maximum_memory=" in f["evidence"]
-        ]
-        self.assertEqual(1, len(maximum_memory))
-        self.assertIn("0.80", maximum_memory[0]["evidence"])
+        self.assertNotIn("maxMemorySettings", {f["checker_id"] for f in findings})
+
+    def test_kubernetes_host_memory_usage_omits_maximum_memory_ratio(self):
+        report = {
+            "deployment_method": "Kubernetes Operator",
+            "nodes": [{
+                "hostname": "leaf-1",
+                "show_variables": {"maximum_memory": 95_000},
+                "metrics": {"memory": {"total_mb": 100_000, "used_pct": 85.0}},
+            }],
+        }
+        findings = _findings_for(report, "_check_cluster_memory_usage")
+        usage = [f for f in findings if f["checker_id"] == "clusterMemoryUsage"]
+        self.assertEqual(1, len(usage))
+        self.assertEqual("warning", usage[0]["severity"])
+        self.assertNotIn("ratio", usage[0]["evidence"])
+
+    def test_kubernetes_reclamation_signal_does_not_use_host_ram(self):
+        def report(method):
+            return {
+                "deployment_method": method,
+                "cluster_overhead": {"used_disk_bytes": 100, "unreferenced_blobs_bytes": 90},
+                "nodes": [{
+                    "hostname": "leaf-1",
+                    "show_variables": {"maximum_memory_mb": 95_000},
+                    "metrics": {"memory": {"total_mb": 100_000}},
+                }],
+            }
+
+        self_managed = _findings_for(report("Linux (sdb-deploy)"), "_check_reclamation_stalled")
+        kubernetes = _findings_for(report("Kubernetes Operator"), "_check_reclamation_stalled")
+        self.assertIn("reclamationStalled", {f["checker_id"] for f in self_managed})
+        self.assertNotIn("reclamationStalled", {f["checker_id"] for f in kubernetes})
 
     def test_maximum_table_memory_must_stay_below_91_percent(self):
         report = {

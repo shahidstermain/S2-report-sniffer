@@ -2200,6 +2200,63 @@ class TestExtractMemoryUtilizationTrend(unittest.TestCase):
         self.assertTrue(result["cluster_summary"]["os_metrics_available"])
         self.assertFalse(result["cluster_summary"]["engine_metrics_available"])
 
+    def test_host_free_is_never_reported_as_engine_memory(self):
+        nodes = [{
+            "hostname": "node1",
+            "metrics": {"memory": {"total_mb": 16000, "used_mb": 15200, "used_pct": 95.0}},
+        }]
+        overview = {"nodes_detail": [{"ip_addr": "node1"}]}
+        result = extract_memory_utilization_trend(nodes, overview)
+        row = result["per_node"]["node1"]
+        self.assertIsNone(row["engine_used_mb"])
+        self.assertIsNone(row["engine_max_mb"])
+        self.assertIsNone(row["engine_used_pct"])
+        self.assertIsNone(row["engine_memory_source"])
+        self.assertEqual(row["os_total_mb"], 16000.0)
+        self.assertEqual(row["os_used_pct"], 95.0)
+        self.assertEqual(row["os_memory_source"], "free")
+        self.assertEqual(row["os_memory_scope"], "host")
+        summary = result["cluster_summary"]
+        self.assertEqual(summary["nodes_over_90pct"], 0)
+        self.assertIsNone(summary["total_engine_memory_mb"])
+        self.assertIsNone(summary["engine_memory_source"])
+
+    def test_table_memory_is_unknown_without_its_column(self):
+        nodes = [{"hostname": "node1", "free": {}}]
+        overview = {"nodes_detail": [{"ip_addr": "node1", "memory_used_mb": 4000, "max_memory_mb": 8000}]}
+        row = extract_memory_utilization_trend(nodes, overview)["per_node"]["node1"]
+        self.assertEqual(row["engine_used_pct"], 50.0)
+        self.assertEqual(row["engine_memory_source"], "MV_NODES")
+        self.assertIsNone(row["table_memory_mb"])
+        self.assertIsNone(row["non_table_memory_mb"])
+        self.assertIsNone(row["table_memory_source"])
+        self.assertIsNone(row["os_memory_source"])
+
+    def test_colocated_nodes_keep_engine_rows_and_count_host_ram_once(self):
+        free = {"total_mb": 16000, "used_mb": 8000, "used_pct": 50.0}
+        nodes = [
+            {"hostname": "host1", "role": "MA", "free": dict(free)},
+            {"hostname": "host1", "role": "LEAF", "free": dict(free)},
+        ]
+        overview = {"nodes_detail": [
+            {"ip_addr": "host1", "port": 3306, "memory_used_mb": 7600, "max_memory_mb": 8000},
+            {"ip_addr": "host1", "port": 3307, "memory_used_mb": 1200, "max_memory_mb": 6000},
+        ]}
+        result = extract_memory_utilization_trend(nodes, overview)
+        per_node = result["per_node"]
+        self.assertEqual(set(per_node), {"host1:3306", "host1:3307"})
+        self.assertEqual(per_node["host1:3306"]["engine_used_pct"], 95.0)
+        self.assertEqual(per_node["host1:3307"]["engine_used_pct"], 20.0)
+        for row in per_node.values():
+            self.assertEqual(row["host"], "host1")
+            self.assertEqual(row["os_total_mb"], 16000.0)
+        summary = result["cluster_summary"]
+        self.assertEqual(summary["total_os_memory_mb"], 16000.0)
+        self.assertEqual(summary["total_os_used_mb"], 8000.0)
+        self.assertEqual(summary["total_engine_memory_mb"], 14000.0)
+        self.assertEqual(summary["nodes_over_90pct"], 1)
+        self.assertEqual(summary["highest_utilization_node"], "host1:3306")
+
 
 class TestStreamingJsonRows(unittest.TestCase):
     def test_stream_extract_rows_caps_without_full_load(self):

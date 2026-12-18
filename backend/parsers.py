@@ -1513,6 +1513,12 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
         result["blobs_referenced_delta"] = {}
         result["cluster_overhead"] = {}
 
+    # Deployment-specific checks (host RAM vs Kubernetes) need this before scoring.
+    deployment = infer_deployment_method(result["nodes"], result.get("cluster_overview", {}), report_root)
+    result["deployment_method"] = deployment.get("method")
+    result["deployment_confidence"] = deployment.get("confidence")
+    result["deployment_signals"] = deployment.get("signals")
+
     # Generate recommendations (with incident clusters)
     result["recommendations"], result["incident_clusters"] = generate_recommendations_with_clusters(result)
     result["analysis_revision"] = ANALYSIS_REVISION
@@ -4472,9 +4478,19 @@ def resolve_database_disk_usage(payload: dict) -> list:
 
 
 def resolve_memory_utilization(payload: dict) -> dict:
-    """Return per-node memory utilization, recomputing when missing or empty."""
+    """Return per-node memory utilization, recomputing when missing, empty, or legacy.
+
+    A saved overview built without MV_NODES before ``memory_source`` existed
+    produced engine values from host `free`; those are recomputed on read from
+    the saved nodes and never written back.
+    """
     existing = payload.get("memory_utilization") or {}
     per_node = existing.get("per_node") or {}
+    if (per_node and payload.get("nodes")
+            and _has_unlabeled_engine_memory(payload.get("cluster_overview") or {})):
+        computed = extract_memory_utilization_trend(payload["nodes"], resolve_cluster_overview(payload))
+        if computed.get("per_node"):
+            return computed
     if isinstance(per_node, dict) and per_node:
         return existing
     if isinstance(per_node, list) and per_node:
@@ -5297,26 +5313,129 @@ def build_extended_diagnostics(
     return result
 
 
+ENGINE_MEMORY_SOURCE = "MV_NODES"
+HOST_MEMORY_SOURCE = "free"
+# `free` reads the memory visible to the collector's host or VM. Inside a
+# Kubernetes pod it is not the container memory limit.
+HOST_MEMORY_SCOPE = "host"
+
+
+def _optional_mb(value) -> float | None:
+    return _safe_float_val(value) if value is not None else None
+
+
+def _round_mb(value: float | None) -> float | None:
+    return round(value, 1) if value is not None else None
+
+
+def _used_pct(explicit, used: float | None, total: float | None) -> float | None:
+    if explicit is not None:
+        return _safe_float_val(explicit)
+    if total and total > 0 and used is not None:
+        return round(used / total * 100, 1)
+    return None
+
+
+def _host_memory(free_data: dict) -> dict:
+    """Host RAM and swap from `free`. Never a SingleStore engine value."""
+    total = _optional_mb(free_data.get("total_mb"))
+    used = _optional_mb(free_data.get("used_mb"))
+    swap_total = _optional_mb(free_data.get("swap_total_mb"))
+    swap_used = _optional_mb(free_data.get("swap_used_mb"))
+    memory = {
+        "os_total_mb": total,
+        "os_used_mb": used,
+        "os_available_mb": _optional_mb(free_data.get("available_mb")),
+        "os_used_pct": _used_pct(free_data.get("used_pct"), used, total),
+        "swap_total_mb": swap_total,
+        "swap_used_mb": swap_used,
+        "swap_used_pct": _used_pct(free_data.get("swap_used_pct"), swap_used, swap_total),
+    }
+    observed = any(value is not None for value in memory.values())
+    memory["os_memory_source"] = HOST_MEMORY_SOURCE if observed else None
+    memory["os_memory_scope"] = HOST_MEMORY_SCOPE if observed else None
+    return memory
+
+
+def _engine_memory(detail: dict | None) -> dict:
+    """Engine and table memory from one MV_NODES row; unknown when a column is absent."""
+    detail = detail or {}
+    used = _optional_mb(detail.get("memory_used_mb"))
+    maximum = _optional_mb(detail.get("max_memory_mb"))
+    table = _optional_mb(detail.get("table_memory_used_mb"))
+    source = detail.get("memory_source", ENGINE_MEMORY_SOURCE)
+    return {
+        "engine_used_mb": used,
+        "engine_max_mb": maximum,
+        "engine_used_pct": (
+            round(used / maximum * 100, 1) if maximum and maximum > 0 and used is not None else None
+        ),
+        "table_memory_mb": table,
+        "non_table_memory_mb": (
+            max(0.0, used - table) if used is not None and table is not None else None
+        ),
+        "engine_memory_source": source if used is not None or maximum is not None else None,
+        "table_memory_source": source if table is not None else None,
+    }
+
+
+def _memory_status(engine_pct: float | None, os_pct: float | None, swap_pct: float | None) -> str:
+    # Swap thresholds per SingleStore Toolbox: >5% caution, >10% not recommended.
+    if engine_pct is None and os_pct is None and swap_pct is None:
+        return "unknown"
+    if (engine_pct is not None and engine_pct > 90) or (os_pct is not None and os_pct > 90) or (
+        swap_pct is not None and swap_pct > 10
+    ):
+        return "critical"
+    if (engine_pct is not None and engine_pct > 80) or (os_pct is not None and os_pct > 80) or (
+        swap_pct is not None and swap_pct > 5
+    ):
+        return "warning"
+    return "healthy"
+
+
+def _engine_row_keys(host: str, rows: list) -> list:
+    """Key one engine row by host; colocated rows on one host by ``host:port``."""
+    if len(rows) <= 1:
+        return [(host, rows[0] if rows else None)]
+    keyed = []
+    for index, detail in enumerate(rows, start=1):
+        suffix = str(detail.get("port") or "").strip() or str(detail.get("id") or "").strip() or str(index)
+        keyed.append((f"{host}:{suffix}", detail))
+    return keyed
+
+
 def extract_memory_utilization_trend(nodes: list, cluster_overview: dict) -> dict:
-    """Per-node memory utilization summary combining MV_NODES + OS-level memory.
+    """Per-node memory utilization with engine, table, and host memory kept apart.
 
     Support bundles typically contain a single snapshot, not a time series.
-    This function builds a comprehensive per-node memory profile by combining:
-    - SingleStore engine memory (MV_NODES: memory_used_mb / max_memory_mb)
-    - OS-level memory (free_stdout: total/used/available)
-    - Table memory vs total memory (cache vs working set)
-    - Top process memory (top_stdout)
+    Each value keeps its source:
 
-    Returns::
+    - Engine memory (``engine_*``) and table memory come only from MV_NODES
+      (``memory_used_mb`` / ``max_memory_mb`` / ``table_memory_used_mb`` in
+      ``nodes_detail``). Without them they are ``None``; host RAM is never
+      substituted.
+    - Host memory (``os_*`` / ``swap_*``) comes from ``free`` on the node
+      directory's host. It is host-scoped: colocated nodes on one host share
+      it, and cluster totals count each host once. In Kubernetes it is not the
+      container memory limit.
+    - ``non_table_memory_mb`` is engine used minus table memory, only when both
+      are known.
+
+    Rows are keyed by hostname, or ``host:port`` when several MV_NODES rows
+    share one host. Returns::
 
         {
             "per_node": {
-                hostname: {
-                    "engine_used_mb": float,
-                    "engine_max_mb": float,
+                key: {
+                    "host": str,
+                    "engine_used_mb": float | None,
+                    "engine_max_mb": float | None,
                     "engine_used_pct": float | None,
-                    "table_memory_mb": float,
-                    "non_table_memory_mb": float,   # working set = engine - table
+                    "table_memory_mb": float | None,
+                    "non_table_memory_mb": float | None,
+                    "engine_memory_source": "MV_NODES" | None,
+                    "table_memory_source": "MV_NODES" | None,
                     "os_total_mb": float | None,
                     "os_used_mb": float | None,
                     "os_available_mb": float | None,
@@ -5324,6 +5443,8 @@ def extract_memory_utilization_trend(nodes: list, cluster_overview: dict) -> dic
                     "swap_total_mb": float | None,
                     "swap_used_mb": float | None,
                     "swap_used_pct": float | None,
+                    "os_memory_source": "free" | None,
+                    "os_memory_scope": "host" | None,
                     "status": "healthy" | "warning" | "critical" | "unknown",
                     "engine_metrics_available": bool,
                     "os_metrics_available": bool,
@@ -5331,209 +5452,141 @@ def extract_memory_utilization_trend(nodes: list, cluster_overview: dict) -> dic
                 }
             },
             "cluster_summary": {
-                "total_engine_memory_mb": float,
-                "total_used_engine_mb": float,
+                "total_engine_memory_mb": float | None,
+                "total_used_engine_mb": float | None,
                 "avg_engine_used_pct": float | None,
-                "total_os_memory_mb": float,
-                "total_os_used_mb": float,
-                "nodes_over_80pct": int,
+                "total_os_memory_mb": float | None,   # each host once
+                "total_os_used_mb": float | None,
+                "nodes_over_80pct": int,              # engine vs maximum_memory only
                 "nodes_over_90pct": int,
                 "highest_utilization_node": str | None,
                 "highest_utilization_pct": float | None,
                 "engine_metrics_available": bool,
                 "os_metrics_available": bool,
+                "engine_memory_source": "MV_NODES" | None,
+                "os_memory_source": "free" | None,
+                "os_memory_scope": "host" | None,
             },
         }
     """
-    per_node: dict = {}
-    total_engine_max = 0.0
-    total_engine_used = 0.0
-    total_os_total = 0.0
-    total_os_used = 0.0
-    nodes_over_80 = 0
-    nodes_over_90 = 0
-    highest_pct = 0.0
-    highest_node = ""
-
-    # Build a lookup from nodes_detail (MV_NODES)
     nodes_detail = [nd for nd in _as_row_list(cluster_overview.get("nodes_detail")) if isinstance(nd, dict)]
-    detail_map: dict = {}
+    detail_index: dict[str, list] = {}
     for nd in nodes_detail:
         ip = str(nd.get("ip_addr", "")).strip()
-        nid = str(nd.get("id", "")).strip()
-        host = str(nd.get("hostname", "")).strip()
-        if ip:
-            detail_map[ip] = nd
-            if ":" in ip:
-                detail_map[ip.split(":")[0]] = nd
-        if nid:
-            detail_map[nid] = nd
-        if host:
-            detail_map[host] = nd
+        keys = [ip, ip.split(":")[0] if ":" in ip else "", str(nd.get("id", "")).strip(),
+                str(nd.get("hostname", "")).strip()]
+        for key in keys:
+            bucket = detail_index.setdefault(key, []) if key else None
+            if bucket is not None and not any(row is nd for row in bucket):
+                bucket.append(nd)
 
+    # Colocated node directories share one host and one `free` output.
+    hosts: dict[str, dict] = {}
     for node in nodes:
         if not isinstance(node, dict):
             continue
         hostname = node.get("hostname", "unknown")
         metrics = node.get("metrics", {}) or {}
         free_data = node.get("free") or metrics.get("memory") or {}
+        entry = hosts.setdefault(hostname, {"free": {}, "node_ids": []})
+        if not entry["free"] and free_data:
+            entry["free"] = free_data
+        node_id = str(node.get("node_id", "")).strip()
+        if node_id:
+            entry["node_ids"].append(node_id)
 
-        # Engine memory from MV_NODES (via cluster_overview nodes_detail)
-        nd = detail_map.get(hostname) or detail_map.get(str(node.get("node_id", ""))) or {}
-        engine_used_raw = nd.get("memory_used_mb")
-        if engine_used_raw is None:
-            engine_used_raw = (metrics.get("memory") or {}).get("used_mb")
-        engine_max_raw = nd.get("max_memory_mb")
-        if engine_max_raw is None:
-            engine_max_raw = (metrics.get("memory") or {}).get("total_mb")
-        engine_used = _safe_float_val(engine_used_raw) if engine_used_raw is not None else None
-        engine_max = _safe_float_val(engine_max_raw) if engine_max_raw is not None else None
-        table_mem_raw = nd.get("table_memory_used_mb")
-        table_mem = _safe_float_val(table_mem_raw) if table_mem_raw is not None else 0.0
-        if engine_max and engine_max > 0 and engine_used is not None:
-            engine_pct = round((engine_used / engine_max * 100), 1)
-        else:
-            engine_pct = None
-        non_table = max(0.0, (engine_used or 0.0) - table_mem) if engine_used is not None else 0.0
+    per_node: dict = {}
+    consumed: set[int] = set()
+    total_os_total: float | None = None
+    total_os_used: float | None = None
 
-        os_total = _safe_float_val(free_data.get("total_mb")) if free_data.get("total_mb") is not None else None
-        os_used = _safe_float_val(free_data.get("used_mb")) if free_data.get("used_mb") is not None else None
-        os_avail = _safe_float_val(free_data.get("available_mb")) if free_data.get("available_mb") is not None else None
-        if free_data.get("used_pct") is not None:
-            os_pct = _safe_float_val(free_data.get("used_pct"))
-        elif os_total and os_total > 0 and os_used is not None:
-            os_pct = round((os_used / os_total * 100), 1)
-        else:
-            os_pct = None
-        swap_total = _safe_float_val(free_data.get("swap_total_mb")) if free_data.get("swap_total_mb") is not None else None
-        swap_used = _safe_float_val(free_data.get("swap_used_mb")) if free_data.get("swap_used_mb") is not None else None
-        if free_data.get("swap_used_pct") is not None:
-            swap_pct = _safe_float_val(free_data.get("swap_used_pct"))
-        elif swap_total and swap_total > 0 and swap_used is not None:
-            swap_pct = round((swap_used / swap_total * 100), 1)
-        else:
-            swap_pct = None
+    def add_rows(host: str, rows: list, host_memory: dict) -> None:
+        for key, detail in _engine_row_keys(host, rows):
+            if detail is not None:
+                consumed.add(id(detail))
+            while key in per_node:
+                key = f"{key}#"
+            engine = _engine_memory(detail)
+            per_node[key] = {
+                "host": host,
+                **{name: _round_mb(value) if name.endswith("_mb") else value for name, value in engine.items()},
+                **{name: _round_mb(value) if name.endswith("_mb") else value for name, value in host_memory.items()},
+                "status": _memory_status(
+                    engine["engine_used_pct"], host_memory["os_used_pct"], host_memory["swap_used_pct"]
+                ),
+                "engine_metrics_available": engine["engine_used_pct"] is not None,
+                "os_metrics_available": host_memory["os_used_pct"] is not None,
+                "swap_metrics_available": host_memory["swap_used_pct"] is not None,
+            }
 
-        # Status classification (swap thresholds per SingleStore Toolbox: >5% caution, >10% not recommended)
-        # Count cumulatively so "nodes_over_80pct" includes nodes above 90%.
-        # The badge label is "over 80%", which must be a superset of "over 90%".
-        if engine_pct is not None and engine_pct > 80:
-            nodes_over_80 += 1
-        if engine_pct is not None and engine_pct > 90:
-            nodes_over_90 += 1
+    for hostname, entry in hosts.items():
+        host_memory = _host_memory(entry["free"])
+        if host_memory["os_total_mb"] is not None:
+            total_os_total = (total_os_total or 0.0) + host_memory["os_total_mb"]
+        if host_memory["os_used_mb"] is not None:
+            total_os_used = (total_os_used or 0.0) + host_memory["os_used_mb"]
+        matched = detail_index.get(hostname) or []
+        for node_id in entry["node_ids"]:
+            matched = matched or detail_index.get(node_id) or []
+        add_rows(hostname, [nd for nd in matched if id(nd) not in consumed], host_memory)
 
-        has_metric = engine_pct is not None or os_pct is not None or swap_pct is not None
-        if not has_metric:
-            status = "unknown"
-        elif (engine_pct is not None and engine_pct > 90) or (os_pct is not None and os_pct > 90) or (swap_pct is not None and swap_pct > 10):
-            status = "critical"
-        elif (engine_pct is not None and engine_pct > 80) or (os_pct is not None and os_pct > 80) or (swap_pct is not None and swap_pct > 5):
-            status = "warning"
-        else:
-            status = "healthy"
-
-        if engine_pct is not None and engine_pct > highest_pct:
-            highest_pct = engine_pct
-            highest_node = hostname
-
-        per_node[hostname] = {
-            "engine_used_mb": round(engine_used, 1) if engine_used is not None else None,
-            "engine_max_mb": round(engine_max, 1) if engine_max is not None else None,
-            "engine_used_pct": engine_pct,
-            "table_memory_mb": round(table_mem, 1),
-            "non_table_memory_mb": round(non_table, 1),
-            "os_total_mb": round(os_total, 1) if os_total is not None else None,
-            "os_used_mb": round(os_used, 1) if os_used is not None else None,
-            "os_available_mb": round(os_avail, 1) if os_avail is not None else None,
-            "os_used_pct": os_pct,
-            "swap_total_mb": round(swap_total, 1) if swap_total is not None else None,
-            "swap_used_mb": round(swap_used, 1) if swap_used is not None else None,
-            "swap_used_pct": swap_pct,
-            "status": status,
-            "engine_metrics_available": engine_pct is not None,
-            "os_metrics_available": os_pct is not None,
-            "swap_metrics_available": swap_pct is not None,
-        }
-
-        if engine_max is not None:
-            total_engine_max += engine_max
-        if engine_used is not None:
-            total_engine_used += engine_used
-        if os_total is not None:
-            total_os_total += os_total
-        if os_used is not None:
-            total_os_used += os_used
-
-    # Engine-only rows from nodes_detail when OS collectors / parsed nodes are absent.
-    # Never invent OS totals from maximum_memory.
+    # Engine-only rows when no node directory matched. Never invent host totals
+    # from maximum_memory.
+    leftover: dict[str, list] = {}
     for nd in nodes_detail:
-        hostname = str(nd.get("ip_addr") or nd.get("id") or "").strip()
-        if not hostname or hostname in per_node:
+        if id(nd) in consumed:
             continue
-        engine_used = _safe_float_val(nd.get("memory_used_mb")) if nd.get("memory_used_mb") is not None else None
-        engine_max = _safe_float_val(nd.get("max_memory_mb")) if nd.get("max_memory_mb") is not None else None
-        table_mem = _safe_float_val(nd.get("table_memory_used_mb")) if nd.get("table_memory_used_mb") is not None else 0.0
-        if engine_max and engine_max > 0 and engine_used is not None:
-            engine_pct = round((engine_used / engine_max * 100), 1)
-        else:
-            engine_pct = None
-        non_table = max(0.0, (engine_used or 0.0) - table_mem) if engine_used is not None else 0.0
+        host = str(nd.get("ip_addr") or nd.get("id") or "").strip()
+        if host:
+            leftover.setdefault(host, []).append(nd)
+    for host, rows in leftover.items():
+        add_rows(host, rows, _host_memory({}))
+
+    total_engine_max: float | None = None
+    total_engine_used: float | None = None
+    nodes_over_80 = 0
+    nodes_over_90 = 0
+    highest_pct = 0.0
+    highest_node = ""
+    for key, row in per_node.items():
+        if row["engine_max_mb"] is not None:
+            total_engine_max = (total_engine_max or 0.0) + row["engine_max_mb"]
+        if row["engine_used_mb"] is not None:
+            total_engine_used = (total_engine_used or 0.0) + row["engine_used_mb"]
+        engine_pct = row["engine_used_pct"]
+        # Count cumulatively so "nodes_over_80pct" includes nodes above 90%.
         if engine_pct is not None and engine_pct > 80:
             nodes_over_80 += 1
         if engine_pct is not None and engine_pct > 90:
             nodes_over_90 += 1
-        if engine_pct is None:
-            status = "unknown"
-        elif engine_pct > 90:
-            status = "critical"
-        elif engine_pct > 80:
-            status = "warning"
-        else:
-            status = "healthy"
         if engine_pct is not None and engine_pct > highest_pct:
             highest_pct = engine_pct
-            highest_node = hostname
-        per_node[hostname] = {
-            "engine_used_mb": round(engine_used, 1) if engine_used is not None else None,
-            "engine_max_mb": round(engine_max, 1) if engine_max is not None else None,
-            "engine_used_pct": engine_pct,
-            "table_memory_mb": round(table_mem, 1),
-            "non_table_memory_mb": round(non_table, 1),
-            "os_total_mb": None,
-            "os_used_mb": None,
-            "os_available_mb": None,
-            "os_used_pct": None,
-            "swap_total_mb": None,
-            "swap_used_mb": None,
-            "swap_used_pct": None,
-            "status": status,
-            "engine_metrics_available": engine_pct is not None,
-            "os_metrics_available": False,
-            "swap_metrics_available": False,
-        }
-        if engine_max is not None:
-            total_engine_max += engine_max
-        if engine_used is not None:
-            total_engine_used += engine_used
+            highest_node = key
 
-    avg_engine_pct = round((total_engine_used / total_engine_max * 100), 1) if total_engine_max > 0 else None
-    engine_metrics_available = total_engine_max > 0
-    os_metrics_available = total_os_total > 0
+    engine_metrics_available = bool(total_engine_max and total_engine_max > 0)
+    avg_engine_pct = (
+        round((total_engine_used or 0.0) / total_engine_max * 100, 1) if engine_metrics_available else None
+    )
+    engine_observed = any(row["engine_memory_source"] for row in per_node.values())
+    os_observed = any(row["os_memory_source"] for row in per_node.values())
 
     return {
         "per_node": per_node,
         "cluster_summary": {
-            "total_engine_memory_mb": round(total_engine_max, 1),
-            "total_used_engine_mb": round(total_engine_used, 1),
+            "total_engine_memory_mb": _round_mb(total_engine_max),
+            "total_used_engine_mb": _round_mb(total_engine_used),
             "avg_engine_used_pct": avg_engine_pct,
-            "total_os_memory_mb": round(total_os_total, 1),
-            "total_os_used_mb": round(total_os_used, 1),
+            "total_os_memory_mb": _round_mb(total_os_total),
+            "total_os_used_mb": _round_mb(total_os_used),
             "nodes_over_80pct": nodes_over_80,
             "nodes_over_90pct": nodes_over_90,
             "highest_utilization_node": highest_node or None,
             "highest_utilization_pct": highest_pct if highest_node else None,
             "engine_metrics_available": engine_metrics_available,
-            "os_metrics_available": os_metrics_available,
+            "os_metrics_available": bool(total_os_total and total_os_total > 0),
+            "engine_memory_source": ENGINE_MEMORY_SOURCE if engine_observed else None,
+            "os_memory_source": HOST_MEMORY_SOURCE if os_observed else None,
+            "os_memory_scope": HOST_MEMORY_SCOPE if os_observed else None,
         },
     }
 
@@ -5664,11 +5717,25 @@ def extract_long_running_transactions(processlist: list, blocked_queries: list |
 
 # ─── Cluster overview builder ──────────────────────────────────────
 
+def _mv_nodes_memory_mb(node: dict, column: str) -> int | None:
+    """An MV_NODES memory column in MB, or None when the row does not carry it."""
+    value = node.get(column)
+    if value is None or str(value).strip() == "":
+        return None
+    return safe_int(value)
+
+
 def build_cluster_overview(mv_nodes: list, parsed_nodes: list) -> dict:
+    """Overview from MV_NODES rows (or clusterTopology rows when MV_NODES is absent).
+
+    Engine memory totals come only from MV_NODES memory columns and carry
+    ``memory_source="MV_NODES"``. Rows without those columns, such as
+    clusterTopology rows, leave engine memory unknown (``None``).
+    """
     overview = {
         "total_nodes": len(mv_nodes), "leaves": 0, "aggregators": 0,
         "online_nodes": 0, "offline_nodes": 0,
-        "total_memory_mb": 0, "used_memory_mb": 0,
+        "total_memory_mb": 0, "used_memory_mb": 0, "memory_source": None,
         "total_disk_mb": 0, "available_disk_mb": 0, "total_cpus": 0,
         "version": None, "nodes_detail": [], "availability_groups": set(),
     }
@@ -5683,8 +5750,15 @@ def build_cluster_overview(mv_nodes: list, parsed_nodes: list) -> dict:
             overview["online_nodes"] += 1
         elif state and state not in ("unknown", "null", "none"):
             overview["offline_nodes"] += 1
-        overview["total_memory_mb"] += safe_int(node.get("MAX_MEMORY_MB", 0))
-        overview["used_memory_mb"] += safe_int(node.get("MEMORY_USED_MB", 0))
+        max_memory_mb = _mv_nodes_memory_mb(node, "MAX_MEMORY_MB")
+        memory_used_mb = _mv_nodes_memory_mb(node, "MEMORY_USED_MB")
+        memory_source = (
+            ENGINE_MEMORY_SOURCE if max_memory_mb is not None or memory_used_mb is not None else None
+        )
+        if memory_source:
+            overview["memory_source"] = memory_source
+        overview["total_memory_mb"] += max_memory_mb or 0
+        overview["used_memory_mb"] += memory_used_mb or 0
         overview["total_disk_mb"] += safe_int(node.get("TOTAL_DATA_DISK_MB", 0))
         overview["available_disk_mb"] += safe_int(node.get("AVAILABLE_DATA_DISK_MB", 0))
         overview["total_cpus"] += safe_int(node.get("NUM_CPUS", 0))
@@ -5704,9 +5778,10 @@ def build_cluster_overview(mv_nodes: list, parsed_nodes: list) -> dict:
             "state": str(node.get("STATE") or node.get("State") or node.get("state") or "").lower(),
             "availability_group": ag,
             "num_cpus": safe_int(node.get("NUM_CPUS", 0)),
-            "max_memory_mb": safe_int(node.get("MAX_MEMORY_MB", 0)),
-            "memory_used_mb": safe_int(node.get("MEMORY_USED_MB", 0)),
-            "table_memory_used_mb": safe_int(node.get("TABLE_MEMORY_USED_MB", 0)),
+            "max_memory_mb": max_memory_mb,
+            "memory_used_mb": memory_used_mb,
+            "table_memory_used_mb": _mv_nodes_memory_mb(node, "TABLE_MEMORY_USED_MB"),
+            "memory_source": memory_source,
             "total_disk_mb": safe_int(node.get("TOTAL_DATA_DISK_MB", 0)),
             "available_disk_mb": safe_int(node.get("AVAILABLE_DATA_DISK_MB", 0)),
             "uptime_seconds": safe_int(node.get("UPTIME", 0)),
@@ -5768,7 +5843,10 @@ def build_cluster_overview(mv_nodes: list, parsed_nodes: list) -> dict:
     if overview["total_disk_mb"] > 0:
         used_disk = overview["total_disk_mb"] - overview["available_disk_mb"]
         overview["disk_used_pct"] = round(used_disk / overview["total_disk_mb"] * 100, 1)
-    if overview["total_memory_mb"] > 0:
+    if overview["memory_source"] is None:
+        overview["total_memory_mb"] = None
+        overview["used_memory_mb"] = None
+    elif overview["total_memory_mb"] > 0:
         overview["memory_used_pct"] = round(overview["used_memory_mb"] / overview["total_memory_mb"] * 100, 1)
     return overview
 
@@ -5802,14 +5880,38 @@ def build_cluster_overview_from_topology(cluster_topology: dict, parsed_nodes: l
     return overview
 
 
+def _has_unlabeled_engine_memory(overview: dict) -> bool:
+    """Saved overview built without MV_NODES before ``memory_source`` existed.
+
+    Those builds copied host `free` RAM (node directories) or placeholder zeros
+    (clusterTopology rows) into the engine memory fields.
+    """
+    return "memory_source" not in overview and overview.get("topology_source") in (
+        "node_directories", "cluster_topology",
+    )
+
+
+def _without_engine_memory(overview: dict) -> dict:
+    details = [
+        {**row, "max_memory_mb": None, "memory_used_mb": None,
+         "table_memory_used_mb": None, "memory_source": None}
+        if isinstance(row, dict) else row
+        for row in _as_row_list(overview.get("nodes_detail"))
+    ]
+    return {**overview, "total_memory_mb": None, "used_memory_mb": None,
+            "memory_used_pct": None, "memory_source": None, "nodes_detail": details}
+
+
 def resolve_cluster_overview(payload: dict) -> dict:
-    """Repair missing legacy topology roles from retained SHOW snapshots."""
+    """Repair legacy topology roles and engine memory on read, without writing back."""
     overview = payload.get("cluster_overview") or {}
     details = _as_row_list(overview.get("nodes_detail"))
     if (overview.get("topology") and overview.get("topology_source") != "mv_nodes"
             and (not details or any(_normalize_mv_node_type(row) not in {"MA", "MASTER", "CA", "LEAF", "AGGREGATOR"} for row in details))):
         rebuilt = build_cluster_overview_from_topology(overview["topology"], payload.get("nodes") or [])
         return {**overview, **rebuilt}
+    if _has_unlabeled_engine_memory(overview):
+        return _without_engine_memory(overview)
     return overview
 
 
@@ -5817,14 +5919,15 @@ def build_minimal_cluster_overview(parsed_nodes: list) -> dict:
     """Fallback overview derived from detected node directories.
 
     Used when no MV_NODES snapshot (informationSchemaMvNodes.json) is present but
-    node directories were found. Surfaces node counts, role split, and any memory
-    metrics read from the OS collectors so the dashboard shows basic topology
-    instead of an all-zero state.
+    node directories were found. Surfaces node counts and role split so the
+    dashboard shows basic topology. Engine and table memory stay unknown: OS
+    `free` output describes host RAM, not SingleStore memory, and remains in
+    ``memory_utilization`` as host-scoped values.
     """
     overview = {
         "total_nodes": len(parsed_nodes), "leaves": 0, "aggregators": 0,
         "online_nodes": 0, "offline_nodes": 0,
-        "total_memory_mb": 0, "used_memory_mb": 0,
+        "total_memory_mb": None, "used_memory_mb": None, "memory_source": None,
         "total_disk_mb": 0, "available_disk_mb": 0, "total_cpus": 0,
         "version": None, "nodes_detail": [], "availability_groups": [],
         "topology_source": "node_directories",
@@ -5838,11 +5941,6 @@ def build_minimal_cluster_overview(parsed_nodes: list) -> dict:
         version = node.get("version")
         if not overview["version"] and version:
             overview["version"] = version
-        mem = (node.get("metrics", {}) or {}).get("memory", {}) or {}
-        total_mb = safe_int(mem.get("total_mb", 0))
-        used_mb = safe_int(mem.get("used_mb", 0))
-        overview["total_memory_mb"] += total_mb
-        overview["used_memory_mb"] += used_mb
         overview["nodes_detail"].append({
             "id": node.get("memsql_id", "") or "",
             "ip_addr": node.get("hostname", "") or "",
@@ -5851,18 +5949,15 @@ def build_minimal_cluster_overview(parsed_nodes: list) -> dict:
             "state": "",
             "availability_group": "",
             "num_cpus": 0,
-            "max_memory_mb": total_mb,
-            "memory_used_mb": used_mb,
-            "table_memory_used_mb": 0,
+            "max_memory_mb": None,
+            "memory_used_mb": None,
+            "table_memory_used_mb": None,
+            "memory_source": None,
             "total_disk_mb": 0,
             "available_disk_mb": 0,
             "uptime_seconds": 0,
             "version": version or "",
         })
-    if overview["total_memory_mb"] > 0:
-        overview["memory_used_pct"] = round(
-            overview["used_memory_mb"] / overview["total_memory_mb"] * 100, 1
-        )
     return overview
 
 
