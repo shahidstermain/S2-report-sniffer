@@ -3,7 +3,6 @@ import contextlib
 import json
 import logging
 import os
-import re
 import sqlite3
 import tempfile
 import time
@@ -14,6 +13,7 @@ from typing import Any
 
 from bounded_cache import BoundedLRUCache
 from processing_lifecycle import release_progress_state
+from search_guard import InvalidLogPattern, compile_log_pattern
 from validators import MAX_LOG_SEARCH_WINDOW
 
 logger = logging.getLogger(__name__)
@@ -965,10 +965,9 @@ class LocalReportStore(ReportStore):
         limit = max(1, min(MAX_LOG_SEARCH_WINDOW, int(limit)))
         sev_set = {(s or "").lower() for s in (severities or [])}
         node_prefix_l = (node_prefix or "").lower()
-        flags = 0 if case_sensitive else re.IGNORECASE
         try:
-            pattern = re.compile(keyword if regex else re.escape(keyword), flags)
-        except re.error as exc:
+            pattern = compile_log_pattern(keyword, regex_mode=regex, case_sensitive=case_sensitive)
+        except InvalidLogPattern as exc:
             raise ValueError("invalid_regex") from exc
 
         def _in_time_range(row: dict[str, Any]) -> bool:

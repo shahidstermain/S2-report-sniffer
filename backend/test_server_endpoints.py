@@ -7,6 +7,7 @@ import asyncio
 import unittest
 import io
 import json
+import os
 import tarfile
 import tempfile
 import uuid
@@ -593,6 +594,9 @@ class TestAnonymizedPersistence(unittest.TestCase):
     def test_anonymized_rehydration_is_rejected_without_mutating_payload(self):
         from server import store
 
+        allowlist = patch.dict(os.environ, {"S2RS_IMPORT_ALLOWED_PATHS": str(Path.cwd())})
+        allowlist.start()
+        self.addCleanup(allowlist.stop)
         report_id = str(uuid.uuid4())
         client = TestClient(app, raise_server_exceptions=False)
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp_dir:
@@ -800,6 +804,13 @@ if __name__ == "__main__":
 class TestLocalImportEndpoint(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app, raise_server_exceptions=False)
+        # Local imports fail closed without an allowlist; allow the cwd and temp dir these tests use.
+        allowlist = patch.dict(
+            os.environ,
+            {"S2RS_IMPORT_ALLOWED_PATHS": os.pathsep.join([str(Path.cwd()), tempfile.gettempdir()])},
+        )
+        allowlist.start()
+        self.addCleanup(allowlist.stop)
 
     def test_import_rejects_empty_path(self):
         r = self.client.post("/api/reports/import", json={"path": ""})
@@ -1775,3 +1786,45 @@ class TestAllocMemoryQueries(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestImportAllowlistFailsClosed(unittest.TestCase):
+    """Local path imports require an explicit allowlist or an explicit opt-in."""
+
+    def setUp(self):
+        patcher = patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("S2RS_IMPORT_ALLOWED_PATHS", None)
+        os.environ.pop("S2RS_ALLOW_UNRESTRICTED_IMPORT", None)
+        self.client = TestClient(app, raise_server_exceptions=False)
+
+    def test_unset_allowlist_rejects_existing_local_path_with_403(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp_dir:
+            r = self.client.post("/api/reports/import", json={"path": temp_dir})
+        self.assertEqual(r.status_code, 403)
+
+    def test_unset_allowlist_does_not_reveal_whether_a_path_exists(self):
+        missing = str(Path.cwd() / "definitely-missing-import-target")
+        r = self.client.post("/api/reports/import", json={"path": missing})
+        self.assertEqual(r.status_code, 403)
+
+    def test_explicit_opt_in_restores_cwd_default(self):
+        from server import _resolve_allowed_import_path
+
+        os.environ["S2RS_ALLOW_UNRESTRICTED_IMPORT"] = "1"
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temp_dir:
+            resolved = _resolve_allowed_import_path(temp_dir)
+            self.assertEqual(resolved, Path(temp_dir).resolve())
+
+    def test_configured_allowlist_still_blocks_paths_outside_it(self):
+        from server import _resolve_allowed_import_path
+        from fastapi import HTTPException
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as allowed_dir, \
+                tempfile.TemporaryDirectory(dir=Path.cwd()) as other_dir:
+            os.environ["S2RS_IMPORT_ALLOWED_PATHS"] = allowed_dir
+            with self.assertRaises(HTTPException) as ctx:
+                _resolve_allowed_import_path(other_dir)
+        self.assertEqual(ctx.exception.status_code, 403)
+

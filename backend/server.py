@@ -651,7 +651,17 @@ from monitoring import (
     record_upload_complete,
     log_anomaly,
 )
+from search_guard import (
+    REGEX_KEYWORD_MAX_LENGTH,
+    InvalidLogPattern,
+    RegexSearchTimeout,
+    compile_log_pattern,
+)
 from storage import build_store, LocalReportStore
+
+REGEX_TIMEOUT_MESSAGE = (
+    "Regex search exceeded the time limit. Narrow the pattern or add a node, severity, or time filter."
+)
 from explainers import build_explainers_catalog, resolve_explainer
 from finding_presentation import project_saved_findings
 from investigation import (
@@ -708,6 +718,11 @@ auto_update_settings = AutoUpdateSettingsStore(settings_base_dir)
 logger.info(f"Storage base_dir={getattr(store, 'base_dir', None)} db_path={getattr(store, 'db_path', None)}")
 
 
+def _unrestricted_import_opted_in() -> bool:
+    """True when S2RS_ALLOW_UNRESTRICTED_IMPORT opts in to the cwd/repo-root import default."""
+    return os.environ.get("S2RS_ALLOW_UNRESTRICTED_IMPORT", "").strip().lower() in {"1", "true", "yes", "y"}
+
+
 def _resolve_allowed_import_path(raw_path: str) -> Path:
     """Resolve and validate a local import/rehydrate path against the allowlist."""
     if not raw_path or not raw_path.strip():
@@ -723,9 +738,6 @@ def _resolve_allowed_import_path(raw_path: str) -> Path:
     except Exception:
         resolved = p.absolute()
 
-    if not resolved.exists():
-        raise HTTPException(404, {"error": "Path not found", "path": str(resolved)})
-
     allowed_raw = os.environ.get("S2RS_IMPORT_ALLOWED_PATHS", "").strip()
     allowed_bases: list[Path] = []
     if allowed_raw:
@@ -738,10 +750,28 @@ def _resolve_allowed_import_path(raw_path: str) -> Path:
             except Exception:
                 continue
     if not allowed_bases:
+        # Fail closed: local path imports need an explicit allowlist, or an
+        # explicit opt-in to the legacy cwd/repo-root default. Checked before the
+        # existence test so an unconfigured server reveals nothing about the path.
+        if not _unrestricted_import_opted_in():
+            raise HTTPException(
+                403,
+                {
+                    "error": "Path not allowed",
+                    "message": (
+                        "Local path imports are disabled. Set S2RS_IMPORT_ALLOWED_PATHS "
+                        "to the folders that may be imported."
+                    ),
+                    "path": str(resolved),
+                },
+            )
         allowed_bases = [Path.cwd().resolve()]
         repo_root = Path(__file__).resolve().parent.parent
         if repo_root not in allowed_bases:
             allowed_bases.append(repo_root)
+
+    if not resolved.exists():
+        raise HTTPException(404, {"error": "Path not found", "path": str(resolved)})
 
     if not any(resolved == base or resolved.is_relative_to(base) for base in allowed_bases):
         raise HTTPException(403, {"error": "Path not allowed", "path": str(resolved)})
@@ -2526,11 +2556,14 @@ async def search_report_logs_raw(
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Log search is only supported in local storage mode")
 
-    # Validate the regex up front so an invalid pattern 400s regardless of path.
-    flags = 0 if case_sensitive else re.IGNORECASE
+    # Validate the keyword up front so an invalid, oversized, or unsafe pattern
+    # 400s regardless of path. validate_search_query only screens for script/
+    # handler injection; its result is discarded so the keyword is not altered.
+    if regex and (len(keyword) > REGEX_KEYWORD_MAX_LENGTH or validate_search_query(keyword) is None):
+        raise HTTPException(400, {"error": "invalid_regex", "message": "Invalid regex pattern"})
     try:
-        re.compile(keyword if regex else re.escape(keyword), flags)
-    except re.error:
+        compile_log_pattern(keyword, regex_mode=regex, case_sensitive=case_sensitive)
+    except InvalidLogPattern:
         raise HTTPException(400, {"error": "invalid_regex", "message": "Invalid regex pattern"})
 
     # Prefer raw search over the persisted extracted report root: it scans the
@@ -2555,8 +2588,8 @@ async def search_report_logs_raw(
                     end_time=end,
                 ),
             )
-        except re.error:
-            raise HTTPException(400, {"error": "invalid_regex", "message": "Invalid regex pattern"})
+        except RegexSearchTimeout:
+            raise HTTPException(400, {"error": "regex_timeout", "message": REGEX_TIMEOUT_MESSAGE})
         raw_total = raw.get("total", 0)
         page = (raw.get("matches") or [])[offset:offset + page_size]
         duration_ms = (time.time() - start_time) * 1000
@@ -2602,6 +2635,8 @@ async def search_report_logs_raw(
         if str(exc) == "invalid_regex":
             raise HTTPException(400, {"error": "invalid_regex", "message": "Invalid regex pattern"})
         raise
+    except RegexSearchTimeout:
+        raise HTTPException(400, {"error": "regex_timeout", "message": REGEX_TIMEOUT_MESSAGE})
     # nodes_searched = distinct nodes that actually contributed matches, not the
     # total cluster node count.
     nodes_with_matches = {m.get("hostname") for m in matches if m.get("hostname")}

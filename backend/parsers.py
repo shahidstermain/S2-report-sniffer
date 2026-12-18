@@ -14,6 +14,7 @@ import zipfile
 import tempfile
 import shutil
 import logging
+import time
 from pathlib import Path
 from datetime import datetime, timezone
 from collections import defaultdict, deque
@@ -21,6 +22,12 @@ from contextlib import closing, nullcontext
 from itertools import islice
 
 import units
+from search_guard import (
+    REGEX_SEARCH_BUDGET_S,
+    InvalidLogPattern,
+    RegexSearchTimeout,
+    compile_log_pattern,
+)
 from archive_security import (
     ArchiveLimits,
     path_is_within_root,
@@ -3256,6 +3263,7 @@ def search_trace_logs_raw(
     context_lines: int = 2,
     start_time: datetime | None = None,
     end_time: datetime | None = None,
+    deadline: float | None = None,
 ) -> dict:
     """
     Ripgrep-style search across ALL tracelog files (compressed + uncompressed).
@@ -3271,6 +3279,9 @@ def search_trace_logs_raw(
         case_sensitive: If True, case-sensitive search
         max_results: Maximum number of matching lines to return
         context_lines: Number of context lines before/after each match
+        deadline: Monotonic time after which a regex search aborts with
+            RegexSearchTimeout. Ignored for literal searches. None starts a
+            fresh budget.
     """
     logs_dir = os.path.join(node_path, "memsqlTracelogs")
     if not os.path.isdir(logs_dir):
@@ -3278,15 +3289,11 @@ def search_trace_logs_raw(
     if not path_is_within_root(logs_dir, node_path):
         return {"matches": [], "total": 0, "files_searched": 0}
 
-    # Build search pattern
-    flags = 0 if case_sensitive else re.IGNORECASE
     try:
-        if regex:
-            pattern = re.compile(keyword, flags)
-        else:
-            escaped = re.escape(keyword)
-            pattern = re.compile(escaped, flags)
-    except re.error:
+        pattern = compile_log_pattern(
+            keyword, regex_mode=regex, case_sensitive=case_sensitive, deadline=deadline,
+        )
+    except InvalidLogPattern:
         return {"matches": [], "total": 0, "files_searched": 0, "error": "Invalid regex pattern"}
 
     matches = []
@@ -3360,6 +3367,10 @@ def search_trace_logs_raw(
                     if len(matches) >= max_results:
                         matches = matches[:max_results]
                         break
+        except RegexSearchTimeout:
+            # Must not be swallowed by the lossy-parser guard below: a timed-out
+            # regex should fail the request, not return silently partial results.
+            raise
         except Exception as exc:
             logger.debug("parser: ignoring non-fatal error", exc_info=exc)
 
@@ -3405,6 +3416,11 @@ def search_all_trace_logs(extracted_root: str, keyword: str, **kwargs) -> dict:
     node_dirs = [p for p in root_path.iterdir() if p.is_dir() and (p / "memsqlTracelogs").is_dir()]
     if node_filter:
         node_dirs = [p for p in node_dirs if node_filter in p.name]
+
+    # One wall-clock budget shared by every node so a slow regex cannot
+    # multiply its limit by the number of nodes.
+    if kwargs.get("regex"):
+        kwargs["deadline"] = time.monotonic() + REGEX_SEARCH_BUDGET_S
 
     for node_path in sorted(node_dirs):
         res = search_trace_logs_raw(

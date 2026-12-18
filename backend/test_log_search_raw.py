@@ -24,6 +24,7 @@ import server
 from server import app
 from storage import LocalReportStore
 from parsers import search_all_trace_logs, parse_report_archive_streaming
+from search_guard import RegexSearchTimeout
 
 REPORT_ID = "00000000-0000-0000-0000-000000000000"
 
@@ -69,6 +70,14 @@ def _make_extracted_root(base: str) -> str:
     with open(os.path.join(c, "memsqlTracelogs", "memsql_memsql.log"), "w") as f:
         f.write(NODE_C_LOG)
     return root
+
+
+def _add_stress_log(root: str) -> None:
+    """Add a node whose tracelog has a line that makes (a|aa)+c backtrack."""
+    d = os.path.join(root, "node-stress-LEAF", "memsqlTracelogs")
+    os.makedirs(d)
+    with open(os.path.join(d, "stress_memsql.log"), "w") as f:
+        f.write("1 2024-01-01 00:00:01.000 ERROR: " + "a" * 40 + "\n")
 
 
 class TestSearchAllTraceLogs(unittest.TestCase):
@@ -151,6 +160,17 @@ class TestSearchAllTraceLogs(unittest.TestCase):
         self.assertEqual(res["total"], 11)
         self.assertEqual(len(res["matches"]), 2)
         self.assertTrue(res["truncated"])
+
+    def test_catastrophic_regex_raises_timeout_not_empty_result(self):
+        # A timed-out regex must surface as an error, never as silently empty results.
+        _add_stress_log(self.root)
+        with self.assertRaises(RegexSearchTimeout):
+            self._search(keyword="(a|aa)+c", regex=True)
+
+    def test_literal_search_is_unaffected_by_stress_log(self):
+        _add_stress_log(self.root)
+        res = self._search(keyword="(a|aa)+c", regex=False)
+        self.assertEqual(res["total"], 0)
 
     def test_invalid_regex_returns_empty(self):
         res = self._search(keyword="[unclosed", regex=True)
@@ -371,6 +391,33 @@ class TestEndpointRawSearch(unittest.TestCase):
         res = self._get(keyword="[unclosed", regex="true")
         self.assertEqual(res.status_code, 400)
         self.assertEqual(res.json()["detail"]["error"], "invalid_regex")
+
+    def test_raw_mode_catastrophic_regex_400(self):
+        _add_stress_log(self.root)
+        res = self._get(keyword="(a|aa)+c", regex="true")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json()["detail"]["error"], "regex_timeout")
+
+    def test_regex_keyword_over_length_cap_400(self):
+        res = self._get(keyword="a" * 201, regex="true")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json()["detail"]["error"], "invalid_regex")
+
+    def test_regex_keyword_with_script_injection_pattern_400(self):
+        res = self._get(keyword="<script>alert(1)", regex="true")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json()["detail"]["error"], "invalid_regex")
+
+    def test_parsed_mode_catastrophic_regex_400(self):
+        asyncio.run(self.store.update_report_fields(REPORT_ID, {"extracted_path": ""}))
+        asyncio.run(self.store.write_report_logs(REPORT_ID, [
+            {"timestamp": "2024-01-01 00:00:01", "severity": "ERROR",
+             "message": "a" * 40, "hostname": "node-a",
+             "role": "leaf", "source": "memsql.log"},
+        ]))
+        res = self._get(keyword="(a|aa)+c", regex="true")
+        self.assertEqual(res.status_code, 400)
+        self.assertEqual(res.json()["detail"]["error"], "regex_timeout")
 
     def test_fallback_to_parsed_when_no_extracted_path(self):
         # Remove the extracted path → endpoint must fall back to parsed mode.
