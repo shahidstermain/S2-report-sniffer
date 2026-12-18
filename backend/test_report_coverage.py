@@ -7,7 +7,9 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
+from grounding import get_grounding
 from parsers import (
+    generate_recommendations,
     json_collector_status,
     parse_report_directory,
     parse_sparse_report_file,
@@ -189,6 +191,55 @@ class ParsedCoverageTests(unittest.TestCase):
                 self.assertEqual(ABSENT, coverage["backup_history"]["status"])
                 self.assertEqual(ABSENT, coverage["availability_groups"]["status"])
                 self.assertEqual(ABSENT, coverage["mv_nodes"]["status"])
+
+
+MISSING_INPUT_CHECKERS = {"backupHistory", "highAvailability"}
+SPARSE_FILES = {
+    "memsql.cnf": "maximum_memory = 1000\n",
+    "config.json": json.dumps({"maximum_memory": 1000}),
+    "memsql.log": TRACELOG_LINE,
+}
+
+
+class MissingInputFindingTests(unittest.TestCase):
+    def test_sparse_inputs_do_not_claim_missing_backups_or_ha(self):
+        root = Path(tempfile.mkdtemp(prefix="s2rs_cov_sparse_"))
+        for name, content in SPARSE_FILES.items():
+            with self.subTest(name=name):
+                path = root / name
+                path.write_text(content)
+                emitted = {r["checker_id"] for r in parse_sparse_report_file(str(path))["recommendations"]}
+                self.assertFalse(emitted & MISSING_INPUT_CHECKERS)
+
+    def test_directory_with_absent_collectors_omits_missing_input_findings(self):
+        root = Path(tempfile.mkdtemp(prefix="s2rs_cov_dir_"))
+        report = write_coverage_fixture(root / "report")
+        (report / "host1-MA" / "informationSchemaMvBackupHistory.json").unlink()
+        emitted = {r["checker_id"] for r in parse_report_directory(str(report), "report")["recommendations"]}
+        self.assertFalse(emitted & MISSING_INPUT_CHECKERS)
+
+    def test_directory_with_captured_empty_backup_history_keeps_the_finding(self):
+        root = Path(tempfile.mkdtemp(prefix="s2rs_cov_dir_"))
+        parsed = parse_report_directory(str(write_coverage_fixture(root / "report")), "report")
+        emitted = {r["checker_id"] for r in parsed["recommendations"]}
+        self.assertIn("backupHistory", emitted)
+        self.assertNotIn("highAvailability", emitted)
+
+    def test_grounding_states_the_captured_empty_requirement(self):
+        for checker_id in MISSING_INPUT_CHECKERS:
+            with self.subTest(checker_id=checker_id):
+                self.assertIn("absent or unreadable", get_grounding(checker_id)["criterion"])
+
+    def test_fallback_rules_need_a_captured_empty_backup_history(self):
+        def fallback_titles(report: dict) -> set:
+            with patch("superchecker.run_superchecker", side_effect=RuntimeError("boom")):
+                return {r["title"] for r in generate_recommendations(report)}
+
+        self.assertNotIn("No backup history found", fallback_titles({}))
+        absent = {"collector_coverage": build_collector_coverage([])}
+        self.assertNotIn("No backup history found", fallback_titles(absent))
+        captured = {"collector_coverage": build_collector_coverage([{"backup_history": CAPTURED_EMPTY}])}
+        self.assertIn("No backup history found", fallback_titles(captured))
 
 
 class PersistedCoverageTests(unittest.TestCase):

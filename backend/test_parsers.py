@@ -349,7 +349,7 @@ class TestRecommendationsEngine(unittest.TestCase):
         self.assertTrue(len(backup_recs) > 0)
 
     def test_no_backup_history_generates_warning(self):
-        """RULE-10: No backup history should generate warning."""
+        """RULE-10: A captured but empty backup history should generate warning."""
         report = {
             "nodes": [],
             "cluster_overview": {},
@@ -359,6 +359,7 @@ class TestRecommendationsEngine(unittest.TestCase):
             "pipelines": [],
             "replication_status": [],
             "backup_history": [],
+            "collector_coverage": {"backup_history": {"status": "captured_empty"}},
         }
         recs = generate_recommendations(report)
         backup_recs = [r for r in recs if r["category"] == "Backup"]

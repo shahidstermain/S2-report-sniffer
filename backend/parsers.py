@@ -40,6 +40,7 @@ from report_coverage import (
     UNSUPPORTED,
     best_status,
     build_collector_coverage,
+    collector_status,
 )
 from storage_retention import max_timeline_rows
 
@@ -6576,7 +6577,7 @@ def generate_recommendations(report: dict) -> list:
                     )
             except Exception as exc:
                 logger.debug("parser: ignoring non-fatal error", exc_info=exc)
-    elif not backups:
+    elif collector_status(report, "backup_history") == CAPTURED_EMPTY:
         add_rec(
             severity="warning", category="Backup",
             title="No backup history found",

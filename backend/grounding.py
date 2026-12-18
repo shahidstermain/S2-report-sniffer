@@ -427,7 +427,9 @@ GROUNDING: dict[str, dict] = {
     "highAvailability": _g(
         DOCUMENTED, REPL,
         "High availability (redundancy-2) pairs leaves so every partition has "
-        "a replica on the paired leaf.",
+        "a replica on the paired leaf. Raised only when the availability groups "
+        "collector ran and returned no rows; an absent or unreadable collector "
+        "leaves HA unknown.",
     ),
 
     # ── Backup ──────────────────────────────────────────────────────
@@ -438,7 +440,9 @@ GROUNDING: dict[str, dict] = {
     ),
     "backupHistory": _g(
         OBSERVED, BACKUP,
-        "Backup history rows and recency read directly from the bundle.",
+        "Backup history rows and recency read directly from the bundle. "
+        "\"No backup history\" requires MV_BACKUP_HISTORY to have run and "
+        "returned no rows; an absent or unreadable collector is unknown.",
     ),
     "runningBackup": _g(
         OBSERVED, BACKUP,

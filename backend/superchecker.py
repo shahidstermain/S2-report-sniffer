@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 import units
 from grounding import get_grounding, resolve_doc_link
+from report_coverage import CAPTURED_EMPTY, collector_status
 from parsers import (
     host_ram_is_memory_capacity,
     is_pre_release_version,
@@ -2339,7 +2340,9 @@ class _CheckerState:
                     tags={"configuration", "performance"},
                 )
         ag = self.report.get("availability_groups", []) or []
-        if not ag:
+        # Only a collector that ran and returned no rows supports this finding;
+        # an absent or unreadable collector is unknown, not "no HA groups".
+        if not ag and collector_status(self.report, "availability_groups") == CAPTURED_EMPTY:
             self._add(
                 checker_id="highAvailability",
                 severity="info",
@@ -2445,7 +2448,8 @@ class _CheckerState:
                 ts = row.get("START_TIMESTAMP") or row.get("END_TIMESTAMP")
                 if ts:
                     successful.append(str(ts))
-        if not backups:
+        # An empty list is evidence only when MV_BACKUP_HISTORY ran and returned no rows.
+        if not backups and collector_status(self.report, "backup_history") == CAPTURED_EMPTY:
             self._add(
                 checker_id="backupHistory",
                 severity="warning",

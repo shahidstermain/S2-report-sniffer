@@ -2169,3 +2169,40 @@ def test_current_parse_official_cluster_status_end_to_end(tmp_path):
     assert rows[1].get("STATE") == "replicating"
     findings = run_superchecker({"cluster_overview": {"cluster_status": rows}})
     assert not any(f["checker_id"] == "userDatabaseRedundancy" for f in findings)
+
+
+def _coverage(**statuses):
+    return {name: {"status": status, "scope": "cluster", "nodes": {}} for name, status in statuses.items()}
+
+
+MISSING_INPUT_CHECKERS = {"backupHistory", "highAvailability"}
+
+
+@pytest.mark.parametrize("status", ["absent", "unreadable", "unsupported", None])
+def test_missing_input_findings_need_a_captured_empty_collector(status):
+    report = {}
+    if status is not None:
+        report["collector_coverage"] = _coverage(backup_history=status, availability_groups=status)
+    emitted = {f["checker_id"] for f in run_superchecker(report)}
+    assert not (emitted & MISSING_INPUT_CHECKERS)
+
+
+def test_captured_empty_collectors_keep_the_missing_input_findings():
+    report = {"collector_coverage": _coverage(backup_history="captured_empty", availability_groups="captured_empty")}
+    findings = {f["checker_id"]: f for f in run_superchecker(report)}
+    backup = findings["backupHistory"]
+    assert (backup["severity"], backup["title"], backup["evidence"]) == (
+        "warning", "No backup history found", "backup_history is empty",
+    )
+    ha = findings["highAvailability"]
+    assert (ha["severity"], ha["title"], ha["evidence"]) == (
+        "info", "HA groups not detected", "informationSchemaAvailabilityGroups returned no rows",
+    )
+
+
+def test_backup_rows_still_report_freshness_without_coverage():
+    report = {"backup_history": [{"STATUS": "Success", "START_TIMESTAMP": "2020-01-01T00:00:00Z"}]}
+    backups = [f for f in run_superchecker(report) if f["checker_id"] == "backupHistory"]
+    assert len(backups) == 1
+    assert backups[0]["severity"] == "critical"
+    assert backups[0]["title"].startswith("Last successful backup was")
