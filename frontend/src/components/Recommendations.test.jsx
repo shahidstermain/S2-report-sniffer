@@ -70,6 +70,7 @@ describe("Analyze in Glean button", () => {
     render(<Recommendations reportId="00000000-0000-0000-0000-000000000001" />);
 
     const button = await screen.findByTestId("analyze-in-glean");
+    expect(button).toHaveTextContent("Export Glean Packet (.md)");
     fireEvent.click(button);
 
     await waitFor(() => {

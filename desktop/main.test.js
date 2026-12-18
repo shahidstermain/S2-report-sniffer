@@ -12,7 +12,7 @@ function loadMainWithElectronMock() {
   const appEmitter = new EventEmitter();
   const exitCalls = [];
   appEmitter.getPath = (name) => (name === "downloads" ? tmpUserData : tmpUserData);
-  appEmitter.getVersion = () => "1.2.21";
+  appEmitter.getVersion = () => "1.2.22";
   appEmitter.isPackaged = false;
   appEmitter.isReady = () => true;
   appEmitter.name = "S2 Report Sniffer";

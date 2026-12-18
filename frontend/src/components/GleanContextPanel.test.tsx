@@ -1,17 +1,23 @@
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import GleanContextPanel from "./GleanContextPanel";
-import { enrichReportWithGlean } from "@/lib/api";
+import { enrichReportWithGlean, getGleanStatus } from "@/lib/api";
 
 vi.mock("@/lib/api", () => ({
   enrichReportWithGlean: vi.fn(),
+  getGleanStatus: vi.fn(),
 }));
 
 const enrich = vi.mocked(enrichReportWithGlean);
+const gleanStatus = vi.mocked(getGleanStatus);
 
 describe("GleanContextPanel", () => {
   beforeEach(() => {
     enrich.mockReset();
+    gleanStatus.mockReset();
+    gleanStatus.mockResolvedValue({
+      data: { enabled: false, auth_mode: "bearer", auto_check: false, token_configured: false },
+    } as never);
   });
 
   test("shows the live context badge", () => {
@@ -138,5 +144,27 @@ describe("GleanContextPanel", () => {
     expect(screen.getByText("javascript:alert(1)")).toBeInTheDocument();
     expect(screen.getByText("http://example.com/a")).toBeInTheDocument();
     expect(screen.getByText("https://user:pass@example.com/hidden")).toBeInTheDocument();
+  });
+
+  test("shows an explicit prompt when bearer mode is enabled without a Keychain token", async () => {
+    gleanStatus.mockResolvedValue({
+      data: { enabled: true, auth_mode: "bearer", auto_check: false, token_configured: false },
+    } as never);
+    render(<GleanContextPanel reportId="report-1" />);
+    expect(await screen.findByTestId("glean-missing-token-prompt")).toHaveTextContent(
+      "Add your Glean MCP token in Settings → Glean, or switch to Browser OAuth",
+    );
+  });
+
+  test("auto-checks on mount when auto_check is enabled and credentials are ready", async () => {
+    gleanStatus.mockResolvedValue({
+      data: { enabled: true, auth_mode: "bearer", auto_check: true, token_configured: true },
+    } as never);
+    enrich.mockResolvedValue({
+      data: { status: "ok", summary: "Auto checked", zendesk: [], slack: [] },
+    } as never);
+    render(<GleanContextPanel reportId="report-1" />);
+    expect(await screen.findByText("Auto checked")).toBeInTheDocument();
+    expect(enrich).toHaveBeenCalledTimes(1);
   });
 });

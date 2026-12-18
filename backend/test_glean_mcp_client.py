@@ -3,16 +3,24 @@
 import asyncio
 import json
 import logging
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+import glean_mcp_client
 from glean_mcp_client import (
     GleanConfigError,
     GleanMcpAuthError,
     GleanMcpClient,
     GleanMcpError,
+    _MCP_REMOTE_PACKAGE,
     callable_tool_names,
+    delete_keychain_token,
+    oauth_stdio_invocation,
+    resolve_npx_executable,
+    save_keychain_token,
+    stdio_child_env,
     validate_mcp_endpoint,
 )
 
@@ -184,3 +192,98 @@ def test_token_never_appears_in_captured_logs(caplog, monkeypatch):
     rendered = "\n".join(record.getMessage() for record in caplog.records)
     assert TOKEN not in rendered
     assert TOKEN not in caplog.text
+
+
+def test_save_keychain_token_uses_stdin_hex_not_argv(monkeypatch):
+    seen: dict[str, object] = {}
+
+    def fake_run(argv, **kwargs):
+        seen["argv"] = argv
+        seen["input"] = kwargs.get("input", "")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(glean_mcp_client, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(glean_mcp_client.subprocess, "run", fake_run)
+    save_keychain_token(TOKEN)
+    assert seen["argv"] == ["/usr/bin/security", "-i"]
+    assert TOKEN not in str(seen["argv"])
+    assert TOKEN.encode("utf-8").hex() in str(seen["input"])
+    assert TOKEN not in str(seen["input"])
+
+
+def test_delete_keychain_token_accepts_missing_item(monkeypatch):
+    def fake_run(argv, **kwargs):
+        del kwargs
+        assert argv[:2] == ["/usr/bin/security", "delete-generic-password"]
+        return SimpleNamespace(returncode=44, stdout="", stderr="")
+
+    monkeypatch.setattr(glean_mcp_client, "sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr(glean_mcp_client.subprocess, "run", fake_run)
+    assert delete_keychain_token() is True
+
+
+def test_oauth_stdio_invocation_is_fixed_and_strict(monkeypatch):
+    monkeypatch.setattr(glean_mcp_client, "resolve_npx_executable", lambda: "/opt/homebrew/bin/npx")
+    cmd, args = oauth_stdio_invocation("https://acme.glean.com/mcp/engineering")
+    assert cmd == "/opt/homebrew/bin/npx"
+    assert args == ["-y", _MCP_REMOTE_PACKAGE, "https://acme.glean.com/mcp/engineering"]
+    assert args[1].startswith("mcp-remote@")
+
+    with pytest.raises(GleanConfigError):
+        oauth_stdio_invocation(LOOPBACK)
+
+    with pytest.raises(GleanConfigError):
+        oauth_stdio_invocation("https://evil.com/mcp/x")
+
+
+def test_resolve_npx_under_finder_minimal_path(tmp_path, monkeypatch):
+    """Finder launches use PATH=/usr/bin:/bin:/usr/sbin:/sbin — Homebrew must still resolve."""
+    brew_bin = tmp_path / "opt" / "homebrew" / "bin"
+    brew_bin.mkdir(parents=True)
+    npx = brew_bin / "npx"
+    npx.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    npx.chmod(0o755)
+    node = brew_bin / "node"
+    node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    node.chmod(0o755)
+
+    monkeypatch.setattr(
+        glean_mcp_client,
+        "_NPX_CANDIDATES",
+        (str(npx), "/usr/local/bin/npx", "/usr/bin/npx"),
+    )
+    monkeypatch.setattr(glean_mcp_client, "_user_manager_npx_candidates", lambda: [])
+    monkeypatch.setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    monkeypatch.setattr(glean_mcp_client.shutil, "which", lambda _name: None)
+
+    resolved = resolve_npx_executable()
+    assert resolved == str(npx)
+
+    env = stdio_child_env(resolved, base={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
+    assert env["PATH"].startswith(f"{brew_bin}:")
+    assert "/usr/bin" in env["PATH"]
+
+
+def test_resolve_npx_finds_nvm_style_install(tmp_path, monkeypatch):
+    nvm_root = tmp_path / ".nvm" / "versions" / "node"
+    older = nvm_root / "v18.0.0" / "bin"
+    newer = nvm_root / "v22.11.0" / "bin"
+    older.mkdir(parents=True)
+    newer.mkdir(parents=True)
+    (older / "npx").write_text("#!/bin/sh\n", encoding="utf-8")
+    (older / "npx").chmod(0o755)
+    (newer / "npx").write_text("#!/bin/sh\n", encoding="utf-8")
+    (newer / "npx").chmod(0o755)
+
+    monkeypatch.setattr(glean_mcp_client, "_NPX_CANDIDATES", ("/missing/npx",))
+    monkeypatch.setattr(glean_mcp_client.shutil, "which", lambda _name: None)
+    monkeypatch.setenv("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    monkeypatch.setattr(
+        glean_mcp_client,
+        "_user_manager_npx_candidates",
+        lambda: [
+            str(newer / "npx"),
+            str(older / "npx"),
+        ],
+    )
+    assert resolve_npx_executable() == str(newer / "npx")

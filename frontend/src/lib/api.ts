@@ -21,6 +21,48 @@ const api: AxiosInstance = axios.create({
   timeout: 30000,
 });
 
+type ReportReplacedEvent = { oldId: string | null; replacedBy: string };
+type ReportReplacedListener = (event: ReportReplacedEvent) => void;
+const reportReplacedListeners = new Set<ReportReplacedListener>();
+
+export function extractReplacedReportId(error: unknown): string | null {
+  const data = (error as any)?.response?.data;
+  const detail = data?.detail && typeof data.detail === "object" ? data.detail : data;
+  if (detail?.code === "report_replaced" && typeof detail.replaced_by === "string" && detail.replaced_by) {
+    return detail.replaced_by;
+  }
+  return null;
+}
+
+export function onReportReplaced(listener: ReportReplacedListener): () => void {
+  reportReplacedListeners.add(listener);
+  return () => {
+    reportReplacedListeners.delete(listener);
+  };
+}
+
+api.interceptors.response.use(
+  (response) => response,
+  (error) => {
+    if (error?.response?.status === 404) {
+      const replacedBy = extractReplacedReportId(error);
+      if (replacedBy) {
+        const url = String(error?.config?.url || "");
+        const match = url.match(/\/(?:glean\/)?reports\/([^/?]+)/);
+        const oldId = match ? decodeURIComponent(match[1]) : null;
+        reportReplacedListeners.forEach((listener) => {
+          try {
+            listener({ oldId, replacedBy });
+          } catch {
+            // Listener failures must not mask the original HTTP error.
+          }
+        });
+      }
+    }
+    return Promise.reject(error);
+  },
+);
+
 const DEBUG = (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.DEV) || false;
 
 if (DEBUG) {
@@ -155,8 +197,22 @@ export const getTelemetrySettings = () => api.get("/settings/telemetry");
 export const updateTelemetrySettings = (enabled: boolean) =>
   api.put("/settings/telemetry", { enabled });
 export const getGleanStatus = () => api.get("/glean/status");
-export const updateGleanConfig = (body: { enabled: boolean; url: string }) =>
-  api.put("/glean/config", { enabled: body.enabled, transport: "http", url: body.url });
+export const updateGleanConfig = (body: {
+  enabled: boolean;
+  url: string;
+  auth_mode?: "bearer" | "oauth";
+  auto_check?: boolean;
+}) =>
+  api.put("/glean/config", {
+    enabled: body.enabled,
+    transport: "http",
+    url: body.url,
+    ...(body.auth_mode ? { auth_mode: body.auth_mode } : {}),
+    ...(typeof body.auto_check === "boolean" ? { auto_check: body.auto_check } : {}),
+  });
+export const saveGleanToken = (token: string) => api.put("/glean/token", { token });
+export const clearGleanToken = () => api.delete("/glean/token");
+export const testGleanConnection = () => api.post("/glean/test", {}, { timeout: 20000 });
 export const enrichReportWithGlean = (
   id: string,
   options: { caseId?: string; refresh?: boolean; signal?: AbortSignal } = {},

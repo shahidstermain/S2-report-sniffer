@@ -2,6 +2,17 @@
 
 All notable user-facing changes are documented here. Release packages, checksums, and generated notes are available on the [GitHub Releases page](https://github.com/shahidstermain/S2-report-sniffer/releases).
 
+## [1.2.22](docs/releases/v1.2.22.md) — 2026-12-19
+
+### Packaged Glean auth, discoverability, and duplicate-replacement fixes
+Consolidates 1.2.20 and 1.2.21 into the current ship line and fixes packaged-app dogfooding issues.
+
+- Restored 1.2.18 dashboard content (pagination, duplicate replacement, anonymize-off default) plus 1.2.20 security/import hardening (scoped folder imports, regex limits, loopback bind).
+- Opt-in local Glean MCP enrichment for Zendesk and Slack (from 1.2.21): Streamable HTTP or stdio, `search` only, anonymized fingerprints, ephemeral cache.
+- Packaged GUI Glean auth: Keychain Save/Clear token controls, Browser OAuth (`mcp-remote@0.19.0`) with Finder-safe `npx` resolution and child `PATH` prepend, and a Test Connection button.
+- Clearer Glean UX: **Export Glean Packet (.md)** vs **Check Zendesk & Slack via Glean**, Issues banner / Overview jump pill, optional auto-check (off by default).
+- Duplicate replacement while viewing a report returns `report_replaced` and auto-switches to the newer analysis; `/logs` now 404s consistently for missing reports.
+
 ## [1.2.21](docs/releases/v1.2.21.md) — 2026-12-19
 
 ### Opt-in local Glean MCP enrichment (Zendesk & Slack)
