@@ -31,6 +31,8 @@ from parsers import (
     parse_thp,
     parse_sysctl_checks,
     parse_process_limits,
+    parse_cgroup_info,
+    parse_node_directory,
     assess_min_free_kbytes,
     min_free_kbytes_floor,
     classify_dmesg_events,
@@ -659,6 +661,33 @@ class TestBuildConfigHealth(unittest.TestCase):
         for files, expected in cases:
             with self.subTest(files=files):
                 self.assertEqual(expected, self._parse_thp_files(files)["status"])
+
+    def test_uncollected_host_signals_are_unknown_not_healthy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            node = parse_node_directory(tmp, "leaf-1", "LEAF")
+        sys_info = node["metrics"]["sys_info"]
+        for key in ("cpu_memory_bandwidth", "disk_bandwidth", "partitions_start", "installed_permissions"):
+            self.assertIsNone(sys_info[key], key)
+        self.assertEqual("unknown", sys_info["cgroup_memory"])
+        self.assertEqual("unknown", node["os_checks"]["ssl_files_and_datadir_permissions"]["status"])
+
+    def test_permissions_collector_without_fail_tokens_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "installedPermissions"))
+            with open(os.path.join(tmp, "installedPermissions", "out"), "w") as f:
+                f.write("drwx------ memsql memsql /var/lib/memsql\n")
+            node = parse_node_directory(tmp, "leaf-1", "LEAF")
+        self.assertEqual("pass", node["metrics"]["sys_info"]["installed_permissions"])
+
+    def test_cgroup_controller_without_markers_is_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "cgroupInfo"))
+            with open(os.path.join(tmp, "cgroupInfo", "out"), "w") as f:
+                f.write("0::/system.slice/memsql.service\n")
+            self.assertEqual("unknown", parse_cgroup_info(tmp)["memory_controller"])
+            with open(os.path.join(tmp, "cgroupInfo", "out"), "w") as f:
+                f.write("BOOT_IMAGE=/vmlinuz cgroup_disable=memory\n")
+            self.assertEqual("disabled", parse_cgroup_info(tmp)["memory_controller"])
 
     def _parse_limits(self, text: str) -> dict:
         with tempfile.TemporaryDirectory() as tmp:

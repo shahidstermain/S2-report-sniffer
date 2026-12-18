@@ -1604,11 +1604,12 @@ def parse_node_directory(
     node["metrics"]["sys_info"] = {
         "vm.min_free_kbytes": (sysctl_data.get("vm.min_free_kbytes") or {}).get("value"),
         "kernel.sched_rt_runtime_us": (sysctl_data.get("kernel.sched_rt_runtime_us") or {}).get("value"),
-        "cpu_memory_bandwidth": "normal",
-        "disk_bandwidth": "normal",
-        "partitions_start": "aligned",
-        "installed_permissions": ssl_perm.get("status", "pass"),
-        "cgroup_memory": cgroup_info.get("memory_controller", "disabled"),
+        # No collector measures bandwidth or partition alignment yet.
+        "cpu_memory_bandwidth": None,
+        "disk_bandwidth": None,
+        "partitions_start": None,
+        "installed_permissions": None if ssl_perm.get("status") == "unknown" else ssl_perm.get("status"),
+        "cgroup_memory": cgroup_info.get("memory_controller", "unknown"),
         "cgroup_memory_usage": cgroup_info.get("usage_bytes"),
         "cgroup_memory_limit": cgroup_info.get("limit_bytes"),
         "cgroup_memory_usage_pct": cgroup_info.get("usage_pct"),
@@ -2035,7 +2036,7 @@ def parse_cgroup_info(node_path: str) -> dict:
       memory_controller, usage_bytes, limit_bytes, usage_pct, source
     """
     result = {
-        "memory_controller": "disabled",
+        "memory_controller": "unknown",
         "usage_bytes": None,
         "limit_bytes": None,
         "usage_pct": None,
@@ -2114,7 +2115,7 @@ def parse_cgroup_info(node_path: str) -> dict:
 
 def parse_ssl_files_and_datadir_permissions(node_path: str) -> dict:
     """Parse sslFilesAndDatadirPermissions / installedPermissions collectors."""
-    result = {"status": "pass", "detail": "", "raw": ""}
+    result = {"status": "unknown", "detail": "", "raw": ""}
     texts: list[str] = []
     for dirname in (
         "sslFilesAndDatadirPermissions",
@@ -2138,6 +2139,7 @@ def parse_ssl_files_and_datadir_permissions(node_path: str) -> dict:
         return result
     raw = "\n".join(texts)
     result["raw"] = raw[:3000]
+    result["status"] = "pass"
     lower = raw.lower()
     fail_tokens = ("fail", "world-writable", "permission denied", "too open",
                    "insecure", "owned by root", "mode 777", "mode 666")

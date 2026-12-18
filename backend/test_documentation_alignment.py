@@ -545,6 +545,31 @@ class HostCheckAlignmentTests(unittest.TestCase):
         self.assertIn("overcommit_ratio=99", criterion)
         self.assertIn("only mode 1", criterion)
 
+    def test_bandwidth_checks_describe_documented_units(self):
+        node = {"hostname": "leaf-1", "metrics": {"memory": {}, "sys_info": {
+            "cpu_memory_bandwidth": "low", "disk_bandwidth": "low",
+        }}}
+        by_id = {
+            f["checker_id"]: f
+            for f in _findings_for({"nodes": [node]}, "_check_missing_checkers")
+        }
+        self.assertIn("4 Gb/s per CPU", by_id["cpuMemoryBandwidth"]["description"])
+        self.assertIn("128 ops/s", by_id["diskBandwidth"]["description"])
+        self.assertNotIn("MB/s", by_id["diskBandwidth"]["description"])
+        self.assertIn("4 Gb/s per CPU", get_grounding("cpuMemoryBandwidth")["criterion"])
+        self.assertIn("128", get_grounding("diskBandwidth")["criterion"])
+
+    def test_uncollected_host_signals_raise_no_findings(self):
+        node = {"hostname": "leaf-1", "metrics": {"memory": {}, "sys_info": {
+            "cpu_memory_bandwidth": None, "disk_bandwidth": None,
+            "partitions_start": None, "installed_permissions": None, "cgroup_memory": "unknown",
+        }}}
+        ids = {f["checker_id"] for f in _findings_for({"nodes": [node]}, "_check_missing_checkers")}
+        self.assertFalse(ids & {
+            "cpuMemoryBandwidth", "diskBandwidth", "partitionsConsistency",
+            "installedPermissions", "cgroupDisabled",
+        })
+
     def test_thp_grounding_separates_recommendation_from_toolbox_criterion(self):
         criterion = get_grounding("transparentHugepage")["criterion"]
         self.assertIn("[never] or [madvise]", criterion)
