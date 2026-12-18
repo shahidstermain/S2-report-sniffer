@@ -18,6 +18,8 @@ vi.mock("@/lib/api", () => ({
   compareReports: vi.fn(),
   getTelemetrySettings: vi.fn().mockResolvedValue({ data: { enabled: false, external_delivery: false } }),
   updateTelemetrySettings: vi.fn(),
+  getGleanStatus: vi.fn().mockResolvedValue({ data: { enabled: false, configured: false } }),
+  updateGleanConfig: vi.fn(),
 }));
 vi.mock("@/lib/utils-sdb", () => ({
   healthColor: vi.fn().mockReturnValue("green"),

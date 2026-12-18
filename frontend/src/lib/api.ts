@@ -154,6 +154,18 @@ export const exportReportHtml = (id: string) =>
 export const getTelemetrySettings = () => api.get("/settings/telemetry");
 export const updateTelemetrySettings = (enabled: boolean) =>
   api.put("/settings/telemetry", { enabled });
+export const getGleanStatus = () => api.get("/glean/status");
+export const updateGleanConfig = (body: { enabled: boolean; url: string }) =>
+  api.put("/glean/config", { enabled: body.enabled, transport: "http", url: body.url });
+export const enrichReportWithGlean = (
+  id: string,
+  options: { caseId?: string; refresh?: boolean; signal?: AbortSignal } = {},
+) =>
+  api.post(
+    `/glean/reports/${encodeURIComponent(id)}/enrich`,
+    { case_id: options.caseId ?? "", refresh: Boolean(options.refresh) },
+    { signal: options.signal, timeout: 45000 },
+  );
 
 export const listQueryTraces = (id: string) => api.get(`/reports/${id}/query-traces`);
 export const getQueryTrace = (id: string, traceId: string) =>

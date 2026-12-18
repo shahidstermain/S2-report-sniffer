@@ -13,7 +13,7 @@ import {
 } from "@/lib/duplicateNotice";
 import {
   uploadReport, importReport, listAllReports, deleteReport, compareReports,
-  getTelemetrySettings, updateTelemetrySettings,
+  getTelemetrySettings, updateTelemetrySettings, getGleanStatus, updateGleanConfig,
 } from "@/lib/api";
 import { getHealthBucket, getHealthGrade, getHealthScore, healthColor } from "@/lib/utils-sdb";
 import {
@@ -194,6 +194,9 @@ export default function ReportList() {
   const [anonymize, setAnonymize] = useState(false);
   const [telemetryEnabled, setTelemetryEnabled] = useState(false);
   const [telemetrySaving, setTelemetrySaving] = useState(false);
+  const [gleanEnabled, setGleanEnabled] = useState(false);
+  const [gleanUrl, setGleanUrl] = useState("");
+  const [gleanSaving, setGleanSaving] = useState(false);
   const [compareIds, setCompareIds] = useState([]);
   const [compareResult, setCompareResult] = useState(null);
   const [comparing, setComparing] = useState(false);
@@ -234,6 +237,9 @@ export default function ReportList() {
     getTelemetrySettings()
       .then((res) => setTelemetryEnabled(Boolean(res.data?.enabled)))
       .catch(() => setTelemetryEnabled(false));
+    getGleanStatus()
+      .then((res) => setGleanEnabled(Boolean(res.data?.enabled)))
+      .catch(() => setGleanEnabled(false));
   }, []);
 
   // Auto-refresh while any report is processing
@@ -454,6 +460,23 @@ export default function ReportList() {
     }
   };
 
+  const saveGlean = async (enabled, url = gleanUrl) => {
+    if (enabled && !String(url || "").trim()) {
+      toast.error("Enter the Glean MCP URL first");
+      return;
+    }
+    setGleanSaving(true);
+    try {
+      const response = await updateGleanConfig({ enabled, url: String(url || "").trim() });
+      setGleanEnabled(Boolean(response.data?.enabled));
+      toast.success(enabled ? "Glean MCP enabled" : "Glean MCP disabled");
+    } catch {
+      toast.error("Could not update Glean MCP settings");
+    } finally {
+      setGleanSaving(false);
+    }
+  };
+
   const etaSeconds = uploadSpeed > 0 ? Math.round((totalBytes - uploadedBytes) / uploadSpeed) : null;
   const etaStr = etaSeconds != null
     ? (etaSeconds > 60 ? `${Math.floor(etaSeconds / 60)}m ${etaSeconds % 60}s` : `${etaSeconds}s`)
@@ -660,6 +683,34 @@ export default function ReportList() {
                 <span className="block text-xs text-muted-foreground mt-0.5">Optional allowlisted metrics stored locally only. No report data leaves this machine.</span>
               </span>
             </label>
+            <div className="flex flex-col gap-2 md:max-w-md">
+              <label className="flex items-start gap-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={gleanEnabled}
+                  disabled={gleanSaving}
+                  onChange={(e) => saveGlean(e.target.checked)}
+                  className="mt-0.5 size-4 accent-[var(--ss-purple)]"
+                  data-testid="glean-mcp-toggle"
+                />
+                <span>
+                  <span className="flex items-center gap-2 text-sm font-semibold">Zendesk and Slack via Glean</span>
+                  <span className="block text-xs text-muted-foreground mt-0.5">Off by default. Sends only an anonymized fingerprint to a loopback or hosted MCP URL. The bearer token is read from the macOS Keychain or the process environment. It is not stored in settings and there is no token or command field here.</span>
+                </span>
+              </label>
+              <label className="flex flex-col gap-1 text-xs font-semibold" htmlFor="glean-mcp-url">
+                Glean MCP URL
+                <input
+                  id="glean-mcp-url"
+                  value={gleanUrl}
+                  onChange={(e) => setGleanUrl(e.target.value)}
+                  onBlur={() => { if (gleanEnabled) saveGlean(true, gleanUrl); }}
+                  placeholder="http://127.0.0.1:port/mcp/..."
+                  className="rounded-md border border-border bg-background px-2 py-1.5 text-sm font-normal"
+                  data-testid="glean-mcp-url"
+                />
+              </label>
+            </div>
           </div>
         </section>
 
