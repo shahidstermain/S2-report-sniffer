@@ -6206,7 +6206,7 @@ def build_config_health(nodes: list) -> dict:
         "status": "fail" if low_nofile else "pass",
         "severity": "critical" if low_nofile else "pass",
         "detail": f"Low nofile on: {', '.join(f'{h}={v}' for h,v in low_nofile.items())}" if low_nofile else "nofile >= 1,024,000 on all nodes",
-        "doc_link": "https://docs.singlestore.com/db/v9.0/setup/before-you-start/system-requirements/",
+        "doc_link": SYSTEM_REQUIREMENTS_URL,
         "remediation": 'Add "memsql soft nofile 1024000" and "memsql hard nofile 1024000" to /etc/security/limits.conf and restart memsqld.'
     })
 
@@ -6379,7 +6379,7 @@ def generate_recommendations(report: dict) -> list:
                 description="SingleStore requires high file descriptor limits. Insufficient limits cause failures under load, especially for columnstore workloads.",
                 evidence=check["detail"],
                 remediation='Add "memsql soft nofile 1000000" and "memsql hard nofile 1000000" to /etc/security/limits.conf and restart memsqld.',
-                doc_link="https://docs.singlestore.com/db/v9.0/setup/before-you-start/system-requirements/",
+                doc_link=SYSTEM_REQUIREMENTS_URL,
                 related_views=["memsqldProcessLimits", "securityLimits"], nodes=[],
             )
 

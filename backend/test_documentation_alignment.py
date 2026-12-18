@@ -2,7 +2,7 @@ import unittest
 from unittest import mock
 
 from grounding import DOCUMENTED, HEURISTIC, get_grounding
-from parsers import generate_recommendations
+from parsers import build_config_health, generate_recommendations
 from superchecker import _CheckerState
 
 
@@ -668,6 +668,30 @@ class HostCheckAlignmentTests(unittest.TestCase):
         self.assertNotIn("in-progress upgrade", text)
         self.assertNotIn("1 hour", text)
         self.assertNotIn("/v9.0/", mixed[0]["doc_link"])
+
+    def test_host_check_sources_use_current_doc_urls(self):
+        self.assertEqual(
+            "https://docs.singlestore.com/db/v10/reference/configuration-reference/"
+            "cluster-configuration/system-requirements-and-recommendations/",
+            get_grounding("transparentHugepage")["source"],
+        )
+        self.assertEqual(
+            "https://docs.singlestore.com/db/v10/reference/singlestore-tools-reference/"
+            "sdb-report-commands/check/",
+            get_grounding("memsqlVersions")["source"],
+        )
+
+    def test_nofile_links_avoid_the_retired_v9_system_requirements_page(self):
+        node = {"hostname": "leaf-1", "config": {"process_limits": {"open_files_soft": 1024}}}
+        report = {"nodes": [node], "cluster_overview": {}}
+        health = build_config_health(report["nodes"])
+        nofile = [c for c in health["os_checks"] if c["name"] == "Open Files Limit (nofile)"]
+        self.assertEqual(get_grounding("maxOpenFiles")["source"], nofile[0]["doc_link"])
+        report["config_health"] = health
+        with mock.patch("superchecker.run_superchecker", side_effect=RuntimeError("boom")):
+            recs = generate_recommendations(report)
+        rule = [r for r in recs if r["title"] == "Open files limit (nofile) too low"]
+        self.assertEqual(get_grounding("maxOpenFiles")["source"], rule[0]["doc_link"])
 
     def test_thp_grounding_separates_recommendation_from_toolbox_criterion(self):
         criterion = get_grounding("transparentHugepage")["criterion"]

@@ -32,7 +32,7 @@ OBSERVED = "observed"
 # thresholds (THP, swap, vm.*, ulimit, disk latency/usage, network buffers,
 # CPU, major page faults, committed/maximum memory, default ports).
 SYSREQ = (
-    "https://docs.singlestore.com/db/v9.1/reference/configuration-reference/"
+    "https://docs.singlestore.com/db/v10/reference/configuration-reference/"
     "cluster-configuration/system-requirements-and-recommendations/"
 )
 # maximum_memory default and ceiling (90% of RAM or RAM-10GB, whichever larger).
@@ -63,7 +63,7 @@ ORPHAN = "https://docs.singlestore.com/docs/clear-orphan-databases/"
 SYSDB = "https://docs.singlestore.com/db/v9.0/reference/system-databases/"
 # sdb-report check security checklist (sdbHC*).
 SDBCHECK = (
-    "https://docs.singlestore.com/db/v9.1/reference/singlestore-tools-reference/"
+    "https://docs.singlestore.com/db/v10/reference/singlestore-tools-reference/"
     "sdb-report-commands/check/"
 )
 # Engine variable reference. node_replication_ssl_only is a startup scope.
