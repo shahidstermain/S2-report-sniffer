@@ -21,3 +21,17 @@ def test_release_installs_locked_desktop_dependencies_before_packaging():
     assert "workflow_dispatch:" in workflow
     assert 'mv latest-mac.yml "latest-${{ matrix.target }}.yml"' in workflow
     assert "merge_mac_update_manifests.py" in workflow
+
+
+def test_release_builds_each_leg_natively_and_verifies_mach_o_architecture():
+    workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "S2RS_TARGET_ARCH: ${{ matrix.arch }}" in workflow
+    assert "arch: x86_64" in workflow and "arch: arm64" in workflow
+    assert 'verify-macos-arch.py "$app" --arch "${{ matrix.arch }}" --codesign' in workflow
+    build = workflow.index("- name: Build installer (unsigned)")
+    verify = workflow.index("- name: Verify every Mach-O matches the target architecture")
+    manifest = workflow.index("- name: Preserve architecture update manifest")
+    assert build < verify < manifest
+    desktop = (REPO_ROOT / ".github" / "workflows" / "desktop-macos.yml").read_text(encoding="utf-8")
+    assert "runs-on: macos-14" in desktop
+    assert "S2RS_TARGET_ARCH: arm64" in desktop
