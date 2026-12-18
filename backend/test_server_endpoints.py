@@ -1827,4 +1827,3 @@ class TestImportAllowlistFailsClosed(unittest.TestCase):
             with self.assertRaises(HTTPException) as ctx:
                 _resolve_allowed_import_path(other_dir)
         self.assertEqual(ctx.exception.status_code, 403)
-
