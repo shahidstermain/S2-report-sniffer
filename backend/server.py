@@ -2245,7 +2245,10 @@ async def get_report_storage(report_id: str):
 
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Storage endpoint is only supported in local storage mode")
-    payload = await _load_payload(report_id)
+    # _load_payload returns the shared cached dict. Work on a shallow copy and
+    # never assign into the cached object: concurrent requests read it too.
+    cached = await _load_payload(report_id)
+    payload = dict(cached)
     disk_intelligence = await _hydrate_disk_intelligence(report_id, payload)
     table_storage = payload.get("table_storage") or {}
     if "tables" not in table_storage:
@@ -2256,7 +2259,7 @@ async def get_report_storage(report_id: str):
             table_storage = extract_table_storage_inventory(merged_rows)
             payload["table_storage"] = table_storage
             # Hydration can promote TABLE_SCHEMA values that predate alias
-            # registration; re-anonymize before persisting when required.
+            # registration; re-anonymize the copy before persisting when required.
             if bool((payload.get("privacy") or {}).get("anonymized")):
                 payload, _privacy_manifest = anonymize_report(payload)
                 table_storage = payload.get("table_storage") or table_storage
