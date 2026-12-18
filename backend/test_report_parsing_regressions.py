@@ -707,6 +707,26 @@ class TestDeploymentMemoryCeiling(unittest.TestCase):
         self.assertIn("hostname:helios", parsed["deployment_signals"])
         self.assertIn("collector:kube-metadata", parsed["deployment_signals"])
 
+    def test_zero_swap_is_not_assessed_on_kubernetes_or_helios(self):
+        for deployment in ("kubernetes", "helios_hostname", "helios_kube", "self_managed_kubelet"):
+            with self.subTest(deployment=deployment):
+                parsed = self._parse(deployment)
+                assessment = parsed["swap_assessment"]
+                self.assertEqual("not_assessed", assessment["status"])
+                self.assertEqual(parsed["deployment_method"], assessment["deployment_method"])
+                self.assertIn("Kubernetes does not support swap", assessment["reason"])
+                emitted = {f["checker_id"] for f in parsed["recommendations"]}
+                self.assertNotIn("swapEnabled", emitted)
+
+    def test_zero_swap_is_still_flagged_outside_kubernetes(self):
+        for deployment in ("self_managed", "docker", "none"):
+            with self.subTest(deployment=deployment):
+                parsed = self._parse(deployment)
+                self.assertEqual("assessed", parsed["swap_assessment"]["status"])
+                self.assertIsNone(parsed["swap_assessment"]["reason"])
+                emitted = {f["checker_id"] for f in parsed["recommendations"]}
+                self.assertIn("swapEnabled", emitted)
+
     def test_no_deployment_evidence_is_unknown_and_unassessed(self):
         parsed = self._parse("none")
         self.assertEqual("Unknown", parsed["deployment_method"])

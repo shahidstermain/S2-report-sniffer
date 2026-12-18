@@ -230,6 +230,11 @@ def test_anonymize_report_keeps_parser_deployment_labels():
             "deployment_method": "Helios Cloud Portal",
             "reason": "host free is not the pod or container memory limit",
         },
+        "swap_assessment": {
+            "status": "not_assessed",
+            "deployment_method": "Helios Cloud Portal",
+            "reason": "the System Requirements state Kubernetes does not support swap",
+        },
     }
     payload = {
         **deployment,

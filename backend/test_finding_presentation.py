@@ -529,6 +529,31 @@ class ProjectHostCheckFindingsTests(unittest.TestCase):
         ]
         self._assert_labelled_without_rescoring(payload, {1}, "no `free` output")
 
+    def test_saved_swap_finding_on_kubernetes_deployment_is_labelled(self):
+        def zero_swap(finding_id):
+            finding = _host_finding(
+                finding_id, "swapEnabled", "warning",
+                "Swap is disabled",
+                "Having no swap space can lead to random OOM kills if memory is exhausted.",
+                "Node leaf-1 has 0 MB swap.",
+                "Configure at least 10% of physical RAM as swap space.",
+            )
+            return finding
+
+        measured = {"hostname": "leaf-1", "metrics": {"memory": {"total_mb": 65536, "swap_total_mb": 0}}}
+        for deployment in ("Kubernetes Operator", "Helios Cloud Portal"):
+            with self.subTest(deployment=deployment):
+                payload = _host_payload(zero_swap(1))
+                payload["nodes"] = [measured]
+                payload["deployment_method"] = deployment
+                self._assert_labelled_without_rescoring(payload, {1}, "Kubernetes does not support swap")
+        for deployment in ("Unknown", "Linux (sdb-deploy)", "Docker Dev Image"):
+            with self.subTest(deployment=deployment):
+                payload = _host_payload(zero_swap(1))
+                payload["nodes"] = [measured]
+                payload["deployment_method"] = deployment
+                self._assert_labelled_without_rescoring(payload, set(), "")
+
     def test_saved_nice_finding_measured_from_rt_runtime_is_labelled(self):
         legacy = _host_finding(
             1, "maxNicePriority", "warning",

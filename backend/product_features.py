@@ -123,6 +123,7 @@ _DEPLOYMENT_LABEL_KEYS = {
     "deployment_confidence",
     "deployment_signals",
     "memory_ceiling_assessment",
+    "swap_assessment",
 }
 # Parser-owned tracelog fields. Values are timestamps, severity tokens, roles,
 # or ports, so they cannot carry a hostname. message/hostname/source can.

@@ -14,7 +14,13 @@ import copy
 import re
 from typing import Any
 
-from parsers import THP_TOOLBOX_ACCEPTED, is_pre_release_version, thp_selected_value
+from parsers import (
+    SWAP_NOT_SUPPORTED_REASON,
+    THP_TOOLBOX_ACCEPTED,
+    is_pre_release_version,
+    swap_is_assessed,
+    thp_selected_value,
+)
 
 _TLS_ID = "sdbHCReplicationTlsOnly"
 _AUDIT_ID = "sdbHCAuditlogRetentionPeriod"
@@ -284,6 +290,7 @@ class _SavedHosts:
     """Saved per-node evidence used to recognise findings built from absent data."""
 
     def __init__(self, payload: dict) -> None:
+        self.deployment_method = payload.get("deployment_method")
         self.memory: dict[str, dict] = {}
         nodes = payload.get("nodes")
         for node in nodes if isinstance(nodes, list) else []:
@@ -309,6 +316,12 @@ _HOST_CHECK_RULES = (
         "this saved finding compared vm.min_free_kbytes with a fixed 153600 kB "
         "floor instead of the documented 1% of system RAM or 4 GB, whichever "
         f"is smaller. {_NOT_RECOMPUTED}",
+    ),
+    (
+        "swapEnabled",
+        lambda _f, saved: not swap_is_assessed(saved.deployment_method),
+        f"this saved finding flagged swap on a Kubernetes deployment; {SWAP_NOT_SUPPORTED_REASON}, "
+        f"so swap is not assessed there. {_NOT_RECOMPUTED}",
     ),
     (
         "swapEnabled",

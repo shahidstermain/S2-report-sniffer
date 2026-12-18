@@ -1676,13 +1676,17 @@ class TestArchiveDeploymentInference(unittest.TestCase):
         self.assertEqual("Helios Cloud Portal", result["fields"]["deployment_method"])
         self.assertEqual("Helios Cloud Portal", result["overview"]["deployment_method"])
         self.assertEqual("not_assessed", result["overview"]["memory_ceiling_assessment"]["status"])
+        self.assertEqual("not_assessed", result["overview"]["swap_assessment"]["status"])
+        self.assertEqual("not_assessed", result["payload"]["swap_assessment"]["status"])
         emitted = {r["checker_id"] for r in result["payload"]["recommendations"]}
         self.assertNotIn("maxMemorySettings", emitted)
+        self.assertNotIn("swapEnabled", emitted)
 
     def test_archive_upload_of_self_managed_report_keeps_the_ceiling_check(self):
         result = self._upload_and_analyze("self_managed", anonymize=True)
         self.assertEqual("Linux (sdb-deploy)", result["fields"]["deployment_method"])
         self.assertEqual("assessed", result["overview"]["memory_ceiling_assessment"]["status"])
+        self.assertEqual("assessed", result["overview"]["swap_assessment"]["status"])
         emitted = {r["checker_id"] for r in result["payload"]["recommendations"]}
         self.assertIn("maxMemorySettings", emitted)
 

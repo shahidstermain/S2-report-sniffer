@@ -160,7 +160,10 @@ GROUNDING: dict[str, dict] = {
         DOCUMENTED, SYSREQ,
         "Total swap on each host should be >= 10% of physical RAM "
         "(Toolbox 'swapEnabled'). Without host `free` output swap is "
-        "unassessed, not reported as disabled.",
+        "unassessed, not reported as disabled. Swap is not assessed on "
+        "Kubernetes or Helios deployments because the System Requirements "
+        "state Kubernetes does not support swap; an Unknown deployment is "
+        "still assessed.",
     ),
     "swapUsage": _g(
         DOCUMENTED, SYSREQ,

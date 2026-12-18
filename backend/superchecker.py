@@ -11,6 +11,7 @@ from parsers import (
     host_ram_is_memory_capacity,
     is_pre_release_version,
     min_free_kbytes_floor,
+    swap_is_assessed,
     thp_selected_value,
     thp_status,
 )
@@ -537,6 +538,7 @@ class _CheckerState:
                     tags={"performance", "workload"}
                 )
 
+        swap_assessed = swap_is_assessed(self.report.get("deployment_method"))
         for node in self.report.get("nodes", []):
             host = node.get("hostname", "unknown")
             metrics = node.get("metrics", {})
@@ -662,7 +664,7 @@ class _CheckerState:
 
             # Toolbox swapEnabled: total swap >= 10% of physical RAM. Missing
             # `free` output is unknown, not "no swap".
-            swap_total = str(mem.get("swap_total_mb", "")).strip()
+            swap_total = str(mem.get("swap_total_mb", "")).strip() if swap_assessed else ""
             ram_total = _to_float(mem.get("total_mb"))
             if swap_total.isdigit() and int(swap_total) == 0:
                 self._add(

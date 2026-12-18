@@ -462,6 +462,28 @@ class HostCheckAlignmentTests(unittest.TestCase):
     def test_swap_at_or_above_ten_percent_of_ram_passes(self):
         self.assertEqual([], self._swap_enabled_findings({"total_mb": 65536, "swap_total_mb": 8192}))
 
+    def test_swap_is_not_assessed_on_kubernetes_deployments(self):
+        def findings(deployment, swap_mb):
+            node = {"hostname": "leaf-1", "metrics": {
+                "memory": {"total_mb": 65536, "swap_total_mb": swap_mb}, "sys_info": {},
+            }}
+            report = {"nodes": [node], "deployment_method": deployment}
+            return [
+                f for f in _findings_for(report, "_check_missing_checkers")
+                if f["checker_id"] == "swapEnabled"
+            ]
+
+        for deployment in ("Kubernetes Operator", "Helios Cloud Portal"):
+            with self.subTest(deployment=deployment):
+                self.assertEqual([], findings(deployment, 0))
+                self.assertEqual([], findings(deployment, 2048))
+        for deployment in ("Unknown", "Linux (sdb-deploy)", "Docker Dev Image", None):
+            with self.subTest(deployment=deployment):
+                self.assertEqual(1, len(findings(deployment, 0)))
+        criterion = get_grounding("swapEnabled")["criterion"]
+        self.assertIn("Kubernetes does not support swap", criterion)
+        self.assertIn("not assessed", criterion)
+
     def test_partial_swap_is_unassessed_without_host_ram(self):
         self.assertEqual([], self._swap_enabled_findings({"swap_total_mb": 2048}))
 

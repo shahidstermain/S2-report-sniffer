@@ -1523,6 +1523,7 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
     result["deployment_confidence"] = deployment.get("confidence")
     result["deployment_signals"] = deployment.get("signals")
     result["memory_ceiling_assessment"] = memory_ceiling_assessment(result["deployment_method"])
+    result["swap_assessment"] = swap_assessment(result["deployment_method"])
 
     # Generate recommendations (with incident clusters)
     result["recommendations"], result["incident_clusters"] = generate_recommendations_with_clusters(result)
@@ -2591,6 +2592,23 @@ def memory_ceiling_assessment(deployment_method: str | None) -> dict:
     else:
         reason = "host free is not the pod or container memory limit"
     return {"status": "not_assessed", "deployment_method": method, "reason": reason}
+
+
+KUBERNETES_DEPLOYMENTS = ("Kubernetes Operator", "Helios Cloud Portal")
+SWAP_NOT_SUPPORTED_REASON = "the System Requirements state Kubernetes does not support swap"
+
+
+def swap_is_assessed(deployment_method: str | None) -> bool:
+    """Kubernetes (including Helios) does not support swap; other deployments keep swapEnabled."""
+    return deployment_method not in KUBERNETES_DEPLOYMENTS
+
+
+def swap_assessment(deployment_method: str | None) -> dict:
+    """Whether total swap was compared with the swapEnabled criterion."""
+    method = deployment_method or UNKNOWN_DEPLOYMENT
+    if swap_is_assessed(method):
+        return {"status": "assessed", "deployment_method": method, "reason": None}
+    return {"status": "not_assessed", "deployment_method": method, "reason": SWAP_NOT_SUPPORTED_REASON}
 
 
 def parse_partitions(node_path: str) -> dict:
