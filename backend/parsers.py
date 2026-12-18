@@ -1166,7 +1166,7 @@ def parse_sparse_report_file(file_path: str, report_name: str | None = None, log
                 }
                 logs.append(entry)
                 if spool is not None and spooled < timeline_limit:
-                    spool.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    spool.write(_encode_spool_entry(entry) + "\n")
                     spooled += 1
         logs = list(logs)
         result["logs"] = logs
@@ -3001,6 +3001,10 @@ def _is_tracelog_file(filename: str) -> bool:
 
 
 _TRACELOG_HIGH_SIGNAL_SEVERITIES = frozenset({"ERROR", "FATAL", "WARN"})
+
+# Same output as json.dumps(entry, ensure_ascii=False), without rebuilding a
+# JSONEncoder for every spooled tracelog entry.
+_encode_spool_entry = json.JSONEncoder(ensure_ascii=False).encode
 _ROTATED_LOG_RE = re.compile(r"\.(\d+)(?:\.(?:gz|bz2|xz|zst|lz4))?$|\.tar\.gz$", re.I)
 
 
@@ -3047,7 +3051,7 @@ def parse_trace_logs(
                         and entry.get("severity") not in _TRACELOG_HIGH_SIGNAL_SEVERITIES
                     ):
                         continue
-                    spool.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                    spool.write(_encode_spool_entry(entry) + "\n")
                     spooled += 1
             entries.extend(tail)
     if spool_stats is not None:
@@ -3066,22 +3070,26 @@ def _read_tracelog(path, filename, hostname, role):
 def _iter_log_entries(fh, hostname, role, filename):
     current = None
     endpoint = re.match(r"^(master|aggregator|child|leaf|ma|ca)-(\d+)-", filename, re.I)
+    node_port = None
     if endpoint:
         file_role = {"master": "MA", "ma": "MA", "child": "CA", "ca": "CA", "leaf": "LEAF"}
         role = file_role.get(endpoint.group(1).lower(), role)
+        node_port = endpoint.group(2)
+    match_line = LOG_LINE_PATTERN.match
     for line in fh:
-        m = LOG_LINE_PATTERN.match(line.strip())
+        m = match_line(line.strip())
         if m:
             if current is not None:
                 yield current
+            _seq, timestamp, severity, message = m.groups()
             current = {
-                "timestamp": m.group(2).strip(),
-                "severity": "WARN" if m.group(3) == "WARNING" else m.group(3),
-                "message": m.group(4).strip()[:1000],
+                "timestamp": timestamp.strip(),
+                "severity": "WARN" if severity == "WARNING" else severity,
+                "message": message.strip()[:1000],
                 "hostname": hostname, "role": role, "source": filename,
             }
-            if endpoint:
-                current["node_port"] = endpoint.group(2)
+            if node_port is not None:
+                current["node_port"] = node_port
         elif current is not None and len(current["message"]) < 4000:
             cont = line.rstrip()
             if cont:

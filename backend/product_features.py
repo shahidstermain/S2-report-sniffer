@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
+from functools import lru_cache
 import html
 import ipaddress
 import json
@@ -140,14 +141,37 @@ _HOST_CASE_TRANSLATION = str.maketrans(
 )
 
 
+_CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_NON_ALNUM_RUN_RE = re.compile(r"[^a-z0-9]+")
+
+
+@lru_cache(maxsize=4096)
 def _normalize_key_name(key: str) -> str:
-    snake_key = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key)
-    return re.sub(r"[^a-z0-9]+", "_", snake_key.lower()).strip("_")
+    snake_key = _CAMEL_BOUNDARY_RE.sub("_", key)
+    return _NON_ALNUM_RUN_RE.sub("_", snake_key.lower()).strip("_")
 
 
+@lru_cache(maxsize=65536)
 def _host_case_key(value: str) -> str:
     """Normalize the extra Unicode characters matched by re.IGNORECASE."""
     return value.translate(_HOST_CASE_TRANSLATION).casefold()
+
+
+_HOST_ASSIGN_NEEDLES = ("host", "node", "peer")
+_SECRET_NEEDLES = ("pass", "pwd", "token", "secret", "key")
+
+
+def _may_match(text: str, needles: tuple[str, ...]) -> bool:
+    """False only when ``text`` provably cannot match a pattern that needs a needle.
+
+    Used to skip regex scans that cannot match, so output is unchanged. Case
+    folding is exact only for ASCII; any other text always runs the full scan
+    because re.IGNORECASE also matches characters such as KELVIN SIGN.
+    """
+    if not text.isascii():
+        return True
+    lowered = text.lower()
+    return any(needle in lowered for needle in needles)
 
 
 def _engine_version(payload: dict[str, Any]) -> str:
@@ -375,18 +399,21 @@ def _register_text_host_aliases(
     host_alias_lookup: dict[str, str],
     counters: dict[str, int],
 ) -> None:
-    for match in _HOST_ASSIGN_RE.finditer(value):
-        _register_host_alias(
-            match.group(3),
-            aliases,
-            host_aliases,
-            host_alias_lookup,
-            counters,
-            reuse_short=True,
-        )
+    if _may_match(value, _HOST_ASSIGN_NEEDLES):
+        for match in _HOST_ASSIGN_RE.finditer(value):
+            _register_host_alias(
+                match.group(3),
+                aliases,
+                host_aliases,
+                host_alias_lookup,
+                counters,
+                reuse_short=True,
+            )
 
     normalized_key = _normalize_key_name(key)
     if normalized_key in _DOCUMENT_URL_KEYS or normalized_key in _SOURCE_KEYS:
+        return
+    if "://" not in value:
         return
     for match in _URL_RE.finditer(value):
         hostname = urlsplit(match.group(0)).hostname
@@ -471,11 +498,12 @@ def _collect_aliases(
 
 def _is_tracelog_row(row: Any) -> bool:
     """True for a flat tracelog record produced by the parser spool."""
-    return (
-        isinstance(row, dict)
-        and set(row).issubset(_TRACELOG_KEYS)
-        and all(value is None or isinstance(value, str) for value in row.values())
-    )
+    if not isinstance(row, dict):
+        return False
+    for key, value in row.items():
+        if key not in _TRACELOG_KEYS or not (value is None or isinstance(value, str)):
+            return False
+    return True
 
 
 def _collect_tracelog_row(
@@ -754,7 +782,8 @@ def anonymize_report(payload: dict[str, Any], *, log_rows=None, write_timeline=N
             quote = match.group(2)
             return f"{match.group(1)}{quote}{replacement}{quote}"
 
-        result = _HOST_ASSIGN_RE.sub(replace_host_assignment, result)
+        if _may_match(result, _HOST_ASSIGN_NEEDLES):
+            result = _HOST_ASSIGN_RE.sub(replace_host_assignment, result)
 
         def replace_url_host(match: re.Match[str]) -> str:
             url = match.group(0)
@@ -792,18 +821,24 @@ def anonymize_report(payload: dict[str, Any], *, log_rows=None, write_timeline=N
                 )
             )
 
-        result = _URL_RE.sub(replace_url_host, result)
-        result = _URL_USERINFO_RE.sub(replace_url_userinfo, result)
+        if "://" in result:
+            result = _URL_RE.sub(replace_url_host, result)
+            if "://" in result and "@" in result:
+                result = _URL_USERINFO_RE.sub(replace_url_userinfo, result)
 
         def redact_identity(match: re.Match[str]) -> str:
             nonlocal replacements
             replacements += 1
             return "[REDACTED]"
 
-        result = _EMAIL_RE.sub(redact_identity, result)
-        result = _AWS_ARN_RE.sub(redact_identity, result)
-        result = _AZURE_RESOURCE_RE.sub(redact_identity, result)
-        result = _GCP_RESOURCE_RE.sub(redact_identity, result)
+        if "@" in result:
+            result = _EMAIL_RE.sub(redact_identity, result)
+        if _may_match(result, ("arn:",)):
+            result = _AWS_ARN_RE.sub(redact_identity, result)
+        if _may_match(result, ("/subscriptions/",)):
+            result = _AZURE_RESOURCE_RE.sub(redact_identity, result)
+        if _may_match(result, ("projects/",)):
+            result = _GCP_RESOURCE_RE.sub(redact_identity, result)
         rebuild_alias_patterns()
 
         def replace_host_alias(match: re.Match[str]) -> str:
@@ -833,7 +868,8 @@ def anonymize_report(payload: dict[str, Any], *, log_rows=None, write_timeline=N
         if alias_pattern is not None:
             result = alias_pattern.sub(replace_alias, result)
 
-        result = _IP_RE.sub(lambda match: ip_alias_for(match.group(0)), result)
+        if "." in result:
+            result = _IP_RE.sub(lambda match: ip_alias_for(match.group(0)), result)
 
         def replace_ipv6(match: re.Match[str]) -> str:
             candidate = match.group(0)
@@ -845,7 +881,8 @@ def anonymize_report(payload: dict[str, Any], *, log_rows=None, write_timeline=N
                 return candidate
             return ip_alias_for(candidate)
 
-        result = _IPV6_CANDIDATE_RE.sub(replace_ipv6, result)
+        if result.count(":") >= 2:
+            result = _IPV6_CANDIDATE_RE.sub(replace_ipv6, result)
 
         def replace_secret(match: re.Match[str]) -> str:
             nonlocal replacements
@@ -892,6 +929,8 @@ def anonymize_report(payload: dict[str, Any], *, log_rows=None, write_timeline=N
                 f'{match.group(2)}\\"[REDACTED]\\"'
             )
 
+        if not _may_match(result, _SECRET_NEEDLES):
+            return result
         result = _ESCAPED_JSON_QUOTED_SECRET_RE.sub(
             replace_escaped_json_quoted_secret,
             result,
