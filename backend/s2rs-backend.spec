@@ -9,6 +9,7 @@ _RUNTIME_SOURCE_FILES = (
     'desktop_entry.py',
     'desktop_runtime_lock.py',
     'disk_reclamation.py',
+    'finding_presentation.py',
     'grounding.py',
     'gunicorn_conf.py',
     'investigation.py',

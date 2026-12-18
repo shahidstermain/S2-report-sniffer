@@ -10,6 +10,22 @@ def _findings_for(report: dict, method: str) -> list[dict]:
     return state.findings
 
 
+def _finding_text(findings: list[dict]) -> str:
+    parts = []
+    for finding in findings:
+        grounding = finding.get("grounding") if isinstance(finding.get("grounding"), dict) else {}
+        triage = finding.get("triage") if isinstance(finding.get("triage"), dict) else {}
+        parts.extend([
+            str(finding.get("title") or ""),
+            str(finding.get("description") or ""),
+            str(finding.get("remediation") or ""),
+            str(finding.get("evidence") or ""),
+            str(grounding.get("criterion") or ""),
+            str(triage.get("recommended_action") or ""),
+        ])
+    return "\n".join(parts)
+
+
 class GroundingAlignmentTests(unittest.TestCase):
     def test_operational_thresholds_are_labeled_as_heuristics(self):
         for checker_id in (
@@ -193,6 +209,75 @@ class CheckerAlignmentTests(unittest.TestCase):
             and "maximum_table_memory=" in f["evidence"]
         ]
         self.assertEqual(1, len(table_memory))
+
+    def test_replication_tls_off_with_certificates_emits_no_runtime_set_advice(self):
+        findings = _findings_for(
+            {"nodes": [{
+                "hostname": "agg-1",
+                "show_variables_all": {
+                    "ssl_cert": "/certs/server-cert.pem",
+                    "ssl_key": "/certs/server-key.pem",
+                    "node_replication_ssl_only": "OFF",
+                },
+            }]},
+            "_check_security_checklist",
+        )
+        self.assertNotIn("sdbHCReplicationTlsOnly", {f["checker_id"] for f in findings})
+        text = _finding_text(findings)
+        self.assertNotIn("SET GLOBAL node_replication_ssl_only", text)
+
+    def test_replication_tls_on_does_not_claim_observed_encryption(self):
+        findings = _findings_for(
+            {"nodes": [{
+                "hostname": "agg-1",
+                "show_variables_all": {
+                    "ssl_cert": "/certs/server-cert.pem",
+                    "ssl_key": "/certs/server-key.pem",
+                    "node_replication_ssl_only": "ON",
+                },
+            }]},
+            "_check_security_checklist",
+        )
+        self.assertNotIn("sdbHCReplicationTlsOnly", {f["checker_id"] for f in findings})
+        text = _finding_text(findings).lower()
+        self.assertNotIn("set global node_replication_ssl_only=on", text)
+        self.assertNotIn("active encryption was observed", text)
+        self.assertNotIn("replication traffic is encrypted", text)
+
+    def test_audit_retention_zero_does_not_claim_discarded_history(self):
+        findings = _findings_for(
+            {"nodes": [{
+                "hostname": "agg-1",
+                "show_variables_all": {"auditlog_retention_period": "0"},
+            }]},
+            "_check_security_checklist",
+        )
+        self.assertNotIn("sdbHCAuditlogRetentionPeriod", {f["checker_id"] for f in findings})
+        text = _finding_text(findings).lower()
+        self.assertNotIn("retains no audit history", text)
+        self.assertNotIn("discarded", text)
+        self.assertNotIn("data loss", text)
+
+    def test_audit_and_replication_tls_grounding_matches_documented_meaning(self):
+        audit = get_grounding("sdbHCAuditlogRetentionPeriod")
+        tls = get_grounding("sdbHCReplicationTlsOnly")
+        self.assertEqual(DOCUMENTED, audit["basis"])
+        self.assertEqual(DOCUMENTED, tls["basis"])
+        self.assertNotIn("not zero", audit["criterion"].lower())
+        self.assertIn("no time-based expiry", audit["criterion"])
+        self.assertIn("size cap", audit["criterion"])
+        self.assertNotIn("should be ON", tls["criterion"])
+        self.assertIn("OFF", tls["criterion"])
+        self.assertIn("cross-cluster", tls["criterion"])
+        self.assertIn("node startup", tls["criterion"])
+        self.assertEqual(
+            "https://docs.singlestore.com/db/v10/security/audit-logging/configuring-audit-logging/",
+            audit["source"],
+        )
+        self.assertEqual(
+            "https://docs.singlestore.com/db/v10/reference/configuration-reference/engine-variables/list-of-engine-variables/",
+            tls["source"],
+        )
 
     def test_superchecker_resilience_to_malformed_and_null_inputs(self):
         from superchecker import run_superchecker

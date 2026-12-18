@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
+from finding_presentation import project_saved_findings
+
 # ---------------------------------------------------------------------------
 # Finding helpers (canonical finding types for RCA)
 # ---------------------------------------------------------------------------
@@ -1053,7 +1055,7 @@ def build_investigation_bundle(
     finding_id: str | None = None,
 ) -> InvestigationBundle | None:
     """Assemble investigation context from report payload and triage metadata."""
-    payload = normalize_export_json_payload(payload)
+    payload = normalize_export_json_payload(project_saved_findings(payload))
     cluster = _find_cluster(payload, cluster_id)
     members = _member_recommendations(payload, cluster, finding_id)
 
@@ -1638,7 +1640,7 @@ def build_glean_packet(payload: dict[str, Any], report_id: str = "") -> dict[str
 
     Returns ``{filename, markdown, prompt}``. No network calls; local-only.
     """
-    normalized = normalize_export_json_payload(payload or {})
+    normalized = normalize_export_json_payload(project_saved_findings(payload or {}))
     clusters = resolve_incident_clusters(normalized)
     recs = [r for r in (normalized.get("recommendations") or []) if isinstance(r, dict)]
     top_findings = sorted(
@@ -1759,6 +1761,10 @@ def build_glean_packet(payload: dict[str, Any], report_id: str = "") -> dict[str
                 lines.append(f"- Doc: {source}")
         elif rec.get("doc_link"):
             lines.append(f"- Doc: {rec.get('doc_link')}")
+        if rec.get("historical_advice"):
+            lines.append(
+                "- Historical advice: corrected on read. The stored score was not recomputed."
+            )
         lines.append("")
 
     lines += ["## Incident clusters", ""]
@@ -1968,7 +1974,7 @@ def build_ai_export_json(payload: dict[str, Any], report_id: str = "") -> dict[s
     active workload contention, log patterns, and system events. Suitable for
     Glean Chat, Claude, ChatGPT, or autonomous diagnostic subagents.
     """
-    normalized = normalize_export_json_payload(payload or {})
+    normalized = normalize_export_json_payload(project_saved_findings(payload or {}))
     clusters = resolve_incident_clusters(normalized)
     recs = [r for r in (normalized.get("recommendations") or []) if isinstance(r, dict)]
 
@@ -2094,6 +2100,8 @@ def build_ai_export_json(payload: dict[str, Any], report_id: str = "") -> dict[s
                 "source": grounding.get("source") or r.get("doc_link") or "",
             } if (grounding or r.get("doc_link")) else None,
         })
+        if r.get("historical_advice"):
+            ai_findings[-1]["historical_advice"] = True
 
     detected_patterns = [
         p for p in (normalized.get("detected_log_patterns") or []) if isinstance(p, dict)

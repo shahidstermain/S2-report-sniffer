@@ -1199,5 +1199,159 @@ class TestQueryTracesApi(unittest.TestCase):
             self.assertEqual(data["cpu_health"]["summary"]["current_avg_util_pct"], 12.0)
 
 
+class TestSavedFindingAdviceProjection(unittest.TestCase):
+    """Legacy TLS and audit advice is corrected on read and is not written back."""
+
+    def setUp(self):
+        self.client = TestClient(app, raise_server_exceptions=False)
+
+    def test_reads_and_exports_correct_legacy_advice_without_rewriting_the_file(self):
+        import asyncio
+        from server import store
+
+        rid = "c0000000-0000-0000-0000-0000000000a1"
+        tls = {
+            "id": 1,
+            "checker_id": "sdbHCReplicationTlsOnly",
+            "severity": "critical",
+            "category": "Security",
+            "title": "Replication TLS-only not enabled",
+            "description": "Intra-cluster replication should require SSL/TLS (node_replication_ssl_only=ON).",
+            "evidence": "node_replication_ssl_only=OFF",
+            "remediation": "SET GLOBAL node_replication_ssl_only=ON;",
+            "risk_score": 91,
+            "nodes": ["agg-1"],
+            "grounding": {
+                "basis": "toolbox-default",
+                "source": "https://docs.singlestore.com/db/v9.1/reference/singlestore-tools-reference/sdb-report-commands/check/",
+                "criterion": "node_replication_ssl_only should be ON.",
+            },
+            "triage": {
+                "impact": "outage-risk",
+                "effort": "low",
+                "blast_radius": "node",
+                "quick_win": False,
+                "priority": 1,
+                "recommended_action": "SET GLOBAL node_replication_ssl_only=ON;",
+            },
+        }
+        audit = {
+            "id": 2,
+            "checker_id": "sdbHCAuditlogRetentionPeriod",
+            "severity": "warning",
+            "category": "Security",
+            "title": "Audit log retention period is zero",
+            "description": "auditlog_retention_period=0 retains no audit history.",
+            "evidence": "auditlog_retention_period=0",
+            "remediation": "Set auditlog_retention_period to meet organizational retention policy.",
+            "risk_score": 55,
+            "nodes": ["agg-1"],
+            "grounding": {
+                "basis": "toolbox-default",
+                "source": "https://docs.singlestore.com/db/v9.1/reference/singlestore-tools-reference/sdb-report-commands/check/",
+                "criterion": "auditlog_retention_period should meet retention policy (not zero).",
+            },
+            "triage": {
+                "impact": "informational",
+                "effort": "medium",
+                "blast_radius": "node",
+                "quick_win": False,
+                "priority": 2,
+                "recommended_action": "Set auditlog_retention_period to meet organizational retention policy.",
+            },
+        }
+        payload = {
+            "report_name": "legacy-advice",
+            "status": "ready",
+            "health_score": 61,
+            "health_grade": "D",
+            "cluster_risk_score": 39,
+            "recommendations": [tls, audit],
+            "incident_clusters": [
+                {
+                    "cluster_id": "INC-001",
+                    "root_cause_checker_id": "sdbHCReplicationTlsOnly",
+                    "root_cause_title": "Replication TLS-only not enabled",
+                    "summary": "Intra-cluster replication should require SSL/TLS (node_replication_ssl_only=ON).",
+                    "member_ids": [1, 2],
+                    "max_risk_score": 91,
+                    "dominant_severity": "critical",
+                }
+            ],
+            "extended_diagnostics": {"mv_events_timeline": {"total_count": 1}},
+        }
+        asyncio.run(store.create_report_stub(rid, "legacy-advice", 1, "sparse"))
+        asyncio.run(store.write_report_payload(rid, payload))
+        stored_path = store._report_payload_path(rid)
+        before = stored_path.read_bytes()
+        try:
+            recommendations = self.client.get(f"/api/reports/{rid}/recommendations")
+            triage = self.client.get(f"/api/reports/{rid}/triage")
+            overview = self.client.get(f"/api/reports/{rid}/overview")
+            glean = self.client.get(f"/api/reports/{rid}/export/glean")
+            markdown = self.client.get(f"/api/reports/{rid}/export/markdown")
+            after = stored_path.read_bytes()
+        finally:
+            asyncio.run(store.delete_report(rid))
+
+        self.assertEqual(before, after)
+        self.assertEqual(200, recommendations.status_code)
+        self.assertEqual(200, triage.status_code)
+        self.assertEqual(200, overview.status_code)
+        self.assertEqual(200, glean.status_code)
+        self.assertEqual(200, markdown.status_code)
+
+        recs = recommendations.json()["recommendations"]
+        self.assertEqual(61, recommendations.json()["health_score"])
+        self.assertEqual("D", recommendations.json()["health_grade"])
+        self.assertEqual(39, recommendations.json()["cluster_risk_score"])
+        by_id = {row["id"]: row for row in recs}
+        self.assertEqual("critical", by_id[1]["severity"])
+        self.assertEqual("node_replication_ssl_only=OFF", by_id[1]["evidence"])
+        self.assertEqual(91, by_id[1]["risk_score"])
+        self.assertTrue(by_id[1]["historical_advice"])
+        self.assertIn("node startup", by_id[1]["description"])
+        self.assertNotIn("SET GLOBAL node_replication_ssl_only=ON;", by_id[1]["remediation"])
+        self.assertEqual("warning", by_id[2]["severity"])
+        self.assertEqual("auditlog_retention_period=0", by_id[2]["evidence"])
+        self.assertEqual(55, by_id[2]["risk_score"])
+        self.assertTrue(by_id[2]["historical_advice"])
+        self.assertIn("no time-based expiry", by_id[2]["description"])
+        self.assertIn("size cap", by_id[2]["description"])
+
+        triage_body = triage.json()
+        self.assertEqual(61, triage_body["health_score"])
+        self.assertEqual("D", triage_body["health_grade"])
+        act_now = triage_body["act_now"][0]
+        self.assertEqual(1, act_now["id"])
+        self.assertEqual(91, act_now["risk_score"])
+        self.assertIn("node startup", act_now["recommended_action"])
+        self.assertNotIn("SET GLOBAL node_replication_ssl_only=ON;", act_now["recommended_action"])
+        self.assertTrue(act_now["historical_advice"])
+        act_soon = triage_body["act_soon"][0]
+        self.assertEqual(2, act_soon["id"])
+        self.assertIn("no time-based expiry", act_soon["recommended_action"])
+        cluster = triage_body["incident_clusters"][0]
+        self.assertNotEqual("Replication TLS-only not enabled", cluster["root_cause_title"])
+        self.assertIn("node startup", cluster["summary"])
+
+        overview_body = overview.json()
+        self.assertEqual(61, overview_body["health_score"])
+        self.assertEqual("D", overview_body["health_grade"])
+        self.assertEqual(39, overview_body["cluster_risk_score"])
+        self.assertIn("no time-based expiry", overview_body["recommendations"][1]["description"])
+        self.assertIn("node startup", overview_body["incident_clusters"][0]["summary"])
+
+        packet = glean.json()
+        self.assertEqual("s2rs-incident-packet-c0000000.md", packet["filename"])
+        self.assertIn("node startup", packet["markdown"])
+        self.assertIn("no time-based expiry", packet["markdown"])
+        self.assertNotIn("SET GLOBAL node_replication_ssl_only=ON;", packet["markdown"])
+        self.assertNotIn("retains no audit history", packet["markdown"])
+        self.assertIn("61", packet["prompt"])
+        self.assertIn("no time-based expiry", markdown.text)
+        self.assertNotIn("SET GLOBAL node_replication_ssl_only=ON;", markdown.text)
+
+
 if __name__ == "__main__":
     unittest.main()

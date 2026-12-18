@@ -559,6 +559,7 @@ from monitoring import (
 )
 from storage import build_store, LocalReportStore
 from explainers import build_explainers_catalog, resolve_explainer
+from finding_presentation import project_saved_findings
 from investigation import (
     build_ai_export_json,
     build_glean_packet,
@@ -1846,6 +1847,7 @@ async def get_report_overview(report_id: str):
             _remember_hydration(payload, source, dx)
             await store.write_report_payload(report_id, payload)
 
+    payload = project_saved_findings(payload)
     hs, hg, crs = _resolve_health_metrics(payload)
     result = {
         "cluster_overview": resolve_cluster_overview(payload),
@@ -1985,6 +1987,7 @@ async def get_report_triage(report_id: str):
     payload = await store.read_report_payload(report_id)
     if not payload:
         raise HTTPException(404, "Report not found")
+    payload = project_saved_findings(payload)
 
     recs = payload.get("recommendations", []) or []
     clusters = resolve_incident_clusters(payload)
@@ -2017,6 +2020,7 @@ async def get_report_triage(report_id: str):
             "priority": priority,
             "recommended_action": triage.get("recommended_action", ""),
             "risk_score": rec.get("risk_score", 0),
+            **({"historical_advice": True} if rec.get("historical_advice") else {}),
             "cluster_id": triage.get("cluster_id"),
             "nodes": rec.get("nodes", []),
         }
@@ -2488,7 +2492,7 @@ async def get_report_recommendations(report_id: str):
 
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Recommendations endpoint is only supported in local storage mode")
-    payload = await _load_payload(report_id)
+    payload = project_saved_findings(await _load_payload(report_id))
     recs = payload.get("recommendations", []) or []
     # Attach a derived (never persisted) log-search hint per finding so the UI
     # can deep-link "View in Logs" straight to the evidence in memsql.log.
@@ -2600,8 +2604,8 @@ async def diff_reports(from_id: str = Query(...), to_id: str = Query(...)):
         raise HTTPException(400, e.message)
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Diff endpoint is only supported in local storage mode")
-    from_payload = await _load_payload(from_id)
-    to_payload = await _load_payload(to_id)
+    from_payload = project_saved_findings(await _load_payload(from_id))
+    to_payload = project_saved_findings(await _load_payload(to_id))
     return compare_reports(from_payload, to_payload)
 
 
@@ -2615,7 +2619,7 @@ async def get_report(report_id: str):
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Full report endpoint is only supported in local storage mode")
     payload = await _load_payload(report_id)
-    return payload
+    return project_saved_findings(payload)
 
 
 @api_router.get("/health/deep")
@@ -2709,6 +2713,7 @@ async def generate_local_ai_incident_draft(report_id: str, body: LocalAiRequest)
     payload = await store.read_report_payload(report_id)
     if payload is None:
         raise HTTPException(404, "Report not found")
+    payload = project_saved_findings(payload)
     template_path = None
     if body.template_id:
         template_path = store.base_dir / "prompt_templates" / f"{body.template_id}.txt"
@@ -2793,7 +2798,7 @@ async def root():
 async def export_slack(report_id: str):
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Export endpoint is only supported in local storage mode")
-    doc = await _load_payload(report_id)
+    doc = project_saved_findings(await _load_payload(report_id))
     recs = doc.get("recommendations", []) or []
     top = sorted(recs, key=lambda r: ({"critical": 0, "warning": 1, "info": 2}.get(r.get("severity","info"),2), -int(r.get("risk_score",0))))[:8]
     lines = [f"- [{r.get('severity','info').upper()} | Risk {r.get('risk_score',0)} | Conf {int(float(r.get('confidence',0))*100)}%] {r.get('title','')}" for r in top]
@@ -2818,7 +2823,7 @@ async def export_markdown(report_id: str):
         raise HTTPException(400, exc.message)
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Export endpoint is only supported in local storage mode")
-    doc = await _load_payload(report_id)
+    doc = project_saved_findings(await _load_payload(report_id))
     content = build_markdown_export(doc)
     return Response(
         content=content,
@@ -2835,7 +2840,7 @@ async def export_html(report_id: str):
         raise HTTPException(400, exc.message)
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Export endpoint is only supported in local storage mode")
-    doc = await _load_payload(report_id)
+    doc = project_saved_findings(await _load_payload(report_id))
     html_doc = build_portable_html(doc)
     audit.log(
         action="report_export_html",
@@ -2871,7 +2876,7 @@ async def export_glean_packet(report_id: str):
         validate_report_id(report_id)
     except ValidationError as e:
         raise HTTPException(400, e.message)
-    doc = await _load_payload(report_id)
+    doc = project_saved_findings(await _load_payload(report_id))
     packet = build_glean_packet(doc, report_id=report_id)
     audit.log(
         action="report_export_glean",
@@ -2891,7 +2896,7 @@ async def export_ai_json(report_id: str):
         validate_report_id(report_id)
     except ValidationError as e:
         raise HTTPException(400, e.message)
-    doc = await _load_payload(report_id)
+    doc = project_saved_findings(await _load_payload(report_id))
     doc = {**doc, "cluster_layout": resolve_partition_layout(doc), "cluster_overview": resolve_cluster_overview(doc)}
     ai_json = build_ai_export_json(doc, report_id=report_id)
     audit.log(

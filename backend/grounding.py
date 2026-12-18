@@ -66,6 +66,16 @@ SDBCHECK = (
     "https://docs.singlestore.com/db/v9.1/reference/singlestore-tools-reference/"
     "sdb-report-commands/check/"
 )
+# Engine variable reference. node_replication_ssl_only is a startup scope.
+ENGINE_VARS = (
+    "https://docs.singlestore.com/db/v10/reference/configuration-reference/"
+    "engine-variables/list-of-engine-variables/"
+)
+# Audit logging settings. auditlog_retention_period=0 keeps files indefinitely.
+AUDIT_LOGGING = (
+    "https://docs.singlestore.com/db/v10/security/audit-logging/"
+    "configuring-audit-logging/"
+)
 
 # Placeholder/generic links that must NOT be treated as real citations.
 GENERIC_DOC_LINKS = {
@@ -675,8 +685,9 @@ GROUNDING: dict[str, dict] = {
         "auditlog_level should not be OFF.",
     ),
     "sdbHCAuditlogRetentionPeriod": _g(
-        TOOLBOX, SDBCHECK,
-        "auditlog_retention_period should meet retention policy (not zero).",
+        DOCUMENTED, AUDIT_LOGGING,
+        "auditlog_retention_period=0 means there is no time-based expiry. "
+        "A size cap can still apply.",
     ),
     "sdbHCAuditlogsDir": _g(
         TOOLBOX, SDBCHECK,
@@ -727,8 +738,11 @@ GROUNDING: dict[str, dict] = {
         "Password policy variables should enforce a strong minimum length.",
     ),
     "sdbHCReplicationTlsOnly": _g(
-        TOOLBOX, SDBCHECK,
-        "node_replication_ssl_only should be ON.",
+        DOCUMENTED, ENGINE_VARS,
+        "With TLS configured, node_replication_ssl_only=OFF permits TLS on both "
+        "intra-cluster and cross-cluster replication links. ON limits TLS to "
+        "cross-cluster replication and takes effect at node startup. Configured "
+        "scope is not proof that replication traffic is encrypted.",
     ),
     "sdbHCResourceLimits": _g(
         TOOLBOX, SDBCHECK,

@@ -1960,7 +1960,6 @@ def test_security_checklist_emitters():
         "sdbHCEnableWASM",
         "sdbHChttpAPI",
         "sdbHCAuditlogLevel",
-        "sdbHCReplicationTlsOnly",
         "sdbHCDefaultUserRequireSSL",
         "sdbHCBindAddress",
         "sdbHCNetworkAccess",
@@ -1973,6 +1972,11 @@ def test_security_checklist_emitters():
     }
     missing = expected - ids
     assert not missing, f"Missing security checkers: {sorted(missing)}"
+    assert "sdbHCReplicationTlsOnly" not in ids
+    assert not any(
+        "SET GLOBAL node_replication_ssl_only" in str(finding.get("remediation") or "")
+        for finding in findings
+    )
 
 
 def test_ps_aux_stat_and_cmd_drive_process_checkers():

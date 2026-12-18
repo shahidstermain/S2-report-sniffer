@@ -1,5 +1,6 @@
 """Tests for cluster-centric investigation helpers and Glean packet builder."""
 
+import copy
 import unittest
 
 from investigation import (
@@ -486,6 +487,111 @@ class TestAiExportAndGleanEnhancements(unittest.TestCase):
         self.assertEqual(len(ai_json["active_workload_snapshot"]["executing_queries"]), 1)
         self.assertIn("top_findings", ai_json)
         self.assertIn("triage_action_items", ai_json)
+
+
+class TestSavedAdviceInGleanPacket(unittest.TestCase):
+    def test_unaffected_glean_packet_output_is_unchanged(self):
+        payload = copy.deepcopy(SAMPLE_PAYLOAD)
+        packet = build_glean_packet(
+            payload,
+            report_id="00000000-0000-0000-0000-000000000001",
+        )
+        again = build_glean_packet(
+            SAMPLE_PAYLOAD,
+            report_id="00000000-0000-0000-0000-000000000001",
+        )
+        self.assertEqual(payload, SAMPLE_PAYLOAD)
+        self.assertEqual({"filename", "markdown", "prompt"}, set(packet))
+        self.assertEqual(packet, again)
+        self.assertEqual("s2rs-incident-packet-00000000.md", packet["filename"])
+        self.assertIn("Memory utilization critical", packet["markdown"])
+        self.assertIn("Out of memory", packet["markdown"])
+        self.assertNotIn("historical advice", packet["markdown"].lower())
+        self.assertNotIn("node_replication_ssl_only", packet["markdown"])
+        self.assertNotIn("auditlog_retention_period", packet["markdown"])
+
+    def test_legacy_tls_and_audit_advice_is_corrected_in_the_glean_packet(self):
+        payload = {
+            "report_name": "legacy-advice",
+            "health_score": 61,
+            "health_grade": "D",
+            "cluster_risk_score": 39,
+            "recommendations": [
+                {
+                    "id": 1,
+                    "checker_id": "sdbHCReplicationTlsOnly",
+                    "severity": "critical",
+                    "title": "Replication TLS-only not enabled",
+                    "description": "Intra-cluster replication should require SSL/TLS (node_replication_ssl_only=ON).",
+                    "evidence": "node_replication_ssl_only=OFF",
+                    "remediation": "SET GLOBAL node_replication_ssl_only=ON;",
+                    "risk_score": 91,
+                    "nodes": ["agg-1"],
+                    "grounding": {
+                        "basis": "toolbox-default",
+                        "criterion": "node_replication_ssl_only should be ON.",
+                        "source": "https://docs.singlestore.com/db/v9.1/reference/singlestore-tools-reference/sdb-report-commands/check/",
+                    },
+                    "triage": {
+                        "priority": 1,
+                        "quick_win": False,
+                        "recommended_action": "SET GLOBAL node_replication_ssl_only=ON;",
+                    },
+                },
+                {
+                    "id": 2,
+                    "checker_id": "sdbHCAuditlogRetentionPeriod",
+                    "severity": "warning",
+                    "title": "Audit log retention period is zero",
+                    "description": "auditlog_retention_period=0 retains no audit history.",
+                    "evidence": "auditlog_retention_period=0",
+                    "remediation": "Set auditlog_retention_period to meet organizational retention policy.",
+                    "risk_score": 55,
+                    "nodes": ["agg-1"],
+                    "grounding": {
+                        "basis": "toolbox-default",
+                        "criterion": "auditlog_retention_period should meet retention policy (not zero).",
+                    },
+                    "triage": {
+                        "priority": 2,
+                        "quick_win": False,
+                        "recommended_action": "Set auditlog_retention_period to meet organizational retention policy.",
+                    },
+                },
+            ],
+            "incident_clusters": [
+                {
+                    "cluster_id": "INC-009",
+                    "root_cause_checker_id": "sdbHCReplicationTlsOnly",
+                    "root_cause_title": "Replication TLS-only not enabled",
+                    "summary": "Intra-cluster replication should require SSL/TLS (node_replication_ssl_only=ON).",
+                    "severity": "critical",
+                    "member_ids": [1],
+                }
+            ],
+        }
+        original = copy.deepcopy(payload)
+        packet = build_glean_packet(payload, report_id="11111111-2222-3333-4444-555555555555")
+        self.assertEqual(original, payload)
+        self.assertEqual({"filename", "markdown", "prompt"}, set(packet))
+        self.assertEqual("s2rs-incident-packet-11111111.md", packet["filename"])
+        markdown = packet["markdown"]
+        self.assertIn("Finding Severity Index (Sniffer):** 61", markdown)
+        self.assertIn("Health grade (Sniffer):** D", markdown)
+        self.assertIn("Cluster risk:** 39", markdown)
+        self.assertIn("node_replication_ssl_only=OFF", markdown)
+        self.assertIn("intra-cluster", markdown)
+        self.assertIn("cross-cluster", markdown)
+        self.assertIn("node startup", markdown)
+        self.assertIn("no time-based expiry", markdown)
+        self.assertIn("size cap", markdown)
+        self.assertIn("auditlog_retention_period=0", markdown)
+        self.assertIn("Historical advice", markdown)
+        self.assertNotIn("SET GLOBAL node_replication_ssl_only=ON;", markdown)
+        self.assertNotIn("retains no audit history", markdown)
+        self.assertNotIn("Replication TLS-only not enabled", markdown)
+        self.assertNotIn("should be ON", markdown)
+        self.assertIn("61", packet["prompt"])
 
 
 if __name__ == "__main__":

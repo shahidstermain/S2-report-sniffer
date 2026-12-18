@@ -15,6 +15,7 @@ import re
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from finding_presentation import project_saved_findings
 from superchecker import compute_diff
 
 
@@ -898,6 +899,8 @@ def _config_map(payload: dict[str, Any]) -> dict[str, Any]:
 
 def compare_reports(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
     """Compare findings, topology metrics, and engine variables."""
+    before = project_saved_findings(before)
+    after = project_saved_findings(after)
     findings = compute_diff(before.get("recommendations") or [], after.get("recommendations") or [])
     before_overview = before.get("cluster_overview") or {}
     after_overview = after.get("cluster_overview") or {}
@@ -944,6 +947,7 @@ def _sorted_findings(payload: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def build_markdown_export(payload: dict[str, Any]) -> str:
+    payload = project_saved_findings(payload)
     overview = payload.get("cluster_overview") or {}
     findings = _sorted_findings(payload)
     lines = [
@@ -966,6 +970,9 @@ def build_markdown_export(payload: dict[str, Any]) -> str:
             f"**Evidence:** {finding.get('evidence') or 'Not supplied'}",
             "",
         ])
+        if finding.get("historical_advice"):
+            lines.append("Historical advice: corrected on read. The stored score was not recomputed.")
+            lines.append("")
     lines.extend(["## Recommended actions"])
     actions = [str(row.get("remediation") or "").strip() for row in findings if row.get("remediation")]
     if actions:
@@ -978,10 +985,14 @@ def build_markdown_export(payload: dict[str, Any]) -> str:
 
 def build_portable_html(payload: dict[str, Any]) -> str:
     """Build a standalone, dependency-free, escaped customer report."""
+    payload = project_saved_findings(payload)
     esc = lambda value: html.escape(str(value if value is not None else ""), quote=True)
     overview = payload.get("cluster_overview") or {}
     rows = []
     for finding in _sorted_findings(payload)[:100]:
+        historical = ""
+        if finding.get("historical_advice"):
+            historical = "<div class='action'><b>Historical advice:</b> corrected on read. The stored score was not recomputed.</div>"
         rows.append(
             "<article class='finding'>"
             f"<div class='finding-head'><span class='severity {esc(str(finding.get('severity') or 'info').lower())}'>{esc(str(finding.get('severity') or 'info').upper())}</span>"
@@ -989,6 +1000,7 @@ def build_portable_html(payload: dict[str, Any]) -> str:
             f"<p>{esc(finding.get('description') or '')}</p>"
             f"<div class='evidence'><b>Evidence:</b> {esc(finding.get('evidence') or 'Not supplied')}</div>"
             f"<div class='action'><b>Action:</b> {esc(finding.get('remediation') or 'Review with SingleStore Support.')}</div>"
+            f"{historical}"
             "</article>"
         )
     if not rows:

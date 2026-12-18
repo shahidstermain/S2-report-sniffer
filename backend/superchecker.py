@@ -3670,21 +3670,6 @@ class _CheckerState:
                     severity="critical",
                 )
 
-            aret = self._var_first(vars_map, "auditlog_retention_period")
-            if aret:
-                try:
-                    days = float(aret)
-                except (TypeError, ValueError):
-                    days = -1
-                if days == 0:
-                    _warn(
-                        "sdbHCAuditlogRetentionPeriod",
-                        "Audit log retention period is zero",
-                        "auditlog_retention_period=0 retains no audit history.",
-                        f"auditlog_retention_period={aret}",
-                        "Set auditlog_retention_period to meet organizational retention policy.",
-                    )
-
             auditdir = self._var_first(vars_map, "auditlogsdir")
             datadir = self._var_first(vars_map, "datadir")
             if auditdir and datadir:
@@ -3819,17 +3804,6 @@ class _CheckerState:
                         "Raise password_min_length and related password_* policy variables.",
                         severity="critical",
                     )
-
-            repl_tls = self._var_first(vars_map, "node_replication_ssl_only")
-            if repl_tls and not self._is_on(repl_tls):
-                _warn(
-                    "sdbHCReplicationTlsOnly",
-                    "Replication TLS-only not enabled",
-                    "Intra-cluster replication should require SSL/TLS (node_replication_ssl_only=ON).",
-                    f"node_replication_ssl_only={repl_tls}",
-                    "SET GLOBAL node_replication_ssl_only=ON;",
-                    severity="critical",
-                )
 
             # Resource limits — reuse process limit signals
             limits = (node.get("config") or {}).get("process_limits") or {}
