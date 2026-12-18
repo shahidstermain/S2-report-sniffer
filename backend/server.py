@@ -529,6 +529,7 @@ from parsers import (
     extract_cpu_health,
     resolve_database_disk_usage,
     resolve_memory_utilization,
+    resolve_alloc_memory,
     extract_table_storage_inventory,
     _as_row_list,
 )
@@ -1603,6 +1604,7 @@ async def _parse_report_background(
             "partitions": parsed.get("partitions", {}),
             "pressure_events_per_hour": parsed.get("pressure_events_per_hour", {}),
             "memory_utilization": parsed.get("memory_utilization", {}),
+            "alloc_memory": parsed.get("alloc_memory") or {},
             "disk_intelligence": parsed.get("disk_intelligence", {}),
             "disk_reclamation": parsed.get("disk_reclamation", {}),
             "cluster_overhead": parsed.get("cluster_overhead", {}),
@@ -2231,7 +2233,7 @@ async def get_report_queries(report_id: str):
         "queries": payload.get("queries", []),
         "workload_management": payload.get("workload_management", []),
         "resource_pools": payload.get("resource_pools", []),
-        "alloc_memory": payload.get("alloc_memory", {}),
+        "alloc_memory": resolve_alloc_memory(payload),
         "cluster_overview": {
             "blocked_queries": overview.get("blocked_queries", []),
             "processlist": overview.get("processlist", []),

@@ -2473,10 +2473,21 @@ def build_alloc_memory_overview(nodes: list) -> dict:
         for metric, value in sorted(totals.items(), key=lambda item: item[1], reverse=True)
     ]
 
+    if not per_node:
+        return {}
     return {
         "per_node": per_node,
         "totals": total_metrics[:12],
     }
+
+
+def resolve_alloc_memory(payload: dict) -> dict:
+    """Saved allocator overview, or one derived from saved node metrics for older reports."""
+    saved = payload.get("alloc_memory")
+    if isinstance(saved, dict) and saved:
+        return saved
+    nodes = [n for n in payload.get("nodes") or [] if isinstance(n, dict)]
+    return build_alloc_memory_overview(nodes)
 
 
 SELF_MANAGED_DEPLOYMENT = "Linux (sdb-deploy)"

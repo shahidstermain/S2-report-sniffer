@@ -1691,5 +1691,70 @@ class TestArchiveDeploymentInference(unittest.TestCase):
         self.assertIn("maxMemorySettings", emitted)
 
 
+ALLOC_SYSINFO = {"MV_SYSINFO_MEM": {"rows": [
+    {"STATUS_NAME": "Alloc_query_execution", "Value": 3 * 1024 * 1024},
+    {"STATUS_NAME": "Alloc_table_memory", "Value": 1024 * 1024},
+]}}
+
+
+class TestAllocMemoryQueries(unittest.TestCase):
+    """Allocator metrics computed by the parser must reach /queries."""
+
+    def setUp(self):
+        self.client = TestClient(app, raise_server_exceptions=False)
+
+    def test_fresh_analysis_persists_alloc_memory_for_queries(self):
+        from server import store
+
+        report_id = str(uuid.uuid4())
+        with tempfile.TemporaryDirectory() as temp_dir:
+            report = Path(temp_dir) / "report"
+            node = report / "host1-MA"
+            node.mkdir(parents=True)
+            (node / "informationSchemaMvSysinfo.json").write_text(json.dumps(ALLOC_SYSINFO))
+
+            async def analyze():
+                await store.create_report_stub(report_id, "alloc", 1, "directory")
+                await _parse_report_background(report_id, str(report), 1, anonymize=False, report_name="alloc")
+                return await store.read_report_payload(report_id)
+
+            try:
+                payload = asyncio.run(analyze())
+                body = self.client.get(f"/api/reports/{report_id}/queries").json()
+            finally:
+                asyncio.run(store.delete_report(report_id))
+        self.assertEqual(["host1"], [row["hostname"] for row in payload["alloc_memory"]["per_node"]])
+        self.assertEqual(payload["alloc_memory"], body["alloc_memory"])
+        self.assertEqual(4 * 1024 * 1024, body["alloc_memory"]["per_node"][0]["total_bytes"])
+
+    def _queries_for_saved(self, payload: dict) -> dict:
+        from server import store
+
+        report_id = str(uuid.uuid4())
+        asyncio.run(store.create_report_stub(report_id, "legacy-alloc", 1, "zip"))
+        asyncio.run(store.write_report_payload(report_id, payload))
+        try:
+            response = self.client.get(f"/api/reports/{report_id}/queries")
+            stored = Path(store._report_payload_path(report_id)).read_bytes()
+        finally:
+            asyncio.run(store.delete_report(report_id))
+        self.assertEqual(200, response.status_code, response.text)
+        return {"body": response.json(), "stored": stored}
+
+    def test_legacy_report_derives_alloc_memory_from_saved_nodes(self):
+        payload = {"status": "ready", "nodes": [{"hostname": "leaf-1", "role": "LEAF", "metrics": {
+            "alloc_memory": [{"metric": "Alloc_query_execution", "value": 2048, "raw_value": "2048"}],
+        }}]}
+        result = self._queries_for_saved(payload)
+        alloc = result["body"]["alloc_memory"]
+        self.assertEqual(["leaf-1"], [row["hostname"] for row in alloc["per_node"]])
+        self.assertEqual(2048, alloc["per_node"][0]["total_bytes"])
+        self.assertNotIn(b"alloc_memory\": {\"per_node", result["stored"])
+
+    def test_report_without_allocator_samples_returns_empty_alloc_memory(self):
+        payload = {"status": "ready", "nodes": [{"hostname": "leaf-1", "metrics": {}}]}
+        self.assertEqual({}, self._queries_for_saved(payload)["body"]["alloc_memory"])
+
+
 if __name__ == "__main__":
     unittest.main()
