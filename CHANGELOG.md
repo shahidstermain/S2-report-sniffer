@@ -2,6 +2,14 @@
 
 All notable user-facing changes are documented here. Release packages, checksums, and generated notes are available on the [GitHub Releases page](https://github.com/shahidstermain/S2-report-sniffer/releases).
 
+## Unreleased
+
+### Apple Silicon native build, faster start and analysis
+- The macOS backend is built as a native arm64 PyInstaller onedir bundle. The build refuses Rosetta shells, cross-architecture requests and mismatched Python interpreters, and every Mach-O file in the app is checked as arm64-only and signed.
+- Backend start is about 4x faster and the window is interactive in about half the time, because the backend no longer unpacks itself on each launch.
+- Anonymized analysis of large Cluster Reports is about 35% faster with identical output.
+- Saved-report payload caching is bounded by entry count and estimated bytes (`S2RS_PAYLOAD_CACHE_ENTRIES`, `S2RS_PAYLOAD_CACHE_MB`) and is released when a report is deleted. `GET /api/metrics/memory` reports counters only.
+
 ## [1.2.17](docs/releases/v1.2.17.md) — 2026-11-13
 
 ### Signal Lens icon and SingleStore brand colors
