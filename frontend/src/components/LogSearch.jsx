@@ -52,6 +52,7 @@ export default function LogSearch({ reportId, initialKeyword = "", initialNode =
   const [searched, setSearched] = useState(false);
   const inputRef = useRef(null);
   const copyResetRef = useRef(null);
+  useEffect(() => () => clearTimeout(copyResetRef.current), []);
 
   // Drop prior report matches as soon as reportId changes so Log Search never
   // paints report A's hits under report B's URL.

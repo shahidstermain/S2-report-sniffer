@@ -582,6 +582,7 @@ from monitoring import (
     record_parsing_duration,
     record_validation_failure,
     record_security_event,
+    process_memory_stats,
     record_upload_attempt,
     record_upload_complete,
     log_anomaly,
@@ -2746,6 +2747,15 @@ async def get_alerts_endpoint():
 @api_router.get("/metrics/performance")
 async def get_performance_metrics():
     return perf.get_stats()
+
+
+@api_router.get("/metrics/memory")
+async def get_memory_metrics():
+    """Process and cache memory counters. Numbers only; nothing is persisted."""
+    return {
+        "process": process_memory_stats(),
+        "payload_cache": store.memory_stats() if isinstance(store, LocalReportStore) else {},
+    }
 
 
 @api_router.get("/settings/telemetry")

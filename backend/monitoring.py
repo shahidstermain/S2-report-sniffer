@@ -2,7 +2,10 @@
 Real-time monitoring, alerting, and audit logging for the SingleStore Report Sniffer.
 Provides structured logging, anomaly detection, and health monitoring.
 """
+import ctypes
 import logging
+import os
+import sys
 import time
 from typing import Any
 from datetime import datetime, timezone
@@ -10,6 +13,11 @@ from enum import Enum
 from dataclasses import dataclass, field, asdict
 from collections import defaultdict, deque
 import threading
+
+try:
+    import resource
+except ImportError:  # Windows has no resource module
+    resource = None
 
 
 logger = logging.getLogger(__name__)
@@ -524,3 +532,36 @@ def log_anomaly(detection_type: str, severity: AlertSeverity, context: dict[str,
         context=context,
         deduplication_key=f"anomaly:{detection_type}",
     )
+
+def process_memory_stats() -> dict[str, int | None]:
+    """Resident and peak memory for this process, in bytes (None when unavailable).
+
+    Contains only numbers: no paths, report identifiers or environment values.
+    """
+    peak_bytes: int | None = None
+    if resource is not None:
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_bytes = int(peak) if sys.platform == "darwin" else int(peak) * 1024
+    current: int | None = None
+    try:
+        if sys.platform == "darwin":
+            libproc = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+
+            class _TaskInfo(ctypes.Structure):
+                _fields_ = [("virtual", ctypes.c_uint64), ("resident", ctypes.c_uint64)] + [
+                    (f"u64_{i}", ctypes.c_uint64) for i in range(4)
+                ] + [(f"i32_{i}", ctypes.c_int32) for i in range(12)]
+
+            info = _TaskInfo()
+            proc_pidinfo_task_info = 4  # PROC_PIDTASKINFO
+            written = libproc.proc_pidinfo(
+                os.getpid(), proc_pidinfo_task_info, 0, ctypes.byref(info), ctypes.sizeof(info)
+            )
+            if written == ctypes.sizeof(info):
+                current = int(info.resident)
+        else:
+            with open("/proc/self/statm", encoding="ascii") as handle:
+                current = int(handle.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, AttributeError):
+        current = None
+    return {"rss_bytes": current, "peak_rss_bytes": peak_bytes}

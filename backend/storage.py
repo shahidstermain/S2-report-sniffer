@@ -12,6 +12,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from bounded_cache import BoundedLRUCache
+
 logger = logging.getLogger(__name__)
 
 _SQLITE_CONNECT_TIMEOUT_S = 30.0
@@ -170,6 +172,24 @@ class ReportStore:
         raise NotImplementedError()
 
 
+_PAYLOAD_MEMORY_FACTOR = 4  # parsed JSON is ~4x its UTF-8 size in CPython objects
+
+
+def _payload_cache_entries() -> int:
+    try:
+        return max(1, int(os.environ.get("S2RS_PAYLOAD_CACHE_ENTRIES", "10")))
+    except ValueError:
+        return 10
+
+
+def _payload_cache_bytes() -> int:
+    try:
+        megabytes = float(os.environ.get("S2RS_PAYLOAD_CACHE_MB", "256"))
+    except ValueError:
+        megabytes = 256.0
+    return max(1, int(megabytes * 1024 * 1024))
+
+
 @dataclass
 class _CachedPayload:
     mtime: float
@@ -204,7 +224,10 @@ class LocalReportStore(ReportStore):
         self.db_path = self.base_dir / "reports.sqlite"
         self.reports_dir = self.base_dir / "reports"
         self.reports_dir.mkdir(parents=True, exist_ok=True)
-        self._payload_cache: dict[str, _CachedPayload] = {}
+        self._payload_cache: BoundedLRUCache[_CachedPayload] = BoundedLRUCache(
+            max_entries=_payload_cache_entries(),
+            max_bytes=_payload_cache_bytes(),
+        )
         self._init_db()
         self._purge_removed_demo_reports()
 
@@ -739,10 +762,22 @@ class LocalReportStore(ReportStore):
             except Exception:
                 self._payload_cache.pop(report_id, None)
 
-    def _cache_payload(self, report_id: str, mtime: float, payload: dict) -> None:
-        if report_id not in self._payload_cache and len(self._payload_cache) >= 10:
-            self._payload_cache.pop(next(iter(self._payload_cache)))
-        self._payload_cache[report_id] = _CachedPayload(mtime, payload)
+    def _cache_payload(self, report_id: str, mtime: float, payload: dict, file_size: int | None = None) -> None:
+        if file_size is None:
+            try:
+                file_size = self._report_payload_path(report_id).stat().st_size
+            except OSError:
+                file_size = 0
+        # A parsed JSON document occupies several times its on-disk size.
+        self._payload_cache.put(
+            report_id,
+            _CachedPayload(mtime, payload),
+            file_size * _PAYLOAD_MEMORY_FACTOR,
+        )
+
+    def memory_stats(self) -> dict[str, int]:
+        """Payload-cache counters for diagnostics (no paths or report identifiers)."""
+        return self._payload_cache.stats()
 
     def get_overview_diagnostics(self, report_id: str, payload: dict, source: str) -> dict | None:
         """Reuse an in-memory hydration only for the same saved payload and source."""
@@ -782,7 +817,7 @@ class LocalReportStore(ReportStore):
 
         data = await asyncio.to_thread(_read)
         if data is not None:
-            self._cache_payload(report_id, stat.st_mtime, data)
+            self._cache_payload(report_id, stat.st_mtime, data, file_size)
         return data
 
     async def set_extracted_path(self, report_id: str, path: str) -> None:
