@@ -177,6 +177,7 @@ def test_max_memory_allows_ram_minus_10gb_on_large_hosts():
     total_mb = 128 * 1024
     max_mem_mb = total_mb - 10 * 1024
     report = {
+        "deployment_method": "Linux (sdb-deploy)",
         "nodes": [
             {
                 "hostname": "leaf-large",
@@ -187,6 +188,23 @@ def test_max_memory_allows_ram_minus_10gb_on_large_hosts():
     }
     findings = run_superchecker(report)
     assert not any(f["checker_id"] == "maxMemorySettings" for f in findings)
+
+
+def test_max_memory_flags_just_over_ram_minus_10gb_on_large_hosts():
+    total_mb = 128 * 1024
+    max_mem_mb = total_mb - 10 * 1024 + 1
+    report = {
+        "deployment_method": "Linux (sdb-deploy)",
+        "nodes": [
+            {
+                "hostname": "leaf-large",
+                "metrics": {"memory": {"total_mb": total_mb}},
+                "show_variables": {"maximum_memory": str(int(max_mem_mb))},
+            }
+        ]
+    }
+    findings = run_superchecker(report)
+    assert any(f["checker_id"] == "maxMemorySettings" for f in findings)
 
 
 def test_max_memory_flags_above_documented_ceiling():

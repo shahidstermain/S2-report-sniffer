@@ -1514,7 +1514,9 @@ def parse_report_directory(report_root: str, report_name: str, progress_cb=None,
         result["cluster_overhead"] = {}
 
     # Host-RAM memory checks depend on the deployment, so infer it before scoring.
-    deployment = infer_deployment_method(result["nodes"], result.get("cluster_overview", {}), report_root)
+    deployment = infer_deployment_method(
+        result["nodes"], result.get("cluster_overview", {}), report_root, index=result.get("index", {})
+    )
     result["deployment_method"] = deployment.get("method")
     result["deployment_confidence"] = deployment.get("confidence")
     result["deployment_signals"] = deployment.get("signals")
@@ -2391,30 +2393,41 @@ SELF_MANAGED_DEPLOYMENT = "Linux (sdb-deploy)"
 UNKNOWN_DEPLOYMENT = "Unknown"
 
 
-def _sdb_report_command(report_root: str | None) -> str:
-    """The sdb-report subcommand that built the report, from index.json ``generatedBy``."""
-    if not report_root:
-        return ""
-    index = parse_json_file(report_root, "index.json")
+_SDB_REPORT_COLLECT_COMMANDS = frozenset({"collect", "collect-kube", "collect-local"})
+
+
+def _sdb_report_command(index) -> str:
+    """The sdb-report collect subcommand in index.json ``generatedBy``.
+
+    Global flags such as ``--yes`` can precede it, so the first collect
+    subcommand word wins, not the first word.
+    """
     generated_by = index.get("generatedBy") if isinstance(index, dict) else None
-    parts = str(generated_by or "").split()
-    return parts[0].lower() if parts else ""
+    for word in str(generated_by or "").lower().split():
+        if word in _SDB_REPORT_COLLECT_COMMANDS:
+            return word
+    return ""
 
 
 def infer_deployment_method(
     nodes: list,
     cluster_overview: dict,
     report_root: str | None = None,
+    *,
+    index=None,
 ) -> dict:
     """Deployment from report evidence; ``Unknown`` with no confidence when there is none.
 
     ``sdb-report collect`` (Toolbox over SSH) is the only self-managed evidence.
     ``collect-local`` runs on every host, including Kubernetes pods, so it is not.
+    Pass an already-loaded ``index`` to avoid reading index.json again.
     """
     signals = []
     method = None
     confidence = None
-    command = _sdb_report_command(report_root)
+    if index is None and report_root:
+        index = parse_json_file(report_root, "index.json")
+    command = _sdb_report_command(index)
 
     if report_root and os.path.isdir(os.path.join(report_root, "kube-metadata")):
         method = "Kubernetes Operator"
@@ -2433,6 +2446,13 @@ def infer_deployment_method(
             signals.append("hostname:helios")
             break
 
+    # Toolbox over SSH manages memsqld on the host, so a host that also runs a
+    # container daemon is still self-managed.
+    if method is None and command == "collect":
+        method = SELF_MANAGED_DEPLOYMENT
+        confidence = "medium"
+        signals.append("sdb-report:collect")
+
     if method is None:
         for node in nodes or []:
             procs = (node.get("ps") or (node.get("metrics", {}) or {}).get("ps") or [])
@@ -2450,11 +2470,6 @@ def infer_deployment_method(
                     break
             if method is not None:
                 break
-
-    if method is None and command == "collect":
-        method = SELF_MANAGED_DEPLOYMENT
-        confidence = "medium"
-        signals.append("sdb-report:collect")
 
     uniq_signals = []
     seen = set()

@@ -11,10 +11,12 @@ import zipfile
 from datetime import datetime, timezone
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
 
+import parsers as parsers_module
 from parsers import (
     generate_recommendations,
     build_cluster_overview,
@@ -995,10 +997,68 @@ class TestDeploymentInference(unittest.TestCase):
         res = self._with_index("collect-local --output-dir /tmp/x")
         self.assertEqual("Unknown", res["method"])
 
-    def test_container_processes_outrank_sdb_report_collect(self):
+    def test_sdb_report_collect_outranks_container_daemons(self):
+        for daemon in ("/usr/bin/dockerd -H fd://", "/usr/bin/containerd", "/usr/bin/kubelet"):
+            with self.subTest(daemon=daemon):
+                nodes = [{"hostname": "node-1", "metrics": {"ps": [{"cmd": daemon}]}, "config": {}}]
+                res = self._with_index("collect --host node-1", nodes=nodes)
+                self.assertEqual("Linux (sdb-deploy)", res["method"])
+                self.assertEqual(["sdb-report:collect"], res["signals"])
+
+    def test_docker_without_collect_evidence_stays_docker(self):
         nodes = [{"hostname": "node-1", "metrics": {"ps": [{"cmd": "/usr/bin/dockerd"}]}, "config": {}}]
-        res = self._with_index("collect --host node-1", nodes=nodes)
-        self.assertEqual("Docker Dev Image", res["method"])
+        for generated_by in ("collect-local --output-dir /tmp/x", ""):
+            with self.subTest(generated_by=generated_by):
+                res = self._with_index(generated_by, nodes=nodes)
+                self.assertEqual("Docker Dev Image", res["method"])
+                self.assertEqual(["process:docker"], res["signals"])
+
+    def test_kubernetes_and_helios_evidence_outrank_collect(self):
+        nodes = [{"hostname": "node-1", "metrics": {}, "config": {}}]
+        res = self._with_index("collect --host node-1", nodes=nodes, kube_metadata=True)
+        self.assertEqual("Kubernetes Operator", res["method"])
+        self.assertNotIn("sdb-report:collect", res["signals"])
+        helios = [{"hostname": "helios-leaf-1", "metrics": {}, "config": {}}]
+        res = self._with_index("collect --host helios-leaf-1", nodes=helios)
+        self.assertEqual("Helios Cloud Portal", res["method"])
+        self.assertNotIn("sdb-report:collect", res["signals"])
+
+    def test_subcommand_is_found_after_global_flags(self):
+        cases = {
+            "--yes collect --host 10.0.0.1": ("Linux (sdb-deploy)", "sdb-report:collect"),
+            "-v --yes collect-kube --namespace memsql": ("Kubernetes Operator", "sdb-report:collect-kube"),
+            "/usr/bin/sdb-report --yes collect --host 10.0.0.1": ("Linux (sdb-deploy)", "sdb-report:collect"),
+        }
+        for generated_by, (method, signal) in cases.items():
+            with self.subTest(generated_by=generated_by):
+                res = self._with_index(generated_by)
+                self.assertEqual(method, res["method"])
+                self.assertIn(signal, res["signals"])
+        for generated_by in ("--yes collect-local --output-dir /tmp/x",
+                             "collect-local --host collect", "--yes"):
+            with self.subTest(generated_by=generated_by):
+                self.assertEqual("Unknown", self._with_index(generated_by)["method"])
+
+    def test_preloaded_index_is_used_without_reading_index_json(self):
+        nodes = [{"hostname": "node-1", "metrics": {}, "config": {}}]
+        with patch("parsers.parse_json_file") as read:
+            res = infer_deployment_method(
+                nodes, {}, report_root="/nonexistent", index={"generatedBy": "collect --host node-1"}
+            )
+        read.assert_not_called()
+        self.assertEqual("Linux (sdb-deploy)", res["method"])
+
+    def test_parse_report_directory_reads_index_json_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "index.json"), "w") as fh:
+                json.dump({"generatedBy": "collect --host leaf-1", "hosts": {}}, fh)
+            os.makedirs(os.path.join(tmp, "leaf-1-LEAF"))
+            real = parsers_module.parse_json_file
+            with patch("parsers.parse_json_file", side_effect=real) as read:
+                parsed = parse_report_directory(tmp, "once")
+        index_reads = [c for c in read.call_args_list if c.args[1:2] == ("index.json",)]
+        self.assertEqual([], index_reads)
+        self.assertEqual("Linux (sdb-deploy)", parsed["deployment_method"])
 
     def test_helios_hostname_with_kube_metadata_keeps_both_signals(self):
         nodes = [{"hostname": "helios-prod-01", "metrics": {}, "config": {}}]
