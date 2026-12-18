@@ -664,9 +664,9 @@ class _CheckerState:
 
             # Toolbox swapEnabled: total swap >= 10% of physical RAM. Missing
             # `free` output is unknown, not "no swap".
-            swap_total = str(mem.get("swap_total_mb", "")).strip() if swap_assessed else ""
+            swap_total = _optional_float(mem.get("swap_total_mb")) if swap_assessed else None
             ram_total = _to_float(mem.get("total_mb"))
-            if swap_total.isdigit() and int(swap_total) == 0:
+            if swap_total == 0:
                 self._add(
                     checker_id="swapEnabled",
                     severity="warning",
@@ -679,7 +679,7 @@ class _CheckerState:
                     nodes=[host],
                     tags={"os-config", "memory"}
                 )
-            elif swap_total.isdigit() and ram_total > 0 and int(swap_total) < ram_total * 0.10:
+            elif swap_total is not None and ram_total > 0 and swap_total < ram_total * 0.10:
                 self._add(
                     checker_id="swapEnabled",
                     severity="warning",
@@ -687,7 +687,7 @@ class _CheckerState:
                     title=f"Swap below 10% of physical RAM on {host}",
                     description="Swap is an emergency backing store for RAM; SingleStore recommends at least 10% of physical RAM.",
                     evidence=(
-                        f"swap_total_mb={swap_total} ram_mb={ram_total:.0f} "
+                        f"swap_total_mb={swap_total:.0f} ram_mb={ram_total:.0f} "
                         f"recommended_min_mb={math.ceil(ram_total * 0.10)}"
                     ),
                     remediation="Configure at least 10% of physical RAM as swap space.",
@@ -1473,7 +1473,10 @@ class _CheckerState:
                     tags={"memory", "performance"},
                 )
             commit_pct = _to_float((node.get("metrics", {}).get("memory_committed") or {}).get("commit_pct"))
-            overcommit = (node.get("os_checks", {}).get("sysctl", {}).get("vm.overcommit_memory") or {}).get("value")
+            overcommit_entry = node.get("os_checks", {}).get("sysctl", {}).get("vm.overcommit_memory") or {}
+            overcommit = overcommit_entry.get("value")
+            if overcommit is None:
+                overcommit = overcommit_entry.get("numeric")
             # Toolbox memoryCommitted: <30% recommended, 70-90% caution, >90% not recommended.
             if commit_pct >= 70:
                 sev = "critical" if commit_pct > 90 else "warning"
@@ -4033,6 +4036,18 @@ def _to_float(value) -> float:
     except ValueError:
         m = re.search(r"[-+]?\d*\.?\d+", txt)
         return float(m.group(0)) if m else 0.0
+
+
+def _optional_float(value) -> float | None:
+    """Parsed number, or None when the value is missing, blank, boolean or not numeric."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value).strip())
+    except ValueError:
+        return None
 
 
 def _parse_size_to_bytes(raw) -> int:

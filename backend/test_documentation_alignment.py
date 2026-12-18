@@ -484,6 +484,18 @@ class HostCheckAlignmentTests(unittest.TestCase):
         self.assertIn("Kubernetes does not support swap", criterion)
         self.assertIn("not assessed", criterion)
 
+    def test_swap_totals_may_be_floats(self):
+        zero = self._swap_enabled_findings({"total_mb": 65536, "swap_total_mb": 0.0})
+        self.assertEqual(["Swap is disabled"], [f["title"] for f in zero])
+        partial = self._swap_enabled_findings({"total_mb": 65536, "swap_total_mb": "2048.0"})
+        self.assertEqual(1, len(partial))
+        self.assertIn("swap_total_mb=2048 ", partial[0]["evidence"])
+        self.assertEqual([], self._swap_enabled_findings({"total_mb": 65536, "swap_total_mb": "n/a"}))
+
+    def test_committed_memory_falls_back_to_the_numeric_overcommit_mode(self):
+        findings = self._committed_findings(80.0, {"vm.overcommit_memory": {"numeric": 2}})
+        self.assertIn("vm.overcommit_memory=2", findings[0]["evidence"])
+
     def test_partial_swap_is_unassessed_without_host_ram(self):
         self.assertEqual([], self._swap_enabled_findings({"swap_total_mb": 2048}))
 
