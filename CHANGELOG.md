@@ -2,9 +2,10 @@
 
 All notable user-facing changes are documented here. Release packages, checksums, and generated notes are available on the [GitHub Releases page](https://github.com/shahidstermain/S2-report-sniffer/releases).
 
-## Unreleased
+## [1.2.19](docs/releases/v1.2.19.md) — 2026-12-19
 
-### Apple Silicon native build, faster start and analysis
+### Coverage-aware scoring, evidence-based Issues, and Apple Silicon performance
+- Cluster Report scoring and Issues analysis use collector coverage so unevidenced reports stay unscored and historical advice is labeled when versions are listed.
 - The macOS backend is built as a native arm64 PyInstaller onedir bundle. The build refuses Rosetta shells, cross-architecture requests and mismatched Python interpreters, and every Mach-O file in the app is checked as arm64-only and signed.
 - Backend start is about 4x faster and the window is interactive in about half the time, because the backend no longer unpacks itself on each launch.
 - Anonymized analysis of large Cluster Reports is about 35% faster with identical output.
