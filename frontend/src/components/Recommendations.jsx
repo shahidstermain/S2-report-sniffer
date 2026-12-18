@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { Loader2, ChevronLeft, ExternalLink, Search, Copy, Download, MessageSquare, Zap, Globe, Shield, Wrench, AlertTriangle, Clock, ListTodo, Sparkles, ScrollText, MapPin, Tag } from "lucide-react";
 import { toast } from "sonner";
 import { getReportRecommendations, getReportTriage, listQueryTraces, getGleanPacket, getAiExportJson } from "@/lib/api";
@@ -187,6 +187,8 @@ export default function Recommendations({ reportId, onNavigateTab }) {
   const [selectedFinding, setSelectedFinding] = useState(null);
   const [traceSelector, setTraceSelector] = useState(null);
   const [slackCopiedId, setSlackCopiedId] = useState(null);
+  const slackCopyTimerRef = useRef(null);
+  useEffect(() => () => clearTimeout(slackCopyTimerRef.current), []);
   const [gleanBusy, setGleanBusy] = useState(false);
   const [jsonExporting, setJsonExporting] = useState(false);
 
@@ -446,7 +448,8 @@ export default function Recommendations({ reportId, onNavigateTab }) {
     try {
       await copyTextToClipboard(lines.join("\n"));
       setSlackCopiedId(rec.id);
-      setTimeout(() => setSlackCopiedId(null), 2000);
+      clearTimeout(slackCopyTimerRef.current);
+      slackCopyTimerRef.current = setTimeout(() => setSlackCopiedId(null), 2000);
     } catch {
       toast.error("Copy failed — use Edit → Copy or check clipboard permissions");
     }

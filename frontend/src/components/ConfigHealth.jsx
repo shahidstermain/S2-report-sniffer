@@ -356,7 +356,7 @@ function BackupByDbTable({ rows }) {
               <td className="font-medium break-all" style={{ fontFamily: "IBM Plex Sans, sans-serif" }}>{db}</td>
               <td className="text-right">{info.total}</td>
               <td className="text-right status-success">{info.success}</td>
-              <td className="text-[11px]">{info.latest?.text || "—"}</td>
+              <td className="text-[11px]">{info.latest?.text || "Unknown"}</td>
             </tr>
           ))}
         </tbody>

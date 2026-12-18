@@ -16,6 +16,7 @@ import SysinfoNetworkPanel from "./SysinfoNetworkPanel";
 import DataPagination from "./DataPagination";
 import ExpandableText from "./ExpandableText";
 import { usePagination } from "@/hooks/usePagination";
+import { clearNodeHealthCache } from "@/lib/nodeHealthCache";
 
 const CHART_COLORS = ["#00d992", "#820DDF", "#f59e0b", "#ef4444", "#3b82f6"];
 const SKEW_CHART_PAGE_SIZE = 15;
@@ -231,6 +232,7 @@ export default function DiagnosticsDashboard({ overview, reportId, onDiagnostics
                     setRehydrating(true);
                     try {
                       await rehydrateDiagnostics(reportId, rehydratePath.trim());
+                      clearNodeHealthCache(reportId);
                       toast.success("Diagnostics re-analyzed from the Cluster Report path.");
                       setRehydratePath("");
                       onDiagnosticsUpdated?.();

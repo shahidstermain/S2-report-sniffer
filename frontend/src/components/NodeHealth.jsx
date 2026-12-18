@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { AlertTriangle } from "lucide-react";
 import { getReportNodes } from "@/lib/api";
+import { nodeHealthCache } from "@/lib/nodeHealthCache";
 import { asRowList } from "@/lib/utils";
 import { formatMegabytes, formatNumber } from "@/lib/utils-sdb";
 import { usePagination } from "@/hooks/usePagination";
@@ -24,11 +25,9 @@ export function matchNodeDetail(node, nodesDetail) {
   });
 }
 
-// In-memory cache by reportId to eliminate tab switching delays and prevent re-fetching
-const nodeDataCache = new Map();
-
+// Bounded in-memory cache by reportId (see lib/nodeHealthCache) avoids re-fetching on tab switches.
 export default function NodeHealth({ reportId, cpuHealth }) {
-  const cached = reportId ? nodeDataCache.get(reportId) : null;
+  const cached = reportId ? nodeHealthCache.get(reportId) : null;
   const [data, setData] = useState(cached || null);
   const [loading, setLoading] = useState(!cached);
   const [loadError, setLoadError] = useState(false);
@@ -36,7 +35,7 @@ export default function NodeHealth({ reportId, cpuHealth }) {
 
   useEffect(() => {
     let cancelled = false;
-    const existing = reportId ? nodeDataCache.get(reportId) : null;
+    const existing = reportId ? nodeHealthCache.get(reportId) : null;
     if (existing) {
       setData(existing);
       setLoading(false);
@@ -49,14 +48,14 @@ export default function NodeHealth({ reportId, cpuHealth }) {
     getReportNodes(reportId)
       .then((res) => {
         if (!cancelled) {
-          if (reportId) nodeDataCache.set(reportId, res.data);
+          if (reportId) nodeHealthCache.set(reportId, res.data);
           setData(res.data);
           setLoading(false);
         }
       })
       .catch(() => {
         if (!cancelled) {
-          if (!nodeDataCache.has(reportId)) {
+          if (!nodeHealthCache.has(reportId)) {
             setLoadError(true);
           }
           setLoading(false);

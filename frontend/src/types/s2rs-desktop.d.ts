@@ -6,6 +6,9 @@ type UpdaterInfo = { version?: string; releaseNotes?: string | Array<{ note?: st
 declare global {
   interface Window {
     s2rsDesktop?: {
+      gleanHandoff?(payload: unknown): Promise<unknown>;
+      clipboardWriteText?(text: string): Promise<unknown>;
+      clipboardReadText?(): Promise<string>;
       updater?: {
         checkForUpdates(): Promise<unknown>;
         downloadUpdate(): Promise<unknown>;

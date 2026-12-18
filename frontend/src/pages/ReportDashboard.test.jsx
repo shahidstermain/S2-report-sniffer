@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 
+import { toast } from "sonner";
+
 import ReportDashboard from "./ReportDashboard";
 import {
   exportReportHtml,
@@ -17,6 +19,10 @@ vi.mock("@/lib/api", () => ({
   getReportOverview: vi.fn(),
   getReportStatus: vi.fn(),
   listAllReports: vi.fn(),
+}));
+
+vi.mock("sonner", () => ({
+  toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
 }));
 
 vi.mock("@/components/ClusterOverview", () => ({ default: () => <div>Overview content</div> }));
@@ -202,5 +208,33 @@ describe("ReportDashboard", () => {
     const strip = await screen.findByTestId("report-summary-strip");
     expect(within(strip).getByTestId("summary-severity")).toHaveTextContent("unknown");
     expect(within(strip).getAllByText("—")).toHaveLength(3);
+  });
+
+  test("shows an error toast when a report export fails", async () => {
+    exportReportMarkdown.mockRejectedValueOnce({ response: { data: { message: "Export backend unavailable" } } });
+    renderDashboard("/report/report-1/overview");
+
+    await waitFor(() => expect(getReportOverview).toHaveBeenCalledWith("report-1"));
+    fireEvent.click(screen.getByRole("button", { name: "Markdown" }));
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Export backend unavailable"));
+  });
+
+  test("sidebar health badge stays neutral when health is unknown", async () => {
+    getReportOverview.mockResolvedValueOnce({
+      data: {
+        report_name: "Unscored Report",
+        health_score: null,
+        privacy: {},
+        cluster_overview: {},
+        recommendations: [],
+      },
+    });
+    renderDashboard("/report/report-1/overview");
+
+    const badge = await screen.findByTestId("health-badge");
+    expect(badge).toHaveTextContent("unknown");
+    expect(badge.className).not.toMatch(/badge-healthy/);
+    expect(badge.className).not.toMatch(/badge-critical|badge-warning/);
   });
 });

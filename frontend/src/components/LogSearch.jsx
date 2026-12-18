@@ -63,10 +63,16 @@ export default function LogSearch({ reportId, initialKeyword = "", initialNode =
   const copyResetRef = useRef(null);
   useEffect(() => () => clearTimeout(copyResetRef.current), []);
   const requestRef = useRef(0);
+  // Prefill values last applied, so a parent re-render with the same props does not re-seed.
+  const seededRef = useRef({ keyword: initialKeyword, node: initialNode });
+  // Set when a prefill should run a search on the next render (mount or new deep link).
+  const autoSearchRef = useRef(Boolean(initialKeyword.trim()));
 
   // Drop prior report matches as soon as reportId changes so Log Search never
-  // paints report A's hits under report B's URL.
+  // paints report A's hits under report B's URL. Any in-flight request for the
+  // previous report is ignored by the requestRef guard, so clear loading here.
   useEffect(() => {
+    setLoading(false);
     setResults([]);
     setTotal(0);
     setNodesSearched(0);
@@ -166,12 +172,21 @@ export default function LogSearch({ reportId, initialKeyword = "", initialNode =
   const windowExceeded = serverPaged && maxWindow != null && total > maxWindow;
   const legacyTruncated = !serverPaged && truncated && total > results.length;
 
+  // Re-seed the inputs when the investigation deep-link changes while mounted.
   useEffect(() => {
-    if (!initialKeyword.trim()) return;
+    if (initialKeyword === seededRef.current.keyword && initialNode === seededRef.current.node) return;
+    seededRef.current = { keyword: initialKeyword, node: initialNode };
+    setKeyword(initialKeyword);
+    setNodeFilter(initialNode);
+    autoSearchRef.current = Boolean(initialKeyword.trim());
+  }, [initialKeyword, initialNode]);
+
+  // Run the pre-filled search once the seeded keyword/node are in state.
+  useEffect(() => {
+    if (!autoSearchRef.current) return;
+    autoSearchRef.current = false;
     doSearch();
-  // Run once when opened from investigation deep-link with a pre-filled keyword.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [doSearch]);
 
   const toggleExpand = (idx) => {
     setExpandedMatches((prev) => {

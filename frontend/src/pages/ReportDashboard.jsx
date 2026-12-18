@@ -19,6 +19,7 @@ import CommandPalette from "@/components/shell/CommandPalette";
 import ReportSummaryStrip from "@/components/shell/ReportSummaryStrip";
 import StatePanel from "@/components/shell/StatePanel";
 import { DASHBOARD_SECTION_IDS, findSection, sectionForShortcut } from "@/components/shell/dashboardSections";
+import { toast } from "sonner";
 
 const ClusterOverview = lazy(() => import("@/components/ClusterOverview"));
 const NodeHealth = lazy(() => import("@/components/NodeHealth"));
@@ -207,6 +208,8 @@ export default function ReportDashboard() {
       anchor.download = `s2-report-${reportId}.${format === "markdown" ? "md" : "html"}`;
       anchor.click();
       URL.revokeObjectURL(url);
+    } catch (err) {
+      toast.error(err?.response?.data?.message || err?.message || "Export failed");
     } finally {
       setExporting(null);
     }

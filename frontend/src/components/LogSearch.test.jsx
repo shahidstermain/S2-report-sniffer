@@ -248,3 +248,50 @@ describe("LogSearch paging", () => {
     expect(line.textContent).toContain("tail-marker");
   });
 });
+
+describe("LogSearch request guard and deep-link prefill", () => {
+  beforeEach(() => {
+    vi.mocked(api.searchReportLogs).mockReset();
+  });
+
+  it("ignores a late response from the previous report and clears loading", async () => {
+    let resolveFirst;
+    vi.mocked(api.searchReportLogs).mockImplementationOnce(
+      () => new Promise((resolve) => { resolveFirst = resolve; }),
+    );
+    const user = userEvent.setup();
+    const { rerender } = render(<LogSearch reportId={REPORT_ID} />);
+
+    await user.type(screen.getByTestId("log-search-input"), "BottleGrpc");
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Searching..." })).toBeInTheDocument());
+
+    rerender(<LogSearch reportId="e0000000-0000-0000-0000-000000000002" />);
+    resolveFirst({
+      data: { matches: [SAMPLE_MATCH], total: 1, nodes_searched: 1, truncated: false, search_mode: "raw", offset: 0 },
+    });
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Search" })).toBeEnabled());
+    expect(screen.queryByTestId("log-search-result-0")).not.toBeInTheDocument();
+  });
+
+  it("re-seeds the keyword and searches when the deep-link prefill changes while mounted", async () => {
+    vi.mocked(api.searchReportLogs).mockResolvedValue({
+      data: { matches: [], total: 0, nodes_searched: 0, truncated: false, search_mode: "raw", offset: 0 },
+    });
+    const { rerender } = render(<LogSearch reportId={REPORT_ID} initialKeyword="first" />);
+
+    await waitFor(() => expect(api.searchReportLogs).toHaveBeenCalledWith(
+      REPORT_ID,
+      expect.objectContaining({ keyword: "first" }),
+    ));
+
+    rerender(<LogSearch reportId={REPORT_ID} initialKeyword="second" />);
+
+    await waitFor(() => expect(api.searchReportLogs).toHaveBeenLastCalledWith(
+      REPORT_ID,
+      expect.objectContaining({ keyword: "second" }),
+    ));
+    expect(screen.getByTestId("log-search-input")).toHaveValue("second");
+  });
+});

@@ -547,16 +547,3 @@ function MetricCard({ label, hint, value, sub, icon: Icon, testId, alert = false
     </div>
   );
 }
-
-function MiniBar({ label, pct, value }: { label: string; pct: number; value: string }) {
-  const color = pct > 90 ? "var(--ss-critical)" : pct > 75 ? "var(--ss-warning)" : "#00C853";
-  return (
-    <div className="flex items-center gap-2">
-      <span className="text-[9px] uppercase tracking-widest font-bold w-8" style={{ color: "var(--ss-mid-gray)" }}>{label}</span>
-      <div className="flex-1 progress-bar">
-        <div className="progress-fill" style={{ width: `${Math.min(pct, 100)}%`, background: color }} />
-      </div>
-      <span className="text-[10px] font-mono w-24 text-right" style={{ color: pct > 85 ? "var(--ss-critical)" : "#525252" }}>{value}</span>
-    </div>
-  );
-}

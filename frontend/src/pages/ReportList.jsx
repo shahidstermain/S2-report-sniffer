@@ -52,6 +52,7 @@ import { cn } from "@/lib/utils";
 import { publicAsset } from "@/lib/hostContext";
 import { isTypingTarget } from "@/hooks/useDashboardShortcuts";
 import SectionHeader from "@/components/shell/SectionHeader";
+import { clearNodeHealthCache } from "@/lib/nodeHealthCache";
 import StatePanel from "@/components/shell/StatePanel";
 
 const SS_LOGO_BLACK = publicAsset("singlestore-logo-white.svg");
@@ -409,6 +410,7 @@ export default function ReportList() {
     if (!pendingDeleteId) return;
     try {
       await deleteReport(pendingDeleteId);
+      clearNodeHealthCache(pendingDeleteId);
       toast.success("Deleted");
       fetchReports(true);
     } catch {
