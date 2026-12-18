@@ -37,7 +37,7 @@ Turn large `sdb-report` bundles into a focused investigation workspace—locally
 - **Safer defaults:** local path imports need `S2RS_IMPORT_ALLOWED_PATHS`, log-search regex is bounded, and the backend listens on `127.0.0.1` unless `BIND` is set.
 - **Anonymization is opt-in:** "Anonymise cluster report" is off by default for each upload and import.
 
-Caveats: packaged-app imports from a typed local path are refused until `S2RS_IMPORT_ALLOWED_PATHS` lists the folder. Reports imported before 1.2.18 keep 50 backup-history rows until imported again.
+Caveats: packaged-app folder imports work from Downloads, Desktop, and Documents. Other folders need `S2RS_IMPORT_ALLOWED_PATHS`. Reports imported before 1.2.18 keep 50 backup-history rows until imported again.
 
 See the [v1.2.20 release notes](docs/releases/v1.2.20.md) and [all releases](https://github.com/shahidstermain/S2-report-sniffer/releases) for checksums and previous versions.
 

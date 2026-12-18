@@ -20,12 +20,12 @@ What changed in 1.2.20:
 
 1. The 1.2.18 dashboard content is restored: tables page through every row, the report list loads every saved report, and submitting a duplicate Cluster Report replaces the earlier analysis when the new one is ready.
 2. "Anonymise cluster report" is off by default. Turn it on per upload or import.
-3. Local path imports are refused unless `S2RS_IMPORT_ALLOWED_PATHS` lists the folders that may be imported. Set `S2RS_ALLOW_UNRESTRICTED_IMPORT=1` only on a trusted, single-user machine to restore the previous default.
+3. Local folder imports are limited to the allowlist. The packaged app allows Downloads, Desktop, and Documents by default. Other folders need `S2RS_IMPORT_ALLOWED_PATHS`. Your home folder, `~/.ssh`, `~/.aws`, `~/Library`, and system folders are never included.
 4. Log-search regex keywords are limited to 200 characters. A regex search that runs too long returns an error instead of hanging.
 
 Caveats:
 
-- Packaged-app imports from a typed local path are refused until `S2RS_IMPORT_ALLOWED_PATHS` lists the folder.
+- Packaged-app imports from folders outside Downloads, Desktop, and Documents are refused until `S2RS_IMPORT_ALLOWED_PATHS` lists the folder.
 - Parser memory caps are unchanged. Large reports still sample tracelogs, and the UI says so.
 - Reports imported before 1.2.18 keep only 50 backup-history rows until they are imported again.
 

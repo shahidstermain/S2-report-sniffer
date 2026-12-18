@@ -223,3 +223,52 @@ test("writeLog keeps the newest 5000 lines without re-reading the file on every 
     fs.rmSync(tmpUserData, { recursive: true, force: true });
   }
 });
+
+test("packaged backend defaults S2RS_IMPORT_ALLOWED_PATHS to user document folders only", () => {
+  const { main } = loadMainWithElectronMock();
+  const home = "/Users/tester";
+  const folders = {
+    downloads: path.join(home, "Downloads"),
+    desktop: path.join(home, "Desktop"),
+    documents: path.join(home, "Documents"),
+  };
+  const value = main.resolveImportAllowedPaths({}, (name) => folders[name]);
+  assert.equal(value, [folders.downloads, folders.desktop, folders.documents].join(path.delimiter));
+
+  const entries = value.split(path.delimiter);
+  assert.equal(entries.includes(home), false, "home root must not be allowlisted");
+  for (const forbidden of [".ssh", ".aws", "Library", "/etc", "/private", "/System", "/usr"]) {
+    assert.equal(
+      entries.some((entry) => entry.includes(forbidden) || entry === forbidden),
+      false,
+      `default must not include ${forbidden}`,
+    );
+  }
+});
+
+test("explicit S2RS_IMPORT_ALLOWED_PATHS overrides the packaged default", () => {
+  const { main } = loadMainWithElectronMock();
+  const explicit = ["/data/reports", "/mnt/shared"].join(path.delimiter);
+  let getPathCalls = 0;
+  const value = main.resolveImportAllowedPaths(
+    { S2RS_IMPORT_ALLOWED_PATHS: explicit },
+    () => {
+      getPathCalls += 1;
+      return "/should/not/be/used";
+    },
+  );
+  assert.equal(value, explicit);
+  assert.equal(getPathCalls, 0);
+});
+
+test("a blank S2RS_IMPORT_ALLOWED_PATHS falls back to the packaged default", () => {
+  const { main } = loadMainWithElectronMock();
+  const value = main.resolveImportAllowedPaths(
+    { S2RS_IMPORT_ALLOWED_PATHS: "   " },
+    (name) => `/home/tester/${name}`,
+  );
+  assert.equal(
+    value,
+    ["/home/tester/downloads", "/home/tester/desktop", "/home/tester/documents"].join(path.delimiter),
+  );
+});

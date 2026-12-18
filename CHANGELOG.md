@@ -7,7 +7,7 @@ All notable user-facing changes are documented here. Release packages, checksums
 ### Restored dashboard content and hardening fixes
 - Restores the 1.2.18 dashboard content (pagination, duplicate replacement, and the anonymization option) that was missing from the 1.2.19 build.
 - The storage view no longer changes the cached report payload, so concurrent requests cannot expose raw schema on an anonymized report.
-- Local path imports are refused unless `S2RS_IMPORT_ALLOWED_PATHS` lists the folders that may be imported. `S2RS_ALLOW_UNRESTRICTED_IMPORT=1` restores the previous default.
+- Local path imports are refused unless `S2RS_IMPORT_ALLOWED_PATHS` lists the folders that may be imported. The packaged app allows Downloads, Desktop, and Documents by default. `S2RS_ALLOW_UNRESTRICTED_IMPORT=1` restores the previous backend default.
 - Log-search regex keywords are limited to 200 characters. Regex searches that run too long return `400 regex_timeout`.
 - The backend binds `127.0.0.1` by default. The container image sets `BIND=0.0.0.0:8000` explicitly.
 - Export failures show an error toast. The sidebar health badge shows `unknown` when no health score is available.
