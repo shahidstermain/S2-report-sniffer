@@ -9,6 +9,7 @@ import { getHealthBucket, getHealthGrade, getHealthScore, healthColor } from "@/
 import { SeverityBadge } from "@/components/SeverityBadge";
 import InfoHint from "./InfoHint";
 import CopyTextButton from "./CopyTextButton";
+import HistoricalAdviceNote from "./HistoricalAdviceNote";
 import QueryTracerPanel from "./QueryTracerPanel";
 
 const GROUNDING_BASIS_COLORS = {
@@ -662,6 +663,7 @@ export default function Recommendations({ reportId, onNavigateTab }) {
             <div>
               <h4 className="text-[10px] uppercase tracking-widest font-bold text-[var(--ss-mid-gray)] mb-2">Description</h4>
               <p className="text-sm text-zinc-700">{selectedFinding.description}</p>
+              <HistoricalAdviceNote finding={selectedFinding} testId="finding-historical-note" className="mt-2" />
             </div>
             {selectedFinding.evidence && (
               <div>

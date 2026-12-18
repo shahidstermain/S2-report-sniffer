@@ -24,6 +24,7 @@ vi.mock("@/components/WorkloadQueries", () => ({ default: () => <div>Queries con
 vi.mock("@/components/LogExplorer", () => ({ default: () => <div>Logs content</div> }));
 vi.mock("@/components/LogSearch", () => ({ default: () => <div>Search content</div> }));
 vi.mock("@/components/Recommendations", () => ({ default: () => <div>Issues content</div> }));
+vi.mock("@/components/ClusterReportAnalysis", () => ({ default: () => <div>Cluster report analysis</div> }));
 vi.mock("@/components/ConfigHealth", () => ({ default: () => <div>Config content</div> }));
 vi.mock("@/components/InsightsPanel", () => ({ default: () => <div>Insights content</div> }));
 vi.mock("@/components/ChartsDashboard", () => ({ default: () => <div>Charts content</div> }));
@@ -65,6 +66,14 @@ describe("ReportDashboard", () => {
     expect(await screen.findByText("Search content")).toBeInTheDocument();
     await router.navigate("/report/report-1/logs");
     expect(await screen.findByText("Logs content")).toBeInTheDocument();
+  });
+
+  test("shows the Cluster Report analysis above the existing Issues list", async () => {
+    renderDashboard("/report/report-1/recommendations");
+
+    const analysis = await screen.findByText("Cluster report analysis");
+    const issues = await screen.findByText("Issues content");
+    expect(analysis.compareDocumentPosition(issues) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   test("renders ready report export controls without crashing", async () => {
