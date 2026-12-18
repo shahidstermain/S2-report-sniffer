@@ -77,7 +77,7 @@ export const DASHBOARD_TOUR = [
     id: "exports",
     target: "dashboard.exports",
     title: "Exports",
-    body: "Save Markdown/HTML or use Analyze in Glean from Issues. Export actions stay local until the user shares a file elsewhere.",
+    body: "Save Markdown/HTML or use Export Glean Packet (.md) from Issues. Export actions stay local until the user shares a file elsewhere.",
   },
 ];
 

@@ -13,7 +13,8 @@ import {
 } from "@/lib/duplicateNotice";
 import {
   uploadReport, importReport, listAllReports, deleteReport, compareReports,
-  getTelemetrySettings, updateTelemetrySettings, getGleanStatus, updateGleanConfig,
+  getTelemetrySettings, updateTelemetrySettings,
+  getGleanStatus, updateGleanConfig, saveGleanToken, clearGleanToken, testGleanConnection,
 } from "@/lib/api";
 import { getHealthBucket, getHealthGrade, getHealthScore, healthColor } from "@/lib/utils-sdb";
 import {
@@ -196,7 +197,13 @@ export default function ReportList() {
   const [telemetrySaving, setTelemetrySaving] = useState(false);
   const [gleanEnabled, setGleanEnabled] = useState(false);
   const [gleanUrl, setGleanUrl] = useState("");
+  const [gleanAuthMode, setGleanAuthMode] = useState("bearer");
+  const [gleanAutoCheck, setGleanAutoCheck] = useState(false);
+  const [gleanTokenConfigured, setGleanTokenConfigured] = useState(false);
+  const [gleanTokenInput, setGleanTokenInput] = useState("");
   const [gleanSaving, setGleanSaving] = useState(false);
+  const [gleanTesting, setGleanTesting] = useState(false);
+  const [gleanTestResult, setGleanTestResult] = useState(null);
   const [compareIds, setCompareIds] = useState([]);
   const [compareResult, setCompareResult] = useState(null);
   const [comparing, setComparing] = useState(false);
@@ -238,7 +245,14 @@ export default function ReportList() {
       .then((res) => setTelemetryEnabled(Boolean(res.data?.enabled)))
       .catch(() => setTelemetryEnabled(false));
     getGleanStatus()
-      .then((res) => setGleanEnabled(Boolean(res.data?.enabled)))
+      .then((res) => {
+        setGleanEnabled(Boolean(res.data?.enabled));
+        if (res.data?.auth_mode === "oauth" || res.data?.auth_mode === "bearer") {
+          setGleanAuthMode(res.data.auth_mode);
+        }
+        setGleanAutoCheck(Boolean(res.data?.auto_check));
+        setGleanTokenConfigured(Boolean(res.data?.token_configured));
+      })
       .catch(() => setGleanEnabled(false));
   }, []);
 
@@ -460,20 +474,85 @@ export default function ReportList() {
     }
   };
 
-  const saveGlean = async (enabled, url = gleanUrl) => {
-    if (enabled && !String(url || "").trim()) {
+  const saveGlean = async (
+    enabled,
+    url = gleanUrl,
+    authMode = gleanAuthMode,
+    autoCheck = gleanAutoCheck,
+  ) => {
+    if (enabled && !String(url || "").trim() && !gleanEnabled) {
       toast.error("Enter the Glean MCP URL first");
       return;
     }
     setGleanSaving(true);
     try {
-      const response = await updateGleanConfig({ enabled, url: String(url || "").trim() });
+      const response = await updateGleanConfig({
+        enabled,
+        url: String(url || "").trim(),
+        auth_mode: authMode,
+        auto_check: Boolean(autoCheck),
+      });
       setGleanEnabled(Boolean(response.data?.enabled));
-      toast.success(enabled ? "Glean MCP enabled" : "Glean MCP disabled");
-    } catch {
-      toast.error("Could not update Glean MCP settings");
+      if (response.data?.auth_mode) setGleanAuthMode(response.data.auth_mode);
+      setGleanAutoCheck(Boolean(response.data?.auto_check));
+      setGleanTokenConfigured(Boolean(response.data?.token_configured));
+      setGleanTestResult(null);
+      toast.success(enabled ? "Glean MCP settings saved" : "Glean MCP disabled");
+    } catch (err) {
+      const msg = err?.response?.data?.detail?.message || "Could not update Glean MCP settings";
+      toast.error(msg);
     } finally {
       setGleanSaving(false);
+    }
+  };
+
+  const handleSaveGleanToken = async () => {
+    const cleaned = gleanTokenInput.trim();
+    if (!cleaned) {
+      toast.error("Enter a Glean MCP token first");
+      return;
+    }
+    setGleanSaving(true);
+    try {
+      const response = await saveGleanToken(cleaned);
+      setGleanTokenInput("");
+      setGleanTokenConfigured(Boolean(response.data?.token_configured));
+      setGleanTestResult(null);
+      toast.success("Glean MCP token saved to macOS Keychain");
+    } catch (err) {
+      const msg = err?.response?.data?.detail?.message || "Could not save token to Keychain";
+      toast.error(msg);
+    } finally {
+      setGleanSaving(false);
+    }
+  };
+
+  const handleClearGleanToken = async () => {
+    setGleanSaving(true);
+    try {
+      const response = await clearGleanToken();
+      setGleanTokenInput("");
+      setGleanTokenConfigured(Boolean(response.data?.token_configured));
+      setGleanTestResult(null);
+      toast.success("Glean MCP token cleared from Keychain");
+    } catch (err) {
+      const msg = err?.response?.data?.detail?.message || "Could not clear token from Keychain";
+      toast.error(msg);
+    } finally {
+      setGleanSaving(false);
+    }
+  };
+
+  const handleTestGlean = async () => {
+    setGleanTesting(true);
+    setGleanTestResult(null);
+    try {
+      const response = await testGleanConnection();
+      setGleanTestResult(response.data || null);
+    } catch {
+      setGleanTestResult({ ok: false, state: "unreachable", message: "Could not reach local backend to test Glean MCP." });
+    } finally {
+      setGleanTesting(false);
     }
   };
 
@@ -695,7 +774,7 @@ export default function ReportList() {
                 />
                 <span>
                   <span className="flex items-center gap-2 text-sm font-semibold">Zendesk and Slack via Glean</span>
-                  <span className="block text-xs text-muted-foreground mt-0.5">Off by default. Sends only an anonymized fingerprint to a loopback or hosted MCP URL. The bearer token is read from the macOS Keychain or the process environment. It is not stored in settings and there is no token or command field here.</span>
+                  <span className="block text-xs text-muted-foreground mt-0.5">Off by default. Sends only an anonymized fingerprint to a loopback or hosted Glean MCP URL. Tokens are stored only in macOS Keychain (never in settings JSON).</span>
                 </span>
               </label>
               <label className="flex flex-col gap-1 text-xs font-semibold" htmlFor="glean-mcp-url">
@@ -704,12 +783,111 @@ export default function ReportList() {
                   id="glean-mcp-url"
                   value={gleanUrl}
                   onChange={(e) => setGleanUrl(e.target.value)}
-                  onBlur={() => { if (gleanEnabled) saveGlean(true, gleanUrl); }}
-                  placeholder="http://127.0.0.1:port/mcp/..."
+                  onBlur={() => { if (gleanEnabled && gleanUrl.trim()) saveGlean(true, gleanUrl); }}
+                  placeholder="https://<subdomain>.glean.com/mcp/..."
                   className="rounded-md border border-border bg-background px-2 py-1.5 text-sm font-normal"
                   data-testid="glean-mcp-url"
                 />
               </label>
+              <label className="flex flex-col gap-1 text-xs font-semibold" htmlFor="glean-auth-mode">
+                Authentication mode
+                <select
+                  id="glean-auth-mode"
+                  value={gleanAuthMode}
+                  disabled={gleanSaving}
+                  onChange={(e) => {
+                    const nextMode = e.target.value;
+                    setGleanAuthMode(nextMode);
+                    if (gleanEnabled || gleanUrl.trim()) {
+                      saveGlean(gleanEnabled, gleanUrl, nextMode, gleanAutoCheck);
+                    }
+                  }}
+                  className="rounded-md border border-border bg-background px-2 py-1.5 text-sm font-normal"
+                  data-testid="glean-auth-mode"
+                >
+                  <option value="bearer">Bearer token (Keychain)</option>
+                  <option value="oauth">Browser OAuth (mcp-remote)</option>
+                </select>
+              </label>
+              {gleanAuthMode === "bearer" && (
+                <div className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-background/60 p-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold">Keychain token</span>
+                    <span className="text-muted-foreground" data-testid="glean-token-status">
+                      {gleanTokenConfigured ? "Token saved in Keychain" : "No token saved"}
+                    </span>
+                  </div>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    value={gleanTokenInput}
+                    onChange={(e) => setGleanTokenInput(e.target.value)}
+                    placeholder="Paste Glean MCP bearer token"
+                    className="rounded-md border border-border bg-background px-2 py-1 text-xs font-normal"
+                    data-testid="glean-token-input"
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={gleanSaving || !gleanTokenInput.trim()}
+                      onClick={handleSaveGleanToken}
+                      data-testid="glean-save-token"
+                    >
+                      Save Token to Keychain
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      disabled={gleanSaving || !gleanTokenConfigured}
+                      onClick={handleClearGleanToken}
+                      data-testid="glean-clear-token"
+                    >
+                      Clear Token
+                    </Button>
+                  </div>
+                </div>
+              )}
+              <label className="flex items-center gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={gleanAutoCheck}
+                  disabled={gleanSaving}
+                  onChange={(e) => {
+                    const nextAuto = e.target.checked;
+                    setGleanAutoCheck(nextAuto);
+                    saveGlean(gleanEnabled, gleanUrl, gleanAuthMode, nextAuto);
+                  }}
+                  className="size-3.5 accent-[var(--ss-purple)]"
+                  data-testid="glean-auto-check"
+                />
+                <span>Auto-check Zendesk &amp; Slack when opening a report</span>
+              </label>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={gleanTesting || gleanSaving}
+                  onClick={handleTestGlean}
+                  data-testid="glean-test-connection"
+                >
+                  {gleanTesting ? "Testing…" : "Test Connection"}
+                </Button>
+                {gleanTestResult && (
+                  <span
+                    className={cn(
+                      "text-xs",
+                      gleanTestResult.ok ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400",
+                    )}
+                    data-testid="glean-test-result"
+                  >
+                    {gleanTestResult.message}
+                  </span>
+                )}
+              </div>
             </div>
           </div>
         </section>

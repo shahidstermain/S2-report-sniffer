@@ -60,6 +60,7 @@ from storage_retention import (
     scrub_report_heavy_artifacts,
     sweep_stale_temp_dirs,
 )
+from bounded_cache import BoundedLRUCache
 from glean_correlator import cache_get, cache_put, correlate, make_cache_key, parse_mcp_output
 from glean_mcp_client import (
     GleanConfigError,
@@ -68,8 +69,13 @@ from glean_mcp_client import (
     GleanMcpError,
     GleanSettingsStore,
     StdioGleanMcpClient,
+    callable_tool_names,
+    delete_keychain_token,
+    has_token,
     merge_config,
+    oauth_stdio_invocation,
     public_status,
+    save_keychain_token,
     stdio_invocation_from_env,
 )
 from glean_query_builder import (
@@ -426,6 +432,56 @@ def _duplicate_message(base: str, notice: dict[str, Any]) -> str:
     )
 
 
+_REPLACED_REPORT_TTL_SECONDS = 30 * 60
+_replaced_reports: BoundedLRUCache[tuple[str, float]] = BoundedLRUCache(
+    max_entries=256,
+    max_bytes=128 * 1024,
+)
+
+
+def _record_replaced_report(old_id: str, new_id: str) -> None:
+    if not old_id or not new_id or old_id == new_id:
+        return
+    expires_at = time.time() + _REPLACED_REPORT_TTL_SECONDS
+    _replaced_reports.put(old_id, (new_id, expires_at), len(old_id) + len(new_id) + 32)
+
+
+def _lookup_replaced_by(report_id: str) -> str | None:
+    """Return the newest replacement report_id for a recently superseded report."""
+    now = time.time()
+    current = report_id
+    target: str | None = None
+    seen: set[str] = {report_id}
+    for _ in range(4):
+        entry = _replaced_reports.get(current)
+        if entry is None:
+            break
+        next_id, expires_at = entry
+        if expires_at <= now:
+            _replaced_reports.pop(current, None)
+            break
+        if next_id in seen:
+            break
+        seen.add(next_id)
+        target = next_id
+        current = next_id
+    return target
+
+
+def _report_not_found(report_id: str) -> HTTPException:
+    replaced_by = _lookup_replaced_by(report_id)
+    if replaced_by:
+        return HTTPException(
+            404,
+            {
+                "code": "report_replaced",
+                "replaced_by": replaced_by,
+                "message": "Report was replaced by a newer analysis",
+            },
+        )
+    return HTTPException(404, "Report not found")
+
+
 async def _supersede_duplicate_reports(report_id: str) -> None:
     """Replace older analyses of the same Cluster Report once this one is ready.
 
@@ -452,6 +508,7 @@ async def _supersede_duplicate_reports(report_id: str) -> None:
         len(superseded),
     )
     for old_id in superseded:
+        _record_replaced_report(old_id, report_id)
         audit.log(
             action="report_superseded",
             resource="report",
@@ -872,7 +929,7 @@ async def _load_payload(report_id: str):
     except ValueError as exc:
         raise HTTPException(413, {"error": "payload_too_large", "message": str(exc)})
     if not payload:
-        raise HTTPException(404, "Report not found")
+        raise _report_not_found(report_id)
     return payload
 
 
@@ -1948,7 +2005,7 @@ async def get_report_status(report_id: str):
     doc = await store.get_report_fields(report_id, fields=["id", "status", "error", "progress_json", "deployment_method", "deployment_confidence", "deployment_signals", "detected_format", "file_size"])
     if not doc:
         logger.warning(f"Report {report_id} not found in database")
-        raise HTTPException(404, "Report not found")
+        raise _report_not_found(report_id)
     
     logger.info(f"Report {report_id} status: {doc.get('status')}")
     progress_json = doc.get("progress_json")
@@ -2154,7 +2211,7 @@ async def get_report_triage(report_id: str):
 
     payload = await store.read_report_payload(report_id)
     if not payload:
-        raise HTTPException(404, "Report not found")
+        raise _report_not_found(report_id)
     payload = project_saved_findings(payload)
 
     recs = payload.get("recommendations", []) or []
@@ -2485,6 +2542,9 @@ async def get_report_logs(
     page, page_size = validate_pagination(page, page_size, MAX_PAGE_SIZE)
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Logs endpoint is only supported in local storage mode")
+    exists = await store.get_report_fields(report_id, fields=["id"])
+    if not exists:
+        raise _report_not_found(report_id)
     result = await store.browse_report_logs(
         report_id, sanitized_search, sanitized_severity, sanitized_node, page, page_size,
         exact=node_exact, role=validate_node_filter(node_role), port=node_port,
@@ -2575,6 +2635,10 @@ async def search_report_logs_raw(
 
     if not isinstance(store, LocalReportStore):
         raise HTTPException(501, "Log search is only supported in local storage mode")
+
+    exists = await store.get_report_fields(report_id, fields=["id"])
+    if not exists:
+        raise _report_not_found(report_id)
 
     # Validate the keyword up front so an invalid, oversized, or unsafe pattern
     # 400s regardless of path. validate_search_query only screens for script/
@@ -3053,8 +3117,11 @@ async def _read_small_json(request: Request, limit: int = 8192) -> dict[str, Any
 
 
 def _open_glean_client(settings: dict[str, Any]) -> GleanMcpClient | StdioGleanMcpClient | None:
-    """HTTP when the saved URL is enabled. stdio only from the process environment."""
+    """HTTP or fixed mcp-remote OAuth when enabled. Arbitrary stdio only from process env."""
     if settings.get("enabled") and settings.get("url"):
+        if settings.get("auth_mode") == "oauth":
+            command, args = oauth_stdio_invocation(str(settings["url"]))
+            return StdioGleanMcpClient(command, args)
         return GleanMcpClient(str(settings["url"]))
     stdio = stdio_invocation_from_env()
     if stdio is None:
@@ -3124,9 +3191,129 @@ async def update_glean_config(request: Request):
         resource="settings",
         resource_id="glean-mcp",
         result="success",
-        details={"enabled": saved["enabled"]},
+        details={"enabled": saved["enabled"], "auth_mode": saved.get("auth_mode", "bearer")},
     )
     return public_status(saved)
+
+
+@api_router.put("/glean/token")
+async def save_glean_token(request: Request):
+    """Store a Glean MCP bearer token in macOS Keychain. Loopback only; never persisted to JSON."""
+    if not _is_loopback_client(request):
+        raise HTTPException(403, {"error": "loopback_only", "message": "Token management is loopback-only"})
+    body = await _read_small_json(request, limit=16384)
+    token = body.get("token")
+    try:
+        save_keychain_token(token)
+    except GleanConfigError as exc:
+        raise HTTPException(400, {"error": "invalid_glean_token", "message": str(exc)})
+    audit.log(
+        action="glean_token_save",
+        resource="settings",
+        resource_id="glean-mcp",
+        result="success",
+        details={"storage": "keychain"},
+    )
+    return public_status(glean_settings.load())
+
+
+@api_router.delete("/glean/token")
+async def clear_glean_token(request: Request):
+    """Remove the Glean MCP bearer token from macOS Keychain. Loopback only."""
+    if not _is_loopback_client(request):
+        raise HTTPException(403, {"error": "loopback_only", "message": "Token management is loopback-only"})
+    try:
+        delete_keychain_token()
+    except GleanConfigError as exc:
+        raise HTTPException(400, {"error": "keychain_error", "message": str(exc)})
+    audit.log(
+        action="glean_token_clear",
+        resource="settings",
+        resource_id="glean-mcp",
+        result="success",
+        details={"storage": "keychain"},
+    )
+    return public_status(glean_settings.load())
+
+
+_GLEAN_TEST_BUDGET_SECONDS = 15
+
+
+@api_router.post("/glean/test")
+async def test_glean_connection(request: Request):
+    """Actively verify Glean MCP connectivity and search tool availability. Loopback only."""
+    if not _is_loopback_client(request):
+        raise HTTPException(403, {"error": "loopback_only", "message": "Connection test is loopback-only"})
+    settings = glean_settings.load()
+    auth_mode = settings.get("auth_mode", "bearer")
+    if not (settings.get("enabled") and settings.get("url")) and stdio_invocation_from_env() is None:
+        return {
+            "ok": False,
+            "state": "not_configured",
+            "message": "Glean MCP is not enabled or configured.",
+            "tools": [],
+        }
+    if settings.get("enabled") and settings.get("url") and auth_mode == "bearer" and not has_token():
+        return {
+            "ok": False,
+            "state": "missing_token",
+            "message": "Missing Keychain token. Save your Glean MCP token in Settings, or switch to Browser OAuth.",
+            "tools": [],
+        }
+    try:
+        client = _open_glean_client(settings)
+    except (GleanConfigError, GleanMcpError) as exc:
+        return {
+            "ok": False,
+            "state": "unreachable",
+            "message": str(exc),
+            "tools": [],
+        }
+    if client is None:
+        return {
+            "ok": False,
+            "state": "not_configured",
+            "message": "Glean MCP is not configured.",
+            "tools": [],
+        }
+
+    async def _probe() -> list[str]:
+        async with client:
+            tools = await client.list_tools()
+            return callable_tool_names(tools)
+
+    try:
+        tools = await asyncio.wait_for(_probe(), timeout=_GLEAN_TEST_BUDGET_SECONDS)
+    except GleanMcpAuthError:
+        msg = (
+            "OAuth sign-in required. Complete sign-in in your browser and retry."
+            if auth_mode == "oauth"
+            else "Authentication failed (401). Check your Keychain token or switch to Browser OAuth."
+        )
+        return {"ok": False, "state": "auth_required", "message": msg, "tools": []}
+    except asyncio.TimeoutError:
+        return {
+            "ok": False,
+            "state": "unreachable",
+            "message": "Connection timed out while contacting Glean MCP.",
+            "tools": [],
+        }
+    except GleanMcpError as exc:
+        return {"ok": False, "state": "unreachable", "message": exc.message, "tools": []}
+
+    if "search" in tools:
+        return {
+            "ok": True,
+            "state": "connected",
+            "message": "Connected (search ready).",
+            "tools": ["search"],
+        }
+    return {
+        "ok": False,
+        "state": "tool_unavailable",
+        "message": "Connected, but the Glean search tool is not available.",
+        "tools": [],
+    }
 
 
 @api_router.post("/glean/reports/{report_id}/enrich")
@@ -3140,7 +3327,7 @@ async def enrich_report_with_glean(report_id: str, request: Request):
         raise HTTPException(501, "Glean enrichment requires local report storage")
     payload = await store.read_report_payload(report_id)
     if payload is None:
-        raise HTTPException(404, "Report not found")
+        raise _report_not_found(report_id)
     body = await _read_small_json(request)
     try:
         case_id = normalize_case_id(body.get("case_id"))

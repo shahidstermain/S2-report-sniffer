@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -28,6 +29,12 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 KEYCHAIN_SERVICE = "s2-report-sniffer.glean-mcp"
 KEYCHAIN_ACCOUNT = "s2-report-sniffer"
+_AUTH_MODES = frozenset({"bearer", "oauth"})
+_MAX_TOKEN_BYTES = 8192
+# Absolute paths that survive Finder's minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin).
+_NPX_CANDIDATES = ("/opt/homebrew/bin/npx", "/usr/local/bin/npx", "/usr/bin/npx")
+# Pin the allowlisted OAuth bridge so packaged launches do not pull an untested latest.
+_MCP_REMOTE_PACKAGE = "mcp-remote@0.19.0"
 _MCP_PROTOCOL = "2025-06-18"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -147,6 +154,180 @@ def lookup_token() -> str | None:
     return token or None
 
 
+def has_token() -> bool:
+    """True when an env or Keychain token is present. Never returns the value."""
+    return bool(lookup_token())
+
+
+def save_keychain_token(token: str) -> None:
+    """Write the MCP bearer token to macOS Keychain via stdin (never argv or disk)."""
+    if not isinstance(token, str):
+        raise GleanConfigError("Token must be a string")
+    cleaned = token.strip()
+    if not cleaned or any(char in cleaned for char in ("\n", "\r", "\x00")):
+        raise GleanConfigError("Token must be a non-empty single-line value")
+    raw = cleaned.encode("utf-8")
+    if len(raw) > _MAX_TOKEN_BYTES:
+        raise GleanConfigError("Token exceeds maximum length")
+    if sys.platform != "darwin":
+        raise GleanConfigError("Keychain token storage is only supported on macOS")
+    # Pass hex-encoded secret over stdin to ``security -i`` so the token never
+    # appears in process argv (``ps``) and requires no shell quoting.
+    script = (
+        f"add-generic-password -U -s {KEYCHAIN_SERVICE} "
+        f"-a {KEYCHAIN_ACCOUNT} -X {raw.hex()}\n"
+    )
+    try:
+        completed = subprocess.run(
+            ["/usr/bin/security", "-i"],
+            input=script,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise GleanConfigError("Could not save token to macOS Keychain") from None
+    if completed.returncode != 0:
+        raise GleanConfigError("Could not save token to macOS Keychain")
+
+
+def delete_keychain_token() -> bool:
+    """Delete the MCP bearer token from macOS Keychain. Returns True when absent."""
+    if sys.platform != "darwin":
+        raise GleanConfigError("Keychain token storage is only supported on macOS")
+    try:
+        completed = subprocess.run(
+            [
+                "/usr/bin/security",
+                "delete-generic-password",
+                "-s",
+                KEYCHAIN_SERVICE,
+                "-a",
+                KEYCHAIN_ACCOUNT,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise GleanConfigError("Could not clear token from macOS Keychain") from None
+    # 44 is errSecItemNotFound on macOS; clearing an already-absent item succeeds.
+    if completed.returncode not in (0, 44):
+        raise GleanConfigError("Could not clear token from macOS Keychain")
+    return True
+
+
+def _is_safe_executable(path: str) -> bool:
+    if not path or not os.path.isabs(path):
+        return False
+    if any(char in path for char in ("\n", "\r", "\x00")):
+        return False
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
+def _version_sort_key(name: str) -> tuple:
+    """Prefer higher semantic versions when scanning nvm/fnm version directories."""
+    parts: list[object] = []
+    for piece in re.split(r"[^\d]+", name.lstrip("v")):
+        if piece.isdigit():
+            parts.append(int(piece))
+    return tuple(parts) if parts else (name,)
+
+
+def _npx_under_version_roots(roots: list[Path]) -> list[str]:
+    found: list[str] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        version_dirs = sorted(
+            [entry for entry in root.iterdir() if entry.is_dir()],
+            key=lambda entry: _version_sort_key(entry.name),
+            reverse=True,
+        )
+        for version_dir in version_dirs:
+            candidate = version_dir / "bin" / "npx"
+            found.append(str(candidate))
+            # fnm stores installs as <version>/installation/bin/npx
+            found.append(str(version_dir / "installation" / "bin" / "npx"))
+    return found
+
+
+def _user_manager_npx_candidates() -> list[str]:
+    """Common Node version-manager locations invisible on Finder's PATH."""
+    home = Path.home()
+    candidates: list[str] = [
+        str(home / ".volta" / "bin" / "npx"),
+        str(home / ".fnm" / "aliases" / "default" / "bin" / "npx"),
+        str(home / ".fnm" / "current" / "bin" / "npx"),
+        str(home / ".local" / "share" / "fnm" / "aliases" / "default" / "bin" / "npx"),
+        str(home / ".local" / "share" / "fnm" / "current" / "bin" / "npx"),
+        str(home / ".asdf" / "shims" / "npx"),
+        str(home / ".local" / "bin" / "npx"),
+    ]
+    nvm_dir = Path(os.environ.get("NVM_DIR") or (home / ".nvm"))
+    candidates.extend(
+        _npx_under_version_roots(
+            [
+                nvm_dir / "versions" / "node",
+                home / ".fnm" / "node-versions",
+                home / ".local" / "share" / "fnm" / "node-versions",
+            ]
+        )
+    )
+    return candidates
+
+
+def resolve_npx_executable() -> str | None:
+    """Locate an executable ``npx`` binary for the fixed ``mcp-remote`` OAuth preset.
+
+    Checks Homebrew / system absolute paths and common user Node managers first so
+    Finder-launched apps (PATH=/usr/bin:/bin:/usr/sbin:/sbin) still resolve Node.
+    """
+    candidates: list[str] = list(_NPX_CANDIDATES)
+    candidates.extend(_user_manager_npx_candidates())
+    found_on_path = shutil.which("npx")
+    if found_on_path:
+        candidates.append(found_on_path)
+    seen: set[str] = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        if _is_safe_executable(candidate):
+            return candidate
+    return None
+
+
+def stdio_child_env(command: str, *, base: dict[str, str] | None = None) -> dict[str, str]:
+    """Build a child env that prepends the command directory so ``env node`` resolves."""
+    env = dict(os.environ if base is None else base)
+    cmd_dir = os.path.dirname(command)
+    path_parts = [part for part in env.get("PATH", "").split(os.pathsep) if part]
+    if cmd_dir and cmd_dir not in path_parts:
+        path_parts.insert(0, cmd_dir)
+    env["PATH"] = os.pathsep.join(path_parts)
+    return env
+
+
+def oauth_stdio_invocation(url: str) -> tuple[str, list[str]]:
+    """Build the fixed allowlisted ``mcp-remote`` invocation for Browser OAuth."""
+    validated = validate_mcp_endpoint(url)
+    host = (urlsplit(validated).hostname or "").lower().rstrip(".")
+    if not _is_glean_mcp_host(host):
+        raise GleanConfigError(
+            "Browser OAuth requires a hosted https://<subdomain>.glean.com/mcp/... URL"
+        )
+    npx_path = resolve_npx_executable()
+    if npx_path is None:
+        raise GleanMcpError(
+            "oauth_unavailable",
+            "Browser OAuth requires Node.js (npx) to be installed on this machine.",
+        )
+    return npx_path, ["-y", _MCP_REMOTE_PACKAGE, validated]
+
+
 def stdio_invocation_from_env() -> tuple[str, list[str]] | None:
     """Absolute command plus JSON args from the environment. Does not spawn."""
     command = os.environ.get("S2RS_GLEAN_MCP_COMMAND", "").strip()
@@ -184,7 +365,17 @@ def parse_config_update(body: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(raw_url, str):
         raise GleanConfigError("url must be a string")
     url = validate_mcp_endpoint(raw_url) if raw_url.strip() else ""
-    return {"enabled": body["enabled"], "transport": "http", "url": url}
+    parsed: dict[str, Any] = {"enabled": body["enabled"], "transport": "http", "url": url}
+    if "auth_mode" in body:
+        auth_mode = body["auth_mode"]
+        if not isinstance(auth_mode, str) or auth_mode not in _AUTH_MODES:
+            raise GleanConfigError("auth_mode must be 'bearer' or 'oauth'")
+        parsed["auth_mode"] = auth_mode
+    if "auto_check" in body:
+        if not isinstance(body["auto_check"], bool):
+            raise GleanConfigError("auto_check must be a boolean")
+        parsed["auto_check"] = body["auto_check"]
+    return parsed
 
 
 def merge_config(current: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
@@ -193,7 +384,23 @@ def merge_config(current: dict[str, Any], body: dict[str, Any]) -> dict[str, Any
     url = parsed["url"] or str(current.get("url") or "")
     if url:
         url = validate_mcp_endpoint(url)
-    return {"enabled": parsed["enabled"], "transport": "http", "url": url}
+    auth_mode = parsed.get("auth_mode", current.get("auth_mode", "bearer"))
+    if auth_mode not in _AUTH_MODES:
+        auth_mode = "bearer"
+    auto_check = parsed.get("auto_check", bool(current.get("auto_check", False)))
+    if parsed["enabled"] and auth_mode == "oauth" and url:
+        host = (urlsplit(url).hostname or "").lower().rstrip(".")
+        if not _is_glean_mcp_host(host):
+            raise GleanConfigError(
+                "Browser OAuth requires a hosted https://<subdomain>.glean.com/mcp/... URL"
+            )
+    return {
+        "enabled": parsed["enabled"],
+        "transport": "http",
+        "url": url,
+        "auth_mode": auth_mode,
+        "auto_check": bool(auto_check),
+    }
 
 
 def public_status(
@@ -206,8 +413,10 @@ def public_status(
     """Status payload. Never includes the URL, command, args, or token."""
     stdio = stdio_invocation_from_env() is not None
     http_url = bool(settings.get("url"))
+    auth_mode = settings.get("auth_mode") if settings.get("auth_mode") in _AUTH_MODES else "bearer"
+    auto_check = bool(settings.get("auto_check", False))
     if settings.get("enabled") and http_url:
-        transport: str | None = "http"
+        transport: str | None = "oauth" if auth_mode == "oauth" else "http"
         configured = True
         enabled = True
     elif stdio:
@@ -215,7 +424,7 @@ def public_status(
         configured = True
         enabled = True
     else:
-        transport = "http" if http_url else None
+        transport = ("oauth" if auth_mode == "oauth" else "http") if http_url else None
         configured = http_url
         enabled = False
     allowed = [name for name in (tools or []) if name == _EXACT_TOOL]
@@ -223,6 +432,10 @@ def public_status(
         "configured": configured,
         "enabled": enabled,
         "transport": transport,
+        "auth_mode": auth_mode,
+        "auto_check": auto_check,
+        "token_configured": has_token(),
+        "oauth_available": resolve_npx_executable() is not None,
         "reachable": bool(reachable) if enabled else False,
         "tools": allowed if enabled else [],
         "error": error,
@@ -231,7 +444,14 @@ def public_status(
 
 def _write_private_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    stored = {"enabled": bool(payload.get("enabled")), "transport": "http", "url": payload.get("url") or ""}
+    auth_mode = payload.get("auth_mode") if payload.get("auth_mode") in _AUTH_MODES else "bearer"
+    stored = {
+        "enabled": bool(payload.get("enabled")),
+        "transport": "http",
+        "url": payload.get("url") or "",
+        "auth_mode": auth_mode,
+        "auto_check": bool(payload.get("auto_check", False)),
+    }
     data = (json.dumps(stored, indent=2) + "\n").encode("utf-8")
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -246,7 +466,13 @@ class GleanSettingsStore:
         self.path = Path(base_dir) / "glean-mcp-settings.json"
 
     def load(self) -> dict[str, Any]:
-        current = {"enabled": False, "transport": "http", "url": ""}
+        current: dict[str, Any] = {
+            "enabled": False,
+            "transport": "http",
+            "url": "",
+            "auth_mode": "bearer",
+            "auto_check": False,
+        }
         try:
             loaded = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
@@ -254,6 +480,10 @@ class GleanSettingsStore:
         if not isinstance(loaded, dict):
             return current
         current["enabled"] = bool(loaded.get("enabled", False))
+        auth_mode = loaded.get("auth_mode")
+        if isinstance(auth_mode, str) and auth_mode in _AUTH_MODES:
+            current["auth_mode"] = auth_mode
+        current["auto_check"] = bool(loaded.get("auto_check", False))
         url = loaded.get("url") if isinstance(loaded.get("url"), str) else ""
         if url:
             try:
@@ -264,10 +494,13 @@ class GleanSettingsStore:
         return current
 
     def save(self, settings: dict[str, Any]) -> dict[str, Any]:
+        auth_mode = settings.get("auth_mode") if settings.get("auth_mode") in _AUTH_MODES else "bearer"
         payload = {
             "enabled": bool(settings.get("enabled")),
             "transport": "http",
             "url": settings.get("url") or "",
+            "auth_mode": auth_mode,
+            "auto_check": bool(settings.get("auto_check", False)),
         }
         _write_private_json(self.path, payload)
         return payload
@@ -585,6 +818,7 @@ class StdioGleanMcpClient(_McpSession):
             stderr=asyncio.subprocess.DEVNULL,
             limit=_MAX_STDIO_BYTES + 1,
             start_new_session=(os.name == "posix"),
+            env=stdio_child_env(self._argv[0]),
         )
         return self
 

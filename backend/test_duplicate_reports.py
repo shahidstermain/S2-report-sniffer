@@ -303,3 +303,45 @@ def test_failed_analysis_keeps_previous_report(tmp_path):
     with patch.object(srv, "store", store), patch.object(srv, "_parse_report_background", fake_parse):
         assert _run(srv._run_analysis_job("new", {"archive_path": "x.zip"})) is False
     assert _report_ids(store) == {"old", "new"}
+
+
+def test_missing_report_logs_returns_404(tmp_path):
+    store = LocalReportStore(tmp_path)
+    missing_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    with patch.object(srv, "store", store):
+        client = _client(store)
+        res = client.get(f"/api/reports/{missing_id}/logs")
+        assert res.status_code == 404
+        res_search = client.get(f"/api/reports/{missing_id}/logs/search", params={"keyword": "err"})
+        assert res_search.status_code == 404
+
+
+def test_superseded_report_endpoints_return_report_replaced_404(tmp_path):
+    store = LocalReportStore(tmp_path)
+    old_id = "11111111-1111-4111-8111-111111111111"
+    new_id = "22222222-2222-4222-8222-222222222222"
+    _stub(store, old_id, FP, "2026-01-01T00:00:00+00:00")
+    _stub(store, new_id, FP, "2026-01-02T00:00:00+00:00")
+    _run(store.update_report_fields(old_id, {"status": "ready"}))
+    _run(store.update_report_fields(new_id, {"status": "ready"}))
+
+    with patch.object(srv, "store", store):
+        _run(srv._supersede_duplicate_reports(new_id))
+        client = _client(store)
+        for suffix in (
+            "/status",
+            "/overview",
+            "/recommendations",
+            "/triage",
+            "/nodes",
+            "/storage",
+            "/config",
+            "/queries",
+            "/logs",
+        ):
+            res = client.get(f"/api/reports/{old_id}{suffix}")
+            assert res.status_code == 404, f"{suffix} returned {res.status_code}"
+            detail = res.json().get("detail")
+            assert isinstance(detail, dict), f"{suffix} missing structured detail: {detail}"
+            assert detail.get("code") == "report_replaced"
+            assert detail.get("replaced_by") == new_id

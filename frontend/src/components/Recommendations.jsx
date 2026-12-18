@@ -548,10 +548,11 @@ export default function Recommendations({ reportId, onNavigateTab }) {
             onClick={analyzeInGlean}
             disabled={gleanBusy}
             data-testid="analyze-in-glean"
+            title="Export a local Markdown incident packet (.md) to attach in Glean Chat"
             className="flex items-center gap-2 px-3 py-1.5 text-xs font-medium border border-[var(--ss-purple)] text-[var(--ss-purple)] hover:bg-purple-50 transition disabled:opacity-60"
           >
             {gleanBusy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
-            Analyze in Glean
+            Export Glean Packet (.md)
           </button>
           <button onClick={copyToClipboard} className="flex items-center gap-2 px-3 py-1.5 text-xs font-medium border border-[var(--ss-divider)] hover:bg-zinc-50 transition">
             <Copy size={14} /> Copy Summary

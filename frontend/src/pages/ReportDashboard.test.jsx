@@ -10,15 +10,23 @@ import {
   exportReportMarkdown,
   getReportOverview,
   getReportStatus,
+  getGleanStatus,
   listAllReports,
 } from "@/lib/api";
 
 vi.mock("@/lib/api", () => ({
   exportReportHtml: vi.fn(),
   exportReportMarkdown: vi.fn(),
+  extractReplacedReportId: (err) => {
+    const data = err?.response?.data;
+    const detail = data?.detail && typeof data.detail === "object" ? data.detail : data;
+    return detail?.code === "report_replaced" ? detail.replaced_by : null;
+  },
+  getGleanStatus: vi.fn().mockResolvedValue({ data: { enabled: false } }),
   getReportOverview: vi.fn(),
   getReportStatus: vi.fn(),
   listAllReports: vi.fn(),
+  onReportReplaced: vi.fn(() => () => {}),
 }));
 
 vi.mock("sonner", () => ({
@@ -236,5 +244,31 @@ describe("ReportDashboard", () => {
     expect(badge).toHaveTextContent("unknown");
     expect(badge.className).not.toMatch(/badge-healthy/);
     expect(badge.className).not.toMatch(/badge-critical|badge-warning/);
+  });
+
+  test("auto-switches to the newer report when the open report is replaced", async () => {
+    getReportStatus.mockRejectedValueOnce({
+      response: {
+        status: 404,
+        data: { detail: { code: "report_replaced", replaced_by: "report-2" } },
+      },
+    });
+    const router = renderDashboard("/report/report-1/recommendations");
+
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/report/report-2/recommendations");
+    });
+    expect(toast.info).toHaveBeenCalledWith("Switched to the newer analysis of this report");
+  });
+
+  test("shows a jump pill to Glean on Overview when Glean MCP is enabled", async () => {
+    getGleanStatus.mockResolvedValueOnce({ data: { enabled: true } });
+    const router = renderDashboard("/report/report-1/overview");
+
+    const pill = await screen.findByTestId("overview-glean-jump");
+    fireEvent.click(pill);
+    await waitFor(() => {
+      expect(router.state.location.pathname).toBe("/report/report-1/recommendations");
+    });
   });
 });

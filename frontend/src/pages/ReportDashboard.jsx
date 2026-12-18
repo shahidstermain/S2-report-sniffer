@@ -1,7 +1,15 @@
-import { lazy, Suspense, useState, useEffect, useCallback, useMemo } from "react";
+import { lazy, Suspense, useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useParams, useNavigate, useLocation } from "react-router-dom";
 import { AlertTriangle, ChevronLeft, Download, FileText, Search } from "lucide-react";
-import { exportReportHtml, exportReportMarkdown, getReportOverview, getReportStatus } from "@/lib/api";
+import {
+  exportReportHtml,
+  exportReportMarkdown,
+  extractReplacedReportId,
+  getGleanStatus,
+  getReportOverview,
+  getReportStatus,
+  onReportReplaced,
+} from "@/lib/api";
 import { publicAsset } from "@/lib/hostContext";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -62,6 +70,24 @@ export default function ReportDashboard() {
   const [logViewMode, setLogViewMode] = useState("stream");
   const [storageSubTab, setStorageSubTab] = useState("databases");
   const [exporting, setExporting] = useState(null);
+  const [gleanEnabled, setGleanEnabled] = useState(false);
+  const replacedRedirectRef = useRef(null);
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const locationPathRef = useRef(location.pathname);
+  locationPathRef.current = location.pathname;
+
+  const switchToReplacement = useCallback((replacedBy) => {
+    if (!replacedBy || replacedBy === reportId) return false;
+    const key = `${reportId}->${replacedBy}`;
+    if (replacedRedirectRef.current === key) return true;
+    replacedRedirectRef.current = key;
+    const tabMatch = locationPathRef.current?.match(/\/report\/[^/]+\/([^/]+)/);
+    const targetTab = tabMatch?.[1] || activeTabRef.current || "overview";
+    toast.info("Switched to the newer analysis of this report");
+    navigate(`/report/${replacedBy}/${targetTab}`, { replace: true });
+    return true;
+  }, [navigate, reportId]);
 
   const fetchData = useCallback(async (isCancelled = () => false) => {
     try {
@@ -80,9 +106,41 @@ export default function ReportDashboard() {
         // Keep loading/processing UI while the report is still parsing.
       }
     } catch (err) {
-      if (!isCancelled()) setLoading(false);
+      if (isCancelled()) return;
+      const replacedBy =
+        typeof extractReplacedReportId === "function"
+          ? extractReplacedReportId(err)
+          : err?.response?.data?.detail?.code === "report_replaced"
+            ? err.response.data.detail.replaced_by
+            : err?.response?.data?.code === "report_replaced"
+              ? err.response.data.replaced_by
+              : null;
+      if (replacedBy && switchToReplacement(replacedBy)) return;
+      setLoading(false);
     }
-  }, [reportId]);
+  }, [reportId, switchToReplacement]);
+
+  useEffect(() => {
+    if (typeof onReportReplaced !== "function") return undefined;
+    return onReportReplaced(({ oldId, replacedBy }) => {
+      if (!oldId || oldId === reportId) {
+        switchToReplacement(replacedBy);
+      }
+    });
+  }, [reportId, switchToReplacement]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (typeof getGleanStatus !== "function") return undefined;
+    Promise.resolve(getGleanStatus())
+      .then((res) => {
+        if (!cancelled) setGleanEnabled(Boolean(res?.data?.enabled));
+      })
+      .catch(() => {
+        if (!cancelled) setGleanEnabled(false);
+      });
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -431,6 +489,21 @@ export default function ReportDashboard() {
                     findings={findings}
                     onOpenIssues={() => openTab("recommendations")}
                   />
+                  {gleanEnabled && (
+                    <div className="mb-3 flex items-center justify-between rounded-lg border border-primary/25 bg-primary/[0.04] px-3 py-2 text-xs">
+                      <span className="text-muted-foreground">
+                        Live Glean MCP is enabled for this app. Check related Zendesk cases and Slack threads on the Issues tab.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => openTab("recommendations")}
+                        data-testid="overview-glean-jump"
+                        className="ml-3 shrink-0 rounded-full bg-[var(--ss-purple-fill)] px-3 py-1 text-xs font-semibold text-white hover:opacity-90"
+                      >
+                        Check Zendesk &amp; Slack via Glean
+                      </button>
+                    </div>
+                  )}
                   <div className="lg:flex gap-4">
                     <div className="flex-1 min-w-0">
                       <ClusterOverview reportId={reportId} overview={overview} />
@@ -519,8 +592,8 @@ export default function ReportDashboard() {
               )}
               {activeTab === "recommendations" && (
                 <div className="space-y-6">
-                  <ClusterReportAnalysis reportId={reportId} overview={overview} />
                   <GleanContextPanel reportId={reportId} />
+                  <ClusterReportAnalysis reportId={reportId} overview={overview} />
                   <Recommendations reportId={reportId} onNavigateTab={handleInvestigationNavigate} />
                 </div>
               )}

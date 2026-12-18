@@ -1,9 +1,21 @@
-import { useRef, useState } from "react";
-import { enrichReportWithGlean } from "@/lib/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { enrichReportWithGlean, getGleanStatus } from "@/lib/api";
 
 const LIVE_BADGE = "Live Glean context — not saved to report.json or exports";
+const MISSING_TOKEN_PROMPT =
+  "Add your Glean MCP token in Settings → Glean, or switch to Browser OAuth";
 
-type Phase = "idle" | "loading" | "ready" | "partial" | "unavailable" | "offline" | "auth" | "timeout" | "cancelled" | "error";
+type Phase =
+  | "idle"
+  | "loading"
+  | "ready"
+  | "partial"
+  | "unavailable"
+  | "offline"
+  | "auth"
+  | "timeout"
+  | "cancelled"
+  | "error";
 
 interface GleanItem {
   title?: string;
@@ -26,6 +38,14 @@ interface GleanEnrichData {
   parsed?: boolean;
   raw_text?: string;
   error?: string | null;
+}
+
+interface GleanStatusData {
+  configured?: boolean;
+  enabled?: boolean;
+  auth_mode?: "bearer" | "oauth";
+  auto_check?: boolean;
+  token_configured?: boolean;
 }
 
 interface GleanContextPanelProps {
@@ -111,33 +131,63 @@ export default function GleanContextPanel({ reportId }: GleanContextPanelProps) 
   const [caseId, setCaseId] = useState("");
   const [phase, setPhase] = useState<Phase>("idle");
   const [result, setResult] = useState<GleanEnrichData | null>(null);
+  const [gleanStatus, setGleanStatus] = useState<GleanStatusData | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const requestSeq = useRef(0);
+  const autoCheckedRef = useRef<string | null>(null);
 
-  async function runCheck() {
-    abortRef.current?.abort();
-    const controller = new AbortController();
-    abortRef.current = controller;
-    const requestId = requestSeq.current + 1;
-    requestSeq.current = requestId;
-    setPhase("loading");
-    try {
-      const response = await enrichReportWithGlean(reportId, {
-        caseId: caseId.trim(),
-        signal: controller.signal,
+  const runCheck = useCallback(
+    async (overrideCaseId?: string) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+      const requestId = requestSeq.current + 1;
+      requestSeq.current = requestId;
+      setPhase("loading");
+      try {
+        const response = await enrichReportWithGlean(reportId, {
+          caseId: (overrideCaseId ?? caseId).trim(),
+          signal: controller.signal,
+        });
+        if (requestId !== requestSeq.current) return;
+        const data = (response.data ?? {}) as GleanEnrichData;
+        setResult(data);
+        if (data.status === "partial") setPhase("partial");
+        else if (data.status === "unavailable") setPhase("unavailable");
+        else setPhase("ready");
+      } catch (error: unknown) {
+        if (requestId !== requestSeq.current && !controller.signal.aborted) return;
+        setResult(null);
+        setPhase(classify(error, controller.signal.aborted));
+      }
+    },
+    [caseId, reportId],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    if (typeof getGleanStatus !== "function") return undefined;
+    Promise.resolve(getGleanStatus())
+      .then((res) => {
+        if (cancelled) return;
+        const data = (res?.data ?? null) as GleanStatusData | null;
+        setGleanStatus(data);
+        const readyForAuto =
+          Boolean(data?.enabled) &&
+          Boolean(data?.auto_check) &&
+          (data?.auth_mode === "oauth" || Boolean(data?.token_configured));
+        if (readyForAuto && autoCheckedRef.current !== reportId) {
+          autoCheckedRef.current = reportId;
+          void runCheck("");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setGleanStatus(null);
       });
-      if (requestId !== requestSeq.current) return;
-      const data = (response.data ?? {}) as GleanEnrichData;
-      setResult(data);
-      if (data.status === "partial") setPhase("partial");
-      else if (data.status === "unavailable") setPhase("unavailable");
-      else setPhase("ready");
-    } catch (error: unknown) {
-      if (requestId !== requestSeq.current && !controller.signal.aborted) return;
-      setResult(null);
-      setPhase(classify(error, controller.signal.aborted));
-    }
-  }
+    return () => {
+      cancelled = true;
+    };
+  }, [reportId, runCheck]);
 
   function cancel() {
     abortRef.current?.abort();
@@ -145,12 +195,19 @@ export default function GleanContextPanel({ reportId }: GleanContextPanelProps) 
     setPhase("cancelled");
   }
 
+  const missingBearerToken =
+    Boolean(gleanStatus?.enabled) &&
+    (gleanStatus?.auth_mode ?? "bearer") === "bearer" &&
+    gleanStatus?.token_configured === false;
+
   const critical = result?.critical_flags ?? [];
   const message =
     phase === "offline"
       ? "Glean MCP is unreachable from this machine."
       : phase === "auth"
-        ? "Glean sign-in is required before Zendesk and Slack can be checked."
+        ? missingBearerToken
+          ? MISSING_TOKEN_PROMPT
+          : "Glean sign-in is required before Zendesk and Slack can be checked."
         : phase === "timeout"
           ? "The Glean check timed out."
           : phase === "cancelled"
@@ -164,10 +221,31 @@ export default function GleanContextPanel({ reportId }: GleanContextPanelProps) 
                   : "";
 
   return (
-    <section className="space-y-3 rounded-lg border border-border bg-card p-4" data-testid="glean-context-panel">
-      <p data-testid="glean-live-badge" className="text-xs font-semibold text-primary">
-        {LIVE_BADGE}
-      </p>
+    <section className="space-y-3 rounded-lg border border-primary/25 bg-card p-4" data-testid="glean-context-panel">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-sm font-semibold">Live Zendesk &amp; Slack Context via Glean</h2>
+          <p data-testid="glean-live-badge" className="text-xs font-semibold text-primary">
+            {LIVE_BADGE}
+          </p>
+        </div>
+        {gleanStatus?.enabled ? (
+          <span
+            className="rounded-full border border-primary/30 bg-primary/10 px-2.5 py-0.5 text-[11px] font-medium text-primary"
+            data-testid="glean-mode-pill"
+          >
+            {gleanStatus.auth_mode === "oauth" ? "Browser OAuth" : "Bearer token (Keychain)"}
+          </span>
+        ) : null}
+      </div>
+      {missingBearerToken ? (
+        <p
+          className="rounded-md border border-amber-400/40 bg-amber-400/10 px-3 py-2 text-xs text-amber-900 dark:text-amber-200"
+          data-testid="glean-missing-token-prompt"
+        >
+          {MISSING_TOKEN_PROMPT}
+        </p>
+      ) : null}
       <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
         <label className="flex flex-1 flex-col gap-1 text-xs font-semibold" htmlFor="glean-case-id">
           Case ID
