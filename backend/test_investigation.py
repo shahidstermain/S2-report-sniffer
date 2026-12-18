@@ -489,6 +489,92 @@ class TestAiExportAndGleanEnhancements(unittest.TestCase):
         self.assertIn("triage_action_items", ai_json)
 
 
+# Glean packet for SAMPLE_PAYLOAD as built at 5ce944c, before saved-advice
+# projection existed. A report with no TLS/audit findings must still match it.
+PINNED_UNAFFECTED_PACKET_FILENAME = "s2rs-incident-packet-00000000.md"
+PINNED_UNAFFECTED_PACKET_MARKDOWN = (
+    '# S2 Report Sniffer — Incident Packet\n'
+    '\n'
+    '- **Report:** prod-cluster\n'
+    '- **Report ID:** `00000000-0000-0000-0000-000000000001`\n'
+    '- **Uploaded:** n/a\n'
+    '- **Finding Severity Index (Sniffer):** ?\n'
+    '- **Health grade (Sniffer):** ?\n'
+    '- **Cluster risk:** ?\n'
+    '- **Version:** 9.0.24\n'
+    '- **Nodes:** 0\n'
+    '- **Finding counts:** critical=1, warning=1, info=0\n'
+    '- **Log timeframe:** ? → ?\n'
+    '\n'
+    '## Suggested Glean prompt\n'
+    '\n'
+    'I attached an S2 Report Sniffer incident packet for prod-cluster. Finding Severity Index (Sniffer, not cluster vitals): ?; 1 incident cluster(s); 2 top finding(s); 1 suspected log pattern(s). Triage: Act Now=0, Quick Wins=0, Act Soon=0, Backlog=2.\n'
+    '\n'
+    'Using only the attached packet — especially Cluster topology, Triage overview, Cluster capacity & replication snapshot, Active workload & query contention, Top findings (with grounding), Incident clusters, and Suspected log lines — explain what is going wrong, the most likely root-cause chain, what to rule out, and a prioritized remediation plan with exact SingleStore SQL and host commands. Cite packet sections; do not invent metrics that are not in the packet.\n'
+    '\n'
+    '## Triage overview\n'
+    '\n'
+    '- Act Now: 0\n'
+    '- Quick Wins: 0\n'
+    '- Act Soon: 0\n'
+    '- Backlog: 2\n'
+    '\n'
+    '## Most-affected nodes\n'
+    '\n'
+    '| Node | Critical/warning findings |\n'
+    '| --- | ---: |\n'
+    '| `leaf-1` | 2 |\n'
+    '\n'
+    '## Top findings\n'
+    '\n'
+    '### [CRITICAL] Memory utilization critical on leaf-1\n'
+    '- Checker: `memoryUtilizationCritical` (risk )\n'
+    '- Summary: Node exceeded 90% memory utilization.\n'
+    '- Evidence: utilization_pct=92.1\n'
+    '\n'
+    '### [WARNING] Swap activity detected on leaf-1\n'
+    '- Checker: `swapUsage` (risk )\n'
+    '- Summary: Swap in use indicates memory pressure.\n'
+    '- Evidence: swap_used_pct=8.2%\n'
+    '\n'
+    '## Incident clusters\n'
+    '\n'
+    '### INC-001 — [INFO] Memory utilization critical on leaf-1\n'
+    '- Root cause candidate: `memoryUtilizationCritical`\n'
+    '- Summary: 3 findings related to memory on leaf-1\n'
+    '- Tags: memory, performance\n'
+    '- Members: `1`, `2`\n'
+    '- Cluster log patterns:\n'
+    '  - **OOM Kill Detected** (critical, count=2): Out of memory: Kill process 1234 (memsqld)\n'
+    '- Suspected log lines (cluster):\n'
+    '  `2024-01-01 10:00:01` `leaf-1.example.com` **ERROR**: Out of memory: Kill process 1234 (memsqld)\n'
+    '  `?` `leaf-1` **CRITICAL**: utilization_pct=92.1\n'
+    '\n'
+    '## Suspected log patterns (report-wide)\n'
+    '\n'
+    '- **OOM Kill Detected** [critical] count=2 category=`oom` nodes=leaf-1 seen=2024-01-01 10:00:00 → 2024-01-01 10:05:00\n'
+    '  - Sample: `Out of memory: Kill process 1234 (memsqld)`\n'
+    '\n'
+    '## Suspected log lines (aggregated)\n'
+    '\n'
+    '- `2024-01-01 10:00:01` `leaf-1.example.com` **ERROR**: Out of memory: Kill process 1234 (memsqld)\n'
+    '- `?` `leaf-1` **CRITICAL**: utilization_pct=92.1\n'
+    '\n'
+    '## Node events\n'
+    '\n'
+    '_No node_events in this report._\n'
+    '\n'
+    '\n'
+    '---\n'
+    '_Generated locally by S2 Report Sniffer. Attach this file in Glean Chat; no data leaves the machine until you explicitly attach it._\n'
+)
+PINNED_UNAFFECTED_PACKET_PROMPT = (
+    'I attached an S2 Report Sniffer incident packet for prod-cluster. Finding Severity Index (Sniffer, not cluster vitals): ?; 1 incident cluster(s); 2 top finding(s); 1 suspected log pattern(s). Triage: Act Now=0, Quick Wins=0, Act Soon=0, Backlog=2.\n'
+    '\n'
+    'Using only the attached packet — especially Cluster topology, Triage overview, Cluster capacity & replication snapshot, Active workload & query contention, Top findings (with grounding), Incident clusters, and Suspected log lines — explain what is going wrong, the most likely root-cause chain, what to rule out, and a prioritized remediation plan with exact SingleStore SQL and host commands. Cite packet sections; do not invent metrics that are not in the packet.'
+)
+
+
 class TestSavedAdviceInGleanPacket(unittest.TestCase):
     def test_unaffected_glean_packet_output_is_unchanged(self):
         payload = copy.deepcopy(SAMPLE_PAYLOAD)
@@ -496,19 +582,11 @@ class TestSavedAdviceInGleanPacket(unittest.TestCase):
             payload,
             report_id="00000000-0000-0000-0000-000000000001",
         )
-        again = build_glean_packet(
-            SAMPLE_PAYLOAD,
-            report_id="00000000-0000-0000-0000-000000000001",
-        )
         self.assertEqual(payload, SAMPLE_PAYLOAD)
         self.assertEqual({"filename", "markdown", "prompt"}, set(packet))
-        self.assertEqual(packet, again)
-        self.assertEqual("s2rs-incident-packet-00000000.md", packet["filename"])
-        self.assertIn("Memory utilization critical", packet["markdown"])
-        self.assertIn("Out of memory", packet["markdown"])
-        self.assertNotIn("historical advice", packet["markdown"].lower())
-        self.assertNotIn("node_replication_ssl_only", packet["markdown"])
-        self.assertNotIn("auditlog_retention_period", packet["markdown"])
+        self.assertEqual(PINNED_UNAFFECTED_PACKET_FILENAME, packet["filename"])
+        self.assertEqual(PINNED_UNAFFECTED_PACKET_MARKDOWN, packet["markdown"])
+        self.assertEqual(PINNED_UNAFFECTED_PACKET_PROMPT, packet["prompt"])
 
     def test_legacy_tls_and_audit_advice_is_corrected_in_the_glean_packet(self):
         payload = {
