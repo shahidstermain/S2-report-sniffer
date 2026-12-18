@@ -114,8 +114,11 @@ GROUNDING: dict[str, dict] = {
     ),
     "maxNicePriority": _g(
         DOCUMENTED, SYSREQ,
-        "SingleStore recommends the max nice limit be set to -10 for the "
-        "memsql user.",
+        "SingleStore recommends a nice limit of -10 for the memsql user "
+        "(`memsql - nice -10` in /etc/security/limits.conf; Toolbox "
+        "'maxNicePriority'). Sniffer reads 'Max nice priority' from memsqld "
+        "process limits, where nice -10 reads 30; without that collector the "
+        "limit is unassessed.",
     ),
     "minFreeKbytes": _g(
         DOCUMENTED, SYSREQ,

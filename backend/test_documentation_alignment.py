@@ -487,6 +487,37 @@ class HostCheckAlignmentTests(unittest.TestCase):
         text = " ".join(r["remediation"] for r in caution_swap)
         self.assertNotIn("swappiness=0", text)
 
+    def _nice_findings(self, process_limits, sys_info=None):
+        node = {
+            "hostname": "leaf-1",
+            "config": {"process_limits": process_limits},
+            "metrics": {"memory": {}, "sys_info": sys_info or {}},
+        }
+        return [
+            f for f in _findings_for({"nodes": [node]}, "_check_missing_checkers")
+            if f["checker_id"] == "maxNicePriority"
+        ]
+
+    def test_nice_limit_below_minus_ten_is_flagged_from_process_limits(self):
+        findings = self._nice_findings({"nice_priority_soft": 0, "nice_priority_hard": 0})
+        self.assertEqual(1, len(findings))
+        self.assertIn("nice_priority_soft=0", findings[0]["evidence"])
+        self.assertIn("nice -10", findings[0]["remediation"])
+        self.assertNotIn("sched_rt_runtime_us", findings[0]["remediation"])
+
+    def test_nice_limit_at_minus_ten_or_unlimited_passes(self):
+        self.assertEqual([], self._nice_findings({"nice_priority_soft": 30, "nice_priority_hard": 30}))
+        self.assertEqual([], self._nice_findings({"nice_priority_soft": "unlimited", "nice_priority_hard": "unlimited"}))
+
+    def test_nice_limit_is_unassessed_without_process_limits(self):
+        self.assertEqual([], self._nice_findings({}, {"kernel.sched_rt_runtime_us": "900000"}))
+
+    def test_nice_grounding_explains_the_process_limits_encoding(self):
+        criterion = get_grounding("maxNicePriority")["criterion"]
+        self.assertIn("memsql - nice -10", criterion)
+        self.assertIn("30", criterion)
+        self.assertIn("unassessed", criterion)
+
     def test_thp_grounding_separates_recommendation_from_toolbox_criterion(self):
         criterion = get_grounding("transparentHugepage")["criterion"]
         self.assertIn("[never] or [madvise]", criterion)

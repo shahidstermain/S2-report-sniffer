@@ -30,6 +30,7 @@ from parsers import (
     parse_uptime,
     parse_thp,
     parse_sysctl_checks,
+    parse_process_limits,
     assess_min_free_kbytes,
     min_free_kbytes_floor,
     classify_dmesg_events,
@@ -658,6 +659,29 @@ class TestBuildConfigHealth(unittest.TestCase):
         for files, expected in cases:
             with self.subTest(files=files):
                 self.assertEqual(expected, self._parse_thp_files(files)["status"])
+
+    def _parse_limits(self, text: str) -> dict:
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "memsqldProcessLimits"))
+            with open(os.path.join(tmp, "memsqldProcessLimits", "limits"), "w") as f:
+                f.write(text)
+            return parse_process_limits(tmp)
+
+    def test_process_limits_read_max_nice_priority(self):
+        header = "Limit                     Soft Limit           Hard Limit           Units\n"
+        limits = self._parse_limits(
+            header
+            + "Max open files            1024000              1024000              files\n"
+            + "Max nice priority         30                   0                    \n"
+        )
+        self.assertEqual((1024000, 1024000), (limits["open_files_soft"], limits["open_files_hard"]))
+        self.assertEqual((30, 0), (limits["nice_priority_soft"], limits["nice_priority_hard"]))
+
+        unlimited = self._parse_limits(header + "Max nice priority         unlimited            unlimited            \n")
+        self.assertEqual(("unlimited", "unlimited"), (unlimited["nice_priority_soft"], unlimited["nice_priority_hard"]))
+
+        absent = self._parse_limits(header + "Max open files            1024                 4096                 files\n")
+        self.assertNotIn("nice_priority_soft", absent)
 
     def _parse_sysctl(self, text: str) -> dict:
         with tempfile.TemporaryDirectory() as tmp:

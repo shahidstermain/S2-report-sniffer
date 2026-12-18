@@ -529,6 +529,24 @@ class ProjectHostCheckFindingsTests(unittest.TestCase):
         ]
         self._assert_labelled_without_rescoring(payload, {1}, "no `free` output")
 
+    def test_saved_nice_finding_measured_from_rt_runtime_is_labelled(self):
+        legacy = _host_finding(
+            1, "maxNicePriority", "warning",
+            "maxNicePriority is below recommended",
+            "RT scheduler runtime might limit SingleStore background tasks.",
+            "Node leaf-1: 900000",
+            "Set kernel.sched_rt_runtime_us to 950000 or configure cgroups properly.",
+        )
+        current = _host_finding(
+            2, "maxNicePriority", "warning",
+            "memsql nice limit is above -10 on leaf-1",
+            "A nice limit above -10 stops memsqld raising the priority of its threads.",
+            "memsqld Max nice priority: nice_priority_soft=0 nice_priority_hard=0",
+            "Add `memsql - nice -10` to /etc/security/limits.conf and restart memsqld.",
+        )
+        payload = _host_payload(legacy, current)
+        self._assert_labelled_without_rescoring(payload, {1}, "memsql - nice -10")
+
 
 if __name__ == "__main__":
     unittest.main()

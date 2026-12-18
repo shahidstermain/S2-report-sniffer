@@ -304,6 +304,16 @@ _HOST_CHECK_RULES = (
         "this saved finding reported 0 MB swap for a node with no `free` output; "
         f"swap was not measured. {_NOT_RECOMPUTED}",
     ),
+    (
+        "maxNicePriority",
+        lambda f, _saved: _exact(
+            f.get("remediation"),
+            "Set kernel.sched_rt_runtime_us to 950000 or configure cgroups properly.",
+        ),
+        "this saved finding measured kernel.sched_rt_runtime_us, which is not the "
+        "nice limit; the documented setting is `memsql - nice -10` in "
+        f"/etc/security/limits.conf. {_NOT_RECOMPUTED}",
+    ),
 )
 
 

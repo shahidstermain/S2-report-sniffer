@@ -592,17 +592,21 @@ class _CheckerState:
                     tags={"performance", "storage"}
                 )
 
-            nice = sys_info.get("kernel.sched_rt_runtime_us", "")
-            if nice and str(nice).isdigit() and int(nice) < 950000:
+            limits = (node.get("config") or {}).get("process_limits") or {}
+            nice_soft = limits.get("nice_priority_soft")
+            if isinstance(nice_soft, int) and not isinstance(nice_soft, bool) and nice_soft < 30:
                 self._add(
                     checker_id="maxNicePriority",
                     severity="warning",
                     category="Pre-installation",
-                    title="maxNicePriority is below recommended",
-                    description="RT scheduler runtime might limit SingleStore background tasks.",
-                    evidence=f"Node {host}: {nice}",
-                    remediation="Set kernel.sched_rt_runtime_us to 950000 or configure cgroups properly.",
-                    confidence=0.7,
+                    title=f"memsql nice limit is above -10 on {host}",
+                    description="A nice limit above -10 stops memsqld raising the priority of its threads.",
+                    evidence=(
+                        f"memsqld Max nice priority: nice_priority_soft={nice_soft} "
+                        f"nice_priority_hard={limits.get('nice_priority_hard')} (nice -10 reads 30)"
+                    ),
+                    remediation="Add `memsql - nice -10` to /etc/security/limits.conf and restart memsqld.",
+                    confidence=0.85,
                     nodes=[host],
                     tags={"os-config"}
                 )
