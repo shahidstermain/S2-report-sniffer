@@ -1006,11 +1006,7 @@ class TestLegacyHealthNormalization(unittest.TestCase):
         finally:
             asyncio.run(store.delete_report(rid))
 
-    def test_overview_parses_a_diagnostics_source_once(self):
-        import asyncio
-        from unittest.mock import patch
-        from server import store
-
+    def test_overview_caches_diagnostics_only_for_the_current_payload(self):
         rid = "a0000000-0000-0000-0000-000000000097"
         source = tempfile.TemporaryDirectory()
         self.addCleanup(source.cleanup)
@@ -1022,20 +1018,31 @@ class TestLegacyHealthNormalization(unittest.TestCase):
             "extended_diagnostics": {},
             "import_source_path": source.name,
         }
-        asyncio.run(store.create_report_stub(rid, "empty-diagnostics", 1, "directory"))
-        asyncio.run(store.write_report_payload(rid, payload))
-        try:
-            with patch("parsers.parse_report_directory", return_value={"extended_diagnostics": {}}) as parsed:
-                first = self.client.get(f"/api/reports/{rid}/overview")
-                second = self.client.get(f"/api/reports/{rid}/overview")
-            self.assertEqual(first.status_code, 200)
-            self.assertEqual(second.status_code, 200)
-            self.assertEqual(parsed.call_count, 1)
-            stored = asyncio.run(store.read_report_payload(rid))
-            self.assertEqual(stored["diagnostics_hydration"]["result"], "empty")
-            self.assertEqual(stored["diagnostics_hydration"]["source"], source.name)
-        finally:
-            asyncio.run(store.delete_report(rid))
+        test_store = LocalReportStore(Path(source.name) / "data")
+        asyncio.run(test_store.create_report_stub(rid, "empty-diagnostics", 1, "directory"))
+        populated = {"mv_events_timeline": {"total_count": 2}, "collector_availability": {"events": True}}
+        with patch("server.store", test_store):
+            for diagnostics in ({}, populated):
+                with self.subTest(diagnostics=diagnostics):
+                    asyncio.run(test_store.write_report_payload(rid, dict(payload)))
+                    path = test_store._report_payload_path(rid)
+                    original = path.read_bytes()
+                    with (
+                        patch("parsers.parse_report_directory", return_value={"extended_diagnostics": diagnostics}) as parsed,
+                        patch.object(test_store, "write_report_payload", wraps=test_store.write_report_payload) as write,
+                    ):
+                        for _ in range(2):
+                            response = self.client.get(f"/api/reports/{rid}/overview")
+                            self.assertEqual(response.status_code, 200)
+                            body = response.json()
+                            self.assertEqual(body["diagnostics_ready"], bool(diagnostics))
+                            if diagnostics:
+                                self.assertEqual(body["extended_diagnostics"]["mv_events_timeline"]["total_count"], 2)
+                                self.assertEqual(body["collector_availability"], {"events": True})
+                        parsed.assert_called_once()
+                        write.assert_not_called()
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(asyncio.run(test_store.read_report_payload(rid)), json.loads(original))
 
 
 class TestSecurityHardening(unittest.TestCase):

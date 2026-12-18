@@ -170,6 +170,14 @@ class ReportStore:
         raise NotImplementedError()
 
 
+@dataclass
+class _CachedPayload:
+    mtime: float
+    payload: dict[str, Any]
+    # Derived Overview data belongs to this payload revision, never to report.json.
+    overview_diagnostics: tuple[str, dict] | None = None
+
+
 class LocalReportStore(ReportStore):
     def __init__(self, base_dir: Path | None = None):
         repo_root = Path(os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))).resolve()
@@ -196,7 +204,7 @@ class LocalReportStore(ReportStore):
         self.db_path = self.base_dir / "reports.sqlite"
         self.reports_dir = self.base_dir / "reports"
         self.reports_dir.mkdir(parents=True, exist_ok=True)
-        self._payload_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._payload_cache: dict[str, _CachedPayload] = {}
         self._init_db()
         self._purge_removed_demo_reports()
 
@@ -727,9 +735,28 @@ class LocalReportStore(ReportStore):
         else:
             try:
                 mtime = payload_path.stat().st_mtime
-                self._payload_cache[report_id] = (mtime, payload)
+                self._cache_payload(report_id, mtime, payload)
             except Exception:
                 self._payload_cache.pop(report_id, None)
+
+    def _cache_payload(self, report_id: str, mtime: float, payload: dict) -> None:
+        if report_id not in self._payload_cache and len(self._payload_cache) >= 10:
+            self._payload_cache.pop(next(iter(self._payload_cache)))
+        self._payload_cache[report_id] = _CachedPayload(mtime, payload)
+
+    def get_overview_diagnostics(self, report_id: str, payload: dict, source: str) -> dict | None:
+        """Reuse an in-memory hydration only for the same saved payload and source."""
+        entry = self._payload_cache.get(report_id)
+        if entry is None or entry.payload is not payload or entry.overview_diagnostics is None:
+            return None
+        cached_source, diagnostics = entry.overview_diagnostics
+        return diagnostics if cached_source == source else None
+
+    def cache_overview_diagnostics(self, report_id: str, payload: dict, source: str, diagnostics: dict) -> None:
+        """Discard late results if the report was replaced, evicted or deleted."""
+        entry = self._payload_cache.get(report_id)
+        if entry is not None and entry.payload is payload:
+            entry.overview_diagnostics = (source, diagnostics)
 
     async def read_report_payload(self, report_id: str) -> dict[str, Any] | None:
         payload_path = self._report_payload_path(report_id)
@@ -746,8 +773,8 @@ class LocalReportStore(ReportStore):
             raise ValueError(f"Payload too large ({file_size / 1024 / 1024:.2f}MB); cannot load for in-memory access")
 
         cached = self._payload_cache.get(report_id)
-        if cached is not None and cached[0] == stat.st_mtime:
-            return cached[1]
+        if cached is not None and cached.mtime == stat.st_mtime:
+            return cached.payload
 
         def _read():
             with open(payload_path, "r", encoding="utf-8") as f:
@@ -755,11 +782,7 @@ class LocalReportStore(ReportStore):
 
         data = await asyncio.to_thread(_read)
         if data is not None:
-            # Bound cache size to 10 active reports
-            if len(self._payload_cache) >= 10:
-                oldest = next(iter(self._payload_cache))
-                self._payload_cache.pop(oldest, None)
-            self._payload_cache[report_id] = (stat.st_mtime, data)
+            self._cache_payload(report_id, stat.st_mtime, data)
         return data
 
     async def set_extracted_path(self, report_id: str, path: str) -> None:

@@ -1876,9 +1876,11 @@ async def get_report_overview(report_id: str):
     if not _primary_diagnostics_populated(dx):
         extracted_root = await store.get_extracted_path(report_id)
         source = _hydration_source(payload, extracted_root)
-        # A bundle with no events, CPU, or network data otherwise re-parses the
-        # extracted report on every Overview open, on the event-loop thread.
-        if not _hydration_already_empty(payload, source):
+        # Cache both populated and empty results without altering the shared payload.
+        cached = store.get_overview_diagnostics(report_id, payload, source)
+        if cached is not None:
+            dx = cached
+        elif not _hydration_already_empty(payload, source):
             all_logs = await _load_logs_for_hydration(report_id)
             dx = await asyncio.to_thread(
                 hydrate_extended_diagnostics,
@@ -1888,10 +1890,7 @@ async def get_report_overview(report_id: str):
                 source or None,
                 payload.get("report_name"),
             )
-            if not payload.get("collector_availability") and dx.get("collector_availability"):
-                payload["collector_availability"] = dx["collector_availability"]
-            _remember_hydration(payload, source, dx)
-            await store.write_report_payload(report_id, payload)
+            store.cache_overview_diagnostics(report_id, payload, source, dx)
 
     payload = project_saved_findings(payload)
     hs, hg, crs = _resolve_health_metrics(payload)

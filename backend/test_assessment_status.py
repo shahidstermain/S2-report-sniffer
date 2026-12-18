@@ -231,9 +231,12 @@ class AnalyzedReportScoreTests(unittest.TestCase):
         asyncio.run(server.store.write_report_payload(report_id, payload))
         asyncio.run(server.store.update_report_fields(report_id, {"status": "ready", "health_score": 88}))
         try:
+            path = server.store._report_payload_path(report_id)
+            original = path.read_bytes()
             views = self._views(report_id)
-            # Overview may cache hydrated diagnostics; the score fields must stay as saved.
             saved = asyncio.run(server.store.read_report_payload(report_id))
+            self.assertEqual(original, path.read_bytes())
+            self.assertEqual(json.loads(original), saved)
         finally:
             asyncio.run(server.store.delete_report(report_id))
         self.assertNotIn("assessment_status", saved)
