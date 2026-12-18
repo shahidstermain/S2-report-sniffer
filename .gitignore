@@ -142,3 +142,7 @@ vscode-extension/node_modules/
 vscode-extension/out/
 vscode-extension/*.vsix
 .gstack/
+
+# Local design drafts and agent work logs
+/.superdesign/
+/.superpowers/
