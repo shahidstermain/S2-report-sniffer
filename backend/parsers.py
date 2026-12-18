@@ -4480,14 +4480,15 @@ def resolve_database_disk_usage(payload: dict) -> list:
 def resolve_memory_utilization(payload: dict) -> dict:
     """Return per-node memory utilization, recomputing when missing, empty, or legacy.
 
-    A saved overview built without MV_NODES before ``memory_source`` existed
-    produced engine values from host `free`; those are recomputed on read from
-    the saved nodes and never written back.
+    Memory saved before ``engine_memory_source`` existed may hold host `free`
+    values in engine fields: the minimal overview copied them, and nodes with
+    no MV_NODES row fell back to them. When saved nodes exist, those reports
+    are recomputed on read and never written back.
     """
     existing = payload.get("memory_utilization") or {}
     per_node = existing.get("per_node") or {}
-    if (per_node and payload.get("nodes")
-            and _has_unlabeled_engine_memory(payload.get("cluster_overview") or {})):
+    summary = existing.get("cluster_summary")
+    if payload.get("nodes") and "engine_memory_source" not in (summary if isinstance(summary, dict) else {}):
         computed = extract_memory_utilization_trend(payload["nodes"], resolve_cluster_overview(payload))
         if computed.get("per_node"):
             return computed
@@ -5452,7 +5453,7 @@ def extract_memory_utilization_trend(nodes: list, cluster_overview: dict) -> dic
                 }
             },
             "cluster_summary": {
-                "total_engine_memory_mb": float | None,
+                "total_engine_memory_mb": float | None,  # rows with both engine values
                 "total_used_engine_mb": float | None,
                 "avg_engine_used_pct": float | None,
                 "total_os_memory_mb": float | None,   # each host once
@@ -5549,9 +5550,9 @@ def extract_memory_utilization_trend(nodes: list, cluster_overview: dict) -> dic
     highest_pct = 0.0
     highest_node = ""
     for key, row in per_node.items():
-        if row["engine_max_mb"] is not None:
+        # Same pairing rule as the cluster overview: one missing value would skew the average.
+        if row["engine_max_mb"] is not None and row["engine_used_mb"] is not None:
             total_engine_max = (total_engine_max or 0.0) + row["engine_max_mb"]
-        if row["engine_used_mb"] is not None:
             total_engine_used = (total_engine_used or 0.0) + row["engine_used_mb"]
         engine_pct = row["engine_used_pct"]
         # Count cumulatively so "nodes_over_80pct" includes nodes above 90%.
@@ -5730,7 +5731,9 @@ def build_cluster_overview(mv_nodes: list, parsed_nodes: list) -> dict:
 
     Engine memory totals come only from MV_NODES memory columns and carry
     ``memory_source="MV_NODES"``. Rows without those columns, such as
-    clusterTopology rows, leave engine memory unknown (``None``).
+    clusterTopology rows, leave engine memory unknown (``None``). Totals and
+    ``memory_used_pct`` count only rows that report both MAX_MEMORY_MB and
+    MEMORY_USED_MB; with no such row they stay ``None`` / absent.
     """
     overview = {
         "total_nodes": len(mv_nodes), "leaves": 0, "aggregators": 0,
@@ -5739,6 +5742,7 @@ def build_cluster_overview(mv_nodes: list, parsed_nodes: list) -> dict:
         "total_disk_mb": 0, "available_disk_mb": 0, "total_cpus": 0,
         "version": None, "nodes_detail": [], "availability_groups": set(),
     }
+    memory_rows = 0
     for node in mv_nodes:
         node_type = _normalize_mv_node_type(node)
         if node_type == "LEAF":
@@ -5757,8 +5761,11 @@ def build_cluster_overview(mv_nodes: list, parsed_nodes: list) -> dict:
         )
         if memory_source:
             overview["memory_source"] = memory_source
-        overview["total_memory_mb"] += max_memory_mb or 0
-        overview["used_memory_mb"] += memory_used_mb or 0
+        # A row missing either column would skew used/total, so it stays out of both.
+        if max_memory_mb is not None and memory_used_mb is not None:
+            memory_rows += 1
+            overview["total_memory_mb"] += max_memory_mb
+            overview["used_memory_mb"] += memory_used_mb
         overview["total_disk_mb"] += safe_int(node.get("TOTAL_DATA_DISK_MB", 0))
         overview["available_disk_mb"] += safe_int(node.get("AVAILABLE_DATA_DISK_MB", 0))
         overview["total_cpus"] += safe_int(node.get("NUM_CPUS", 0))
@@ -5843,7 +5850,7 @@ def build_cluster_overview(mv_nodes: list, parsed_nodes: list) -> dict:
     if overview["total_disk_mb"] > 0:
         used_disk = overview["total_disk_mb"] - overview["available_disk_mb"]
         overview["disk_used_pct"] = round(used_disk / overview["total_disk_mb"] * 100, 1)
-    if overview["memory_source"] is None:
+    if not memory_rows:
         overview["total_memory_mb"] = None
         overview["used_memory_mb"] = None
     elif overview["total_memory_mb"] > 0:
@@ -5898,8 +5905,9 @@ def _without_engine_memory(overview: dict) -> dict:
         if isinstance(row, dict) else row
         for row in _as_row_list(overview.get("nodes_detail"))
     ]
-    return {**overview, "total_memory_mb": None, "used_memory_mb": None,
-            "memory_used_pct": None, "memory_source": None, "nodes_detail": details}
+    corrected = {key: value for key, value in overview.items() if key != "memory_used_pct"}
+    return {**corrected, "total_memory_mb": None, "used_memory_mb": None,
+            "memory_source": None, "nodes_detail": details}
 
 
 def resolve_cluster_overview(payload: dict) -> dict:

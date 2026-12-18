@@ -1,8 +1,10 @@
-"""Copy-on-read corrections for saved replication TLS and audit-retention advice.
+"""Copy-on-read corrections for saved findings whose advice or inputs were wrong.
 
-Fresh analyses no longer emit these findings. Reports saved before that change
-still contain the old wording. ``project_saved_findings`` returns a copy with
-that wording replaced. It does not mutate the payload it is given.
+Fresh analyses no longer emit these findings. Reports saved before those changes
+still contain them. ``project_saved_findings`` returns a copy that replaces the
+legacy replication TLS and audit-retention wording, and labels memory findings
+scored against host RAM. It does not mutate the payload it is given and never
+changes scores.
 """
 
 from __future__ import annotations
@@ -57,6 +59,30 @@ _AUDIT_REMEDIATION = (
 REPLICATION_TLS_CRITERION = _TLS_TEXT
 AUDIT_RETENTION_CRITERION = _AUDIT_TEXT
 
+# Before memory provenance, host `free` RAM could land in engine memory fields,
+# and on Kubernetes maximum_memory was compared with host RAM.
+_MEMORY_PRESSURE_THRESHOLDS = {
+    "memoryUtilizationCritical": 90.0,
+    "memoryUtilizationWarning": 80.0,
+}
+_CAPACITY_ID = "usedClusterCapacity"
+_MAX_MEMORY_ID = "maxMemorySettings"
+_LEGACY_OPERATOR_FORMULA = "formula=max(0.80 × RAM, RAM − 10 GB)"
+HOST_MEMORY_NOTE = (
+    "this saved finding scored host memory (`free`) as SingleStore engine "
+    "memory. The stored score was not recomputed."
+)
+KUBERNETES_HOST_RAM_NOTE = (
+    "this saved finding compared the setting with host memory (`free`), which "
+    "is not the Kubernetes pod memory limit. The stored score was not recomputed."
+)
+_CORRECTED_NOTE = "corrected on read. The stored score was not recomputed."
+
+
+def historical_advice_text(finding: dict) -> str:
+    """The sentence shown after "Historical advice:" for a projected finding."""
+    return str(finding.get("historical_note") or _CORRECTED_NOTE)
+
 _REPLACEMENTS = (
     {
         "checker_id": _TLS_ID,
@@ -88,15 +114,18 @@ def project_saved_findings(payload: dict) -> dict:
 
     Matching requires the stable checker ID plus the legacy title, description,
     remediation, grounding criterion, or triage action. A corrected finding that
-    reuses the checker ID is left as it is. Scores are not changed.
+    reuses the checker ID is left as it is. Memory findings are labelled with
+    ``historical_advice`` and ``historical_note`` only when the saved memory
+    evidence shows host RAM was scored. Scores are not changed.
     """
     if not isinstance(payload, dict):
         return {}
     projected = dict(payload)
     recommendations = payload.get("recommendations")
     if isinstance(recommendations, list):
+        host_memory = _HostMemoryEvidence(payload)
         projected["recommendations"] = [
-            _project_finding(item) for item in recommendations
+            host_memory.label(_project_finding(item)) for item in recommendations
         ]
     clusters = payload.get("incident_clusters")
     if isinstance(clusters, list):
@@ -141,6 +170,78 @@ def _project_finding(finding: Any) -> Any:
     copied["triage"] = triage
     copied["historical_advice"] = True
     return copied
+
+
+class _HostMemoryEvidence:
+    """Which saved memory values came from host `free` instead of the engine."""
+
+    def __init__(self, payload: dict) -> None:
+        overview = _as_dict(payload.get("cluster_overview"))
+        memory = _as_dict(payload.get("memory_utilization"))
+        summary = _as_dict(memory.get("cluster_summary"))
+        # Overviews built from node directories before ``memory_source``
+        # existed copied host `free` into every engine field.
+        self.minimal_overview = (
+            "memory_source" not in overview
+            and overview.get("topology_source") == "node_directories"
+        )
+        self.row_pcts: list[float] = []
+        if "engine_memory_source" not in summary:
+            for row in _as_dict(memory.get("per_node")).values():
+                if isinstance(row, dict) and self._row_from_host(row):
+                    pct = _number(row.get("engine_used_pct"))
+                    if pct is not None:
+                        self.row_pcts.append(pct)
+        deployment = str(payload.get("deployment_method") or "").lower()
+        self.kubernetes = "kubernetes" in deployment or "operator" in deployment
+
+    def _row_from_host(self, row: dict) -> bool:
+        if "engine_memory_source" in row:
+            return False
+        used = _number(row.get("engine_used_mb"))
+        maximum = _number(row.get("engine_max_mb"))
+        if used is None or maximum is None:
+            return False
+        if self.minimal_overview:
+            return True
+        return used == _number(row.get("os_used_mb")) and maximum == _number(row.get("os_total_mb"))
+
+    def label(self, finding: Any) -> Any:
+        if not isinstance(finding, dict) or finding.get("historical_note"):
+            return finding
+        note = self._note_for(finding)
+        if note is None:
+            return finding
+        finding["historical_advice"] = True
+        finding["historical_note"] = note
+        return finding
+
+    def _note_for(self, finding: dict) -> str | None:
+        checker_id = str(finding.get("checker_id") or "")
+        evidence = str(finding.get("evidence") or "")
+        threshold = _MEMORY_PRESSURE_THRESHOLDS.get(checker_id)
+        if threshold is not None:
+            if any(pct > threshold for pct in self.row_pcts):
+                return HOST_MEMORY_NOTE
+            return None
+        if checker_id == _CAPACITY_ID:
+            if self.minimal_overview and evidence.startswith("used="):
+                return HOST_MEMORY_NOTE
+            return None
+        if checker_id == _MAX_MEMORY_ID and "RAM=" in evidence:
+            if self.kubernetes or _LEGACY_OPERATOR_FORMULA in evidence:
+                return KUBERNETES_HOST_RAM_NOTE
+        return None
+
+
+def _as_dict(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
 
 
 def _project_cluster(cluster: Any) -> Any:

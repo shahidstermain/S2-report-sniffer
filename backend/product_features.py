@@ -15,7 +15,7 @@ import re
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from finding_presentation import project_saved_findings
+from finding_presentation import historical_advice_text, project_saved_findings
 from superchecker import compute_diff
 
 
@@ -971,7 +971,7 @@ def build_markdown_export(payload: dict[str, Any]) -> str:
             "",
         ])
         if finding.get("historical_advice"):
-            lines.append("Historical advice: corrected on read. The stored score was not recomputed.")
+            lines.append(f"Historical advice: {historical_advice_text(finding)}")
             lines.append("")
     lines.extend(["## Recommended actions"])
     actions = [str(row.get("remediation") or "").strip() for row in findings if row.get("remediation")]
@@ -992,7 +992,7 @@ def build_portable_html(payload: dict[str, Any]) -> str:
     for finding in _sorted_findings(payload)[:100]:
         historical = ""
         if finding.get("historical_advice"):
-            historical = "<div class='action'><b>Historical advice:</b> corrected on read. The stored score was not recomputed.</div>"
+            historical = f"<div class='action'><b>Historical advice:</b> {esc(historical_advice_text(finding))}</div>"
         rows.append(
             "<article class='finding'>"
             f"<div class='finding-head'><span class='severity {esc(str(finding.get('severity') or 'info').lower())}'>{esc(str(finding.get('severity') or 'info').upper())}</span>"

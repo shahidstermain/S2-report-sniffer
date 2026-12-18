@@ -1107,7 +1107,10 @@ class TestDatabaseDiskUsageFallback(unittest.TestCase):
 
     def test_resolve_memory_utilization_prefers_stored(self):
         payload = {
-            "memory_utilization": {"per_node": {"host-1": {"os_used_pct": 42}}},
+            "memory_utilization": {
+                "per_node": {"host-1": {"os_used_pct": 42}},
+                "cluster_summary": {"engine_memory_source": None},
+            },
             "nodes": [{"hostname": "host-2"}],
         }
         resolved = resolve_memory_utilization(payload)

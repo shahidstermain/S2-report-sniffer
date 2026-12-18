@@ -575,6 +575,62 @@ PINNED_UNAFFECTED_PACKET_PROMPT = (
 )
 
 
+def _legacy_host_memory_payload():
+    host_free = {"total_mb": 16000, "used_mb": 15200, "used_pct": 95.0}
+    return {
+        "report_name": "legacy-host-memory",
+        "health_score": 72,
+        "recommendations": [{
+            "id": 1,
+            "checker_id": "memoryUtilizationCritical",
+            "severity": "critical",
+            "title": "Critical memory pressure heuristic (1 node >90% of maximum_memory)",
+            "evidence": "Nodes: host-a: 95.0%",
+            "risk_score": 88,
+            "nodes": ["host-a"],
+        }],
+        "nodes": [{"hostname": "host-a", "role": "MA", "metrics": {"memory": host_free}, "free": host_free}],
+        "cluster_overview": {
+            "topology_source": "node_directories",
+            "total_memory_mb": 16000, "used_memory_mb": 15200, "memory_used_pct": 95.0,
+            "nodes_detail": [{"ip_addr": "host-a", "type": "MA", "max_memory_mb": 16000, "memory_used_mb": 15200}],
+        },
+        "memory_utilization": {
+            "per_node": {"host-a": {
+                "engine_used_mb": 15200.0, "engine_max_mb": 16000.0, "engine_used_pct": 95.0,
+                "os_total_mb": 16000.0, "os_used_mb": 15200.0, "os_used_pct": 95.0,
+            }},
+            "cluster_summary": {
+                "avg_engine_used_pct": 95.0, "highest_utilization_pct": 95.0,
+                "highest_utilization_node": "host-a", "nodes_over_90pct": 1, "nodes_over_80pct": 1,
+            },
+        },
+    }
+
+
+class TestHostMemoryInExports(unittest.TestCase):
+    def test_glean_packet_does_not_print_host_ram_as_maximum_memory(self):
+        payload = _legacy_host_memory_payload()
+        original = copy.deepcopy(payload)
+        packet = build_glean_packet(payload, report_id="00000000-0000-0000-0000-000000000002")
+        self.assertEqual(original, payload)
+        self.assertEqual({"filename", "markdown", "prompt"}, set(packet))
+        self.assertNotIn("Memory vs maximum_memory", packet["markdown"])
+        self.assertIn("host memory", packet["markdown"])
+
+    def test_ai_export_uses_resolved_memory(self):
+        payload = _legacy_host_memory_payload()
+        exported = build_ai_export_json(payload, report_id="00000000-0000-0000-0000-000000000002")
+        memory = exported["capacity_and_vitals"]["memory_utilization"]
+        self.assertIsNone(memory["per_node"]["host-a"]["engine_used_pct"])
+        self.assertEqual(95.0, memory["per_node"]["host-a"]["os_used_pct"])
+        self.assertIsNone(memory["cluster_summary"]["avg_engine_used_pct"])
+        finding = exported["top_findings"][0]
+        self.assertTrue(finding["historical_advice"])
+        self.assertIn("host memory", finding["historical_note"])
+        self.assertEqual(88, finding["risk_score"])
+
+
 class TestSavedAdviceInGleanPacket(unittest.TestCase):
     def test_unaffected_glean_packet_output_is_unchanged(self):
         payload = copy.deepcopy(SAMPLE_PAYLOAD)

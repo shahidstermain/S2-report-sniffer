@@ -273,5 +273,128 @@ class ProjectSavedFindingsTests(unittest.TestCase):
         self.assertNotIn("historical_advice", projected["recommendations"][0])
 
 
+def _memory_finding(finding_id, checker_id, severity, evidence, nodes, risk):
+    return {
+        "id": finding_id,
+        "checker_id": checker_id,
+        "severity": severity,
+        "category": "Memory",
+        "title": f"{checker_id} saved title",
+        "description": "Saved description.",
+        "evidence": evidence,
+        "remediation": "Saved remediation.",
+        "risk_score": risk,
+        "nodes": nodes,
+    }
+
+
+def _legacy_host_memory_payload():
+    """Saved before memory provenance: engine fields copied from host `free`."""
+    return {
+        "health_score": 58,
+        "health_grade": "D",
+        "cluster_risk_score": 42,
+        "deployment_method": "Kubernetes Operator",
+        "cluster_overview": {
+            "topology_source": "node_directories",
+            "total_memory_mb": 32000, "used_memory_mb": 28800, "memory_used_pct": 90.0,
+            "nodes_detail": [
+                {"ip_addr": "leaf-1", "max_memory_mb": 16000, "memory_used_mb": 15200},
+                {"ip_addr": "leaf-2", "max_memory_mb": 16000, "memory_used_mb": 13600},
+            ],
+        },
+        "memory_utilization": {
+            "per_node": {
+                "leaf-1": {"engine_used_mb": 15200.0, "engine_max_mb": 16000.0, "engine_used_pct": 95.0,
+                           "os_used_mb": 15200.0, "os_total_mb": 16000.0, "os_used_pct": 95.0},
+                "leaf-2": {"engine_used_mb": 13600.0, "engine_max_mb": 16000.0, "engine_used_pct": 85.0,
+                           "os_used_mb": 13600.0, "os_total_mb": 16000.0, "os_used_pct": 85.0},
+            },
+            "cluster_summary": {"avg_engine_used_pct": 90.0, "nodes_over_90pct": 1, "nodes_over_80pct": 2},
+        },
+        "recommendations": [
+            _memory_finding(1, "memoryUtilizationCritical", "critical",
+                            "Nodes: leaf-1: 95.0% (highest=95.0% on leaf-1)", ["leaf-1"], 88),
+            _memory_finding(2, "memoryUtilizationWarning", "warning",
+                            "highest=95.0% on leaf-1 avg=87.5%", ["leaf-1"], 60),
+            _memory_finding(3, "usedClusterCapacity", "warning",
+                            "used=27.3 GB total_allocated=31.2 GB (87.5%)", [], 55),
+            _memory_finding(4, "maxMemorySettings", "warning",
+                            "maximum_memory=14.6 GB RAM=15.6 GB ratio=93.8% ceiling=12.5 GB "
+                            "formula=max(0.80 × RAM, RAM − 10 GB) recommended<=12GB",
+                            ["leaf-1"], 50),
+            _memory_finding(5, "swapUsage", "warning", "swap_used_pct=8.2%", ["leaf-1"], 40),
+        ],
+    }
+
+
+class ProjectHostMemoryFindingsTests(unittest.TestCase):
+    def test_legacy_host_memory_findings_are_labelled_without_rescoring(self):
+        payload = _legacy_host_memory_payload()
+        original = copy.deepcopy(payload)
+        projected = project_saved_findings(payload)
+
+        self.assertEqual(original, payload)
+        self.assertEqual((58, "D", 42), (
+            projected["health_score"], projected["health_grade"], projected["cluster_risk_score"]
+        ))
+        by_id = {row["id"]: row for row in projected["recommendations"]}
+        for finding_id in (1, 2, 3, 4):
+            saved = original["recommendations"][finding_id - 1]
+            row = by_id[finding_id]
+            self.assertTrue(row["historical_advice"], row["checker_id"])
+            self.assertIn("host memory", row["historical_note"])
+            for key in ("id", "checker_id", "severity", "evidence", "risk_score", "title", "nodes"):
+                self.assertEqual(saved[key], row[key])
+        self.assertIn("Kubernetes pod memory limit", by_id[4]["historical_note"])
+        self.assertEqual(original["recommendations"][4], by_id[5])
+        self.assertNotIn("historical_advice", by_id[5])
+
+    def test_projection_is_idempotent(self):
+        once = project_saved_findings(_legacy_host_memory_payload())
+        self.assertEqual(once, project_saved_findings(once))
+
+    def test_fresh_payload_with_memory_provenance_is_untouched(self):
+        payload = _legacy_host_memory_payload()
+        payload["deployment_method"] = "Linux (sdb-deploy)"
+        payload["cluster_overview"] = {**payload["cluster_overview"], "memory_source": "MV_NODES"}
+        payload["memory_utilization"]["cluster_summary"]["engine_memory_source"] = "MV_NODES"
+        for row in payload["memory_utilization"]["per_node"].values():
+            row["engine_memory_source"] = "MV_NODES"
+        payload["recommendations"][3]["evidence"] = (
+            "maximum_memory=14.6 GB RAM=15.6 GB ratio=93.8% ceiling=14.2 GB "
+            "formula=max(0.91 × RAM − 1 MB, RAM − 10 GB) recommended<=14GB"
+        )
+        projected = project_saved_findings(payload)
+        self.assertEqual(payload["recommendations"], projected["recommendations"])
+        for row in projected["recommendations"]:
+            self.assertNotIn("historical_advice", row)
+
+    def test_legacy_engine_values_from_mv_nodes_are_not_labelled(self):
+        payload = _legacy_host_memory_payload()
+        payload["deployment_method"] = "Linux (sdb-deploy)"
+        payload["cluster_overview"]["topology_source"] = "mv_nodes"
+        payload["recommendations"][3]["evidence"] = (
+            "maximum_memory=14.6 GB RAM=15.6 GB ratio=93.8% ceiling=14.2 GB "
+            "formula=max(0.91 × RAM − 1 MB, RAM − 10 GB) recommended<=14GB"
+        )
+        for row in payload["memory_utilization"]["per_node"].values():
+            row["os_total_mb"] = 64000.0
+            row["os_used_mb"] = 20000.0
+        projected = project_saved_findings(payload)
+        self.assertEqual(payload["recommendations"], projected["recommendations"])
+
+    def test_legacy_mv_nodes_report_labels_only_rows_that_fell_back_to_host_ram(self):
+        payload = _legacy_host_memory_payload()
+        payload["cluster_overview"]["topology_source"] = "mv_nodes"
+        payload["memory_utilization"]["per_node"]["leaf-1"]["os_total_mb"] = 64000.0
+        payload["memory_utilization"]["per_node"]["leaf-1"]["os_used_mb"] = 20000.0
+        projected = project_saved_findings(payload)
+        by_id = {row["id"]: row for row in projected["recommendations"]}
+        self.assertNotIn("historical_advice", by_id[1])
+        self.assertTrue(by_id[2]["historical_advice"])
+        self.assertNotIn("historical_advice", by_id[3])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,12 +16,15 @@ from parsers import (
     build_cluster_overview_from_topology,
     build_minimal_cluster_overview,
     ensure_supported_archive_format,
+    extract_memory_utilization_trend,
     infer_deployment_method,
     parse_cluster_topology,
     parse_report_archive_streaming,
     parse_report_directory,
     parse_sdb_json_table,
     read_stdout,
+    resolve_cluster_overview,
+    resolve_memory_utilization,
 )
 from product_features import anonymize_report
 
@@ -515,6 +518,98 @@ class TestMemoryProvenance(unittest.TestCase):
         self.assertEqual(parsed["deployment_method"], "Kubernetes Operator")
         emitted = {f["checker_id"] for f in parsed["recommendations"]}
         self.assertNotIn("maxMemorySettings", emitted)
+
+    def test_rows_without_memory_columns_do_not_count_toward_totals(self):
+        mv_nodes = [
+            {"ID": 1, "IP_ADDR": "ma", "TYPE": "MA", "STATE": "online",
+             "MAX_MEMORY_MB": 8000, "MEMORY_USED_MB": 4000},
+            {"ID": 2, "IP_ADDR": "leaf-a", "TYPE": "LEAF", "STATE": "online", "MEMORY_USED_MB": 3000},
+            {"ID": 3, "IP_ADDR": "leaf-b", "TYPE": "LEAF", "STATE": "online"},
+        ]
+        overview = build_cluster_overview(mv_nodes, [])
+        self.assertEqual("MV_NODES", overview["memory_source"])
+        self.assertEqual(8000, overview["total_memory_mb"])
+        self.assertEqual(4000, overview["used_memory_mb"])
+        self.assertEqual(50.0, overview["memory_used_pct"])
+        unpaired = build_cluster_overview(mv_nodes[1:], [])
+        self.assertIsNone(unpaired["total_memory_mb"])
+        self.assertIsNone(unpaired["used_memory_mb"])
+        self.assertNotIn("memory_used_pct", unpaired)
+
+    def test_summary_average_uses_only_rows_with_both_engine_values(self):
+        overview = {"nodes_detail": [
+            {"ip_addr": "ma", "max_memory_mb": 8000, "memory_used_mb": 4000, "memory_source": "MV_NODES"},
+            {"ip_addr": "leaf-a", "max_memory_mb": None, "memory_used_mb": 3000, "memory_source": "MV_NODES"},
+            {"ip_addr": "leaf-b", "max_memory_mb": 8000, "memory_used_mb": None, "memory_source": "MV_NODES"},
+        ]}
+        summary = extract_memory_utilization_trend([], overview)["cluster_summary"]
+        self.assertEqual(50.0, summary["avg_engine_used_pct"])
+        self.assertEqual(8000.0, summary["total_engine_memory_mb"])
+        self.assertEqual(4000.0, summary["total_used_engine_mb"])
+
+    def test_read_time_overview_correction_omits_memory_used_pct_like_fresh_builds(self):
+        legacy = {
+            "topology_source": "node_directories",
+            "total_memory_mb": 16000, "used_memory_mb": 15200, "memory_used_pct": 95.0,
+            "nodes_detail": [{"ip_addr": "host-a", "max_memory_mb": 16000, "memory_used_mb": 15200}],
+        }
+        corrected = resolve_cluster_overview({"cluster_overview": legacy})
+        fresh = build_minimal_cluster_overview([{"hostname": "host-a", "role": "MA"}])
+        self.assertNotIn("memory_used_pct", corrected)
+        self.assertNotIn("memory_used_pct", fresh)
+        self.assertEqual(95.0, legacy["memory_used_pct"])
+
+    def test_colliding_host_port_keys_keep_every_engine_row(self):
+        overview = {"nodes_detail": [
+            {"id": "1", "ip_addr": "host1", "port": 3306, "max_memory_mb": 8000, "memory_used_mb": 4000},
+            {"id": "2", "ip_addr": "host1", "port": 3307, "max_memory_mb": 6000, "memory_used_mb": 600},
+            {"id": "3", "ip_addr": "host1", "port": 3306, "max_memory_mb": 4000, "memory_used_mb": 3800},
+        ]}
+        nodes = [{"hostname": "host1", "free": {"total_mb": 16000, "used_mb": 8000}}]
+        mu = extract_memory_utilization_trend(nodes, overview)
+        per_node = mu["per_node"]
+        self.assertEqual({"host1:3306", "host1:3307", "host1:3306#"}, set(per_node))
+        self.assertEqual(50.0, per_node["host1:3306"]["engine_used_pct"])
+        self.assertEqual(95.0, per_node["host1:3306#"]["engine_used_pct"])
+        self.assertEqual({"host1"}, {row["host"] for row in per_node.values()})
+        self.assertEqual(16000.0, mu["cluster_summary"]["total_os_memory_mb"])
+
+    def test_saved_memory_without_provenance_is_recomputed_on_read(self):
+        host2_free = {"total_mb": 16000, "used_mb": 15200}
+        payload = {
+            "nodes": [
+                {"hostname": "host1", "free": {"total_mb": 16000, "used_mb": 8000}},
+                {"hostname": "host2", "free": host2_free, "metrics": {"memory": host2_free}},
+            ],
+            "cluster_overview": {"topology_source": "mv_nodes", "nodes_detail": [
+                {"id": "1", "ip_addr": "host1", "max_memory_mb": 8000, "memory_used_mb": 4000},
+            ]},
+            "memory_utilization": {
+                "per_node": {
+                    "host1": {"engine_used_pct": 50.0, "engine_used_mb": 4000.0, "engine_max_mb": 8000.0},
+                    "host2": {"engine_used_pct": 95.0, "engine_used_mb": 15200.0, "engine_max_mb": 16000.0},
+                },
+                "cluster_summary": {"nodes_over_90pct": 1},
+            },
+        }
+        saved = json.dumps(payload, sort_keys=True)
+        resolved = resolve_memory_utilization(payload)
+        self.assertEqual(saved, json.dumps(payload, sort_keys=True))
+        self.assertEqual(50.0, resolved["per_node"]["host1"]["engine_used_pct"])
+        self.assertIsNone(resolved["per_node"]["host2"]["engine_used_pct"])
+        self.assertEqual(95.0, resolved["per_node"]["host2"]["os_used_pct"])
+        self.assertEqual(0, resolved["cluster_summary"]["nodes_over_90pct"])
+
+    def test_saved_memory_with_provenance_is_returned_as_saved(self):
+        payload = {
+            "nodes": [{"hostname": "host1", "free": {"total_mb": 16000, "used_mb": 8000}}],
+            "cluster_overview": {"memory_source": "MV_NODES", "nodes_detail": []},
+            "memory_utilization": {
+                "per_node": {"host1": {"engine_used_pct": 50.0, "engine_memory_source": "MV_NODES"}},
+                "cluster_summary": {"engine_memory_source": "MV_NODES"},
+            },
+        }
+        self.assertIs(payload["memory_utilization"], resolve_memory_utilization(payload))
 
     def test_self_managed_maximum_memory_is_still_checked_against_host_ram(self):
         root = Path(tempfile.mkdtemp(prefix="s2rs_mem_linux_"))

@@ -10,6 +10,7 @@ import json
 import tarfile
 import tempfile
 import uuid
+import zipfile
 from pathlib import Path
 from unittest.mock import patch, AsyncMock, MagicMock
 from fastapi.testclient import TestClient
@@ -44,7 +45,8 @@ TEST_DATA_DIR = tempfile.mkdtemp(prefix="s2rs_test_")
 with patch.dict('os.environ', {'MONGO_URL': 'mongodb://localhost:27017', 'S2RS_DATA_DIR': TEST_DATA_DIR}):
     from server import _parse_report_background, app, store
 
-from test_report_parsing_regressions import write_memory_fixture
+from storage import LocalReportStore
+from test_report_parsing_regressions import write_max_memory_fixture, write_memory_fixture
 
 
 class TestRemovedRoutes(unittest.TestCase):
@@ -1435,13 +1437,22 @@ class TestMemoryProvenanceApi(unittest.TestCase):
             "risk_score": 88,
             "nodes": ["host-a"],
         }
+        capacity = {
+            "id": 2,
+            "checker_id": "usedClusterCapacity",
+            "severity": "critical",
+            "title": "Licensed memory capacity utilization at 95.0% of allocated",
+            "evidence": "used=14.8 GB total_allocated=15.6 GB (95.0%)",
+            "risk_score": 80,
+            "nodes": [],
+        }
         payload = {
             "report_name": "legacy-minimal",
             "status": "ready",
             "health_score": 72,
             "health_grade": "C",
             "cluster_risk_score": 28,
-            "recommendations": [finding],
+            "recommendations": [finding, capacity],
             "nodes": [{"hostname": "host-a", "role": "MA", "metrics": {"memory": host_free}, "free": host_free}],
             "cluster_overview": {
                 "topology_source": "node_directories",
@@ -1469,6 +1480,8 @@ class TestMemoryProvenanceApi(unittest.TestCase):
         try:
             overview = self.client.get(f"/api/reports/{rid}/overview")
             nodes = self.client.get(f"/api/reports/{rid}/nodes")
+            glean = self.client.get(f"/api/reports/{rid}/export/glean")
+            exported = self.client.get(f"/api/reports/{rid}/export/json")
             after = stored_path.read_bytes()
         finally:
             asyncio.run(store.delete_report(rid))
@@ -1478,7 +1491,7 @@ class TestMemoryProvenanceApi(unittest.TestCase):
         co = body["cluster_overview"]
         self.assertIsNone(co["total_memory_mb"])
         self.assertIsNone(co["used_memory_mb"])
-        self.assertIsNone(co["memory_used_pct"])
+        self.assertIsNone(co.get("memory_used_pct"))
         self.assertIsNone(co["nodes_detail"][0]["max_memory_mb"])
         self.assertIsNone(nodes.json()["cluster_overview"]["nodes_detail"][0]["memory_used_mb"])
         row = body["memory_utilization"]["per_node"]["host-a"]
@@ -1488,7 +1501,150 @@ class TestMemoryProvenanceApi(unittest.TestCase):
         self.assertEqual(72, body["health_score"])
         self.assertEqual("C", body["health_grade"])
         self.assertEqual(28, body["cluster_risk_score"])
-        self.assertEqual(["memoryUtilizationCritical"], [r["checker_id"] for r in body["recommendations"]])
+        recs = {r["checker_id"]: r for r in body["recommendations"]}
+        self.assertEqual({"memoryUtilizationCritical", "usedClusterCapacity"}, set(recs))
+        for checker_id, stored in (("memoryUtilizationCritical", finding), ("usedClusterCapacity", capacity)):
+            rec = recs[checker_id]
+            self.assertTrue(rec["historical_advice"])
+            self.assertIn("host memory", rec["historical_note"])
+            for key in ("id", "severity", "evidence", "risk_score"):
+                self.assertEqual(stored[key], rec[key])
+
+        self.assertEqual(200, glean.status_code, glean.text)
+        markdown = glean.json()["markdown"]
+        self.assertNotIn("Memory vs maximum_memory", markdown)
+        self.assertIn("host memory", markdown)
+        self.assertEqual(200, exported.status_code, exported.text)
+        vitals = exported.json()["capacity_and_vitals"]["memory_utilization"]
+        self.assertIsNone(vitals["per_node"]["host-a"]["engine_used_pct"])
+        self.assertIsNone(vitals["cluster_summary"]["avg_engine_used_pct"])
+        top = {f["checker_id"]: f for f in exported.json()["top_findings"]}
+        self.assertTrue(top["memoryUtilizationCritical"]["historical_advice"])
+        self.assertIn("host memory", top["memoryUtilizationCritical"]["historical_note"])
+
+    def test_legacy_mv_nodes_report_recomputes_unmatched_host_ram_rows_on_read(self):
+        from server import store
+
+        rid = "c0000000-0000-0000-0000-0000000000b3"
+        host2_free = {"total_mb": 16000, "used_mb": 15200, "used_pct": 95.0}
+        finding = {
+            "id": 1,
+            "checker_id": "memoryUtilizationCritical",
+            "severity": "critical",
+            "title": "Critical memory pressure heuristic (1 node >90% of maximum_memory)",
+            "evidence": "Nodes: host2: 95.0%",
+            "risk_score": 88,
+            "nodes": ["host2"],
+        }
+        payload = {
+            "report_name": "legacy-mv-nodes",
+            "status": "ready",
+            "health_score": 70,
+            "health_grade": "C",
+            "cluster_risk_score": 30,
+            "recommendations": [finding],
+            "nodes": [
+                {"hostname": "host1", "role": "MA",
+                 "metrics": {"memory": {"total_mb": 16000, "used_mb": 8000}},
+                 "free": {"total_mb": 16000, "used_mb": 8000}},
+                {"hostname": "host2", "role": "LEAF", "metrics": {"memory": host2_free}, "free": host2_free},
+            ],
+            "cluster_overview": {
+                "topology_source": "mv_nodes",
+                "total_nodes": 1, "aggregators": 1, "leaves": 0,
+                "total_memory_mb": 8000, "used_memory_mb": 4000, "memory_used_pct": 50.0,
+                "nodes_detail": [{
+                    "id": "1", "ip_addr": "host1", "port": 3306, "type": "MA",
+                    "max_memory_mb": 8000, "memory_used_mb": 4000, "table_memory_used_mb": 1000,
+                }],
+            },
+            "memory_utilization": {
+                "per_node": {
+                    "host1": {"engine_used_mb": 4000.0, "engine_max_mb": 8000.0, "engine_used_pct": 50.0,
+                              "os_total_mb": 16000.0, "os_used_mb": 8000.0, "os_used_pct": 50.0},
+                    "host2": {"engine_used_mb": 15200.0, "engine_max_mb": 16000.0, "engine_used_pct": 95.0,
+                              "os_total_mb": 16000.0, "os_used_mb": 15200.0, "os_used_pct": 95.0},
+                },
+                "cluster_summary": {"avg_engine_used_pct": 80.8, "nodes_over_90pct": 1, "nodes_over_80pct": 1,
+                                    "highest_utilization_node": "host2", "highest_utilization_pct": 95.0},
+            },
+            "extended_diagnostics": {"mv_events_timeline": {"total_count": 1}},
+        }
+        asyncio.run(store.create_report_stub(rid, "legacy-mv-nodes", 1, "directory"))
+        asyncio.run(store.write_report_payload(rid, payload))
+        stored_path = store._report_payload_path(rid)
+        before = stored_path.read_bytes()
+        try:
+            overview = self.client.get(f"/api/reports/{rid}/overview")
+            after = stored_path.read_bytes()
+        finally:
+            asyncio.run(store.delete_report(rid))
+
+        self.assertEqual(before, after)
+        body = overview.json()
+        per_node = body["memory_utilization"]["per_node"]
+        self.assertEqual(50.0, per_node["host1"]["engine_used_pct"])
+        self.assertEqual("MV_NODES", per_node["host1"]["engine_memory_source"])
+        self.assertIsNone(per_node["host2"]["engine_used_pct"])
+        self.assertIsNone(per_node["host2"]["engine_memory_source"])
+        self.assertEqual(95.0, per_node["host2"]["os_used_pct"])
+        self.assertEqual(0, body["memory_utilization"]["cluster_summary"]["nodes_over_90pct"])
+        rec = body["recommendations"][0]
+        self.assertTrue(rec["historical_advice"])
+        self.assertEqual(88, rec["risk_score"])
+        self.assertEqual("Nodes: host2: 95.0%", rec["evidence"])
+        self.assertEqual((70, "C", 30), (body["health_score"], body["health_grade"], body["cluster_risk_score"]))
+
+
+class TestArchiveDeploymentInference(unittest.TestCase):
+    """The worker keeps the parser's deployment fields; the scratch tree is gone by then."""
+
+    def test_archive_upload_saves_the_deployment_that_scoring_used(self):
+        import server as srv
+
+        for anonymize in (True, False):
+            with self.subTest(anonymize=anonymize), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                report = write_max_memory_fixture(root / "src" / "report", kubernetes=True)
+                (report / "kube-metadata" / "pods.json").write_text("{}")
+                archive = root / "report.zip"
+                with zipfile.ZipFile(archive, "w") as zf:
+                    for path in sorted(report.rglob("*")):
+                        if path.is_file():
+                            zf.write(path, path.relative_to(report.parent))
+                upload_dir = root / "uploads"
+                upload_dir.mkdir()
+                store = LocalReportStore(root / "data")
+                with patch.object(srv, "store", store), patch.object(srv, "UPLOAD_DIR", upload_dir):
+                    srv._upload_counts.clear()
+                    client = TestClient(srv.app, raise_server_exceptions=False)
+                    response = client.post(
+                        f"/api/reports/upload?anonymize={str(anonymize).lower()}",
+                        files={"file": ("report.zip", archive.read_bytes(), "application/zip")},
+                    )
+                    self.assertEqual(200, response.status_code, response.text)
+                    report_id = response.json()["id"]
+
+                    async def run_job():
+                        claimed = await store.claim_analysis_job("test-worker", lease_seconds=60)
+                        self.assertEqual(report_id, claimed["report_id"])
+                        self.assertTrue(await srv._run_analysis_job(report_id, claimed["request"]))
+                        payload = await store.read_report_payload(report_id)
+                        fields = await store.get_report_fields(
+                            report_id,
+                            fields=["deployment_method", "deployment_confidence", "deployment_signals"],
+                        )
+                        await store.delete_report(report_id)
+                        return payload, fields
+
+                    payload, fields = asyncio.run(run_job())
+
+                self.assertEqual("Kubernetes Operator", payload["deployment_method"])
+                self.assertIn("collector:kube-metadata", payload["deployment_signals"])
+                self.assertEqual("Kubernetes Operator", fields["deployment_method"])
+                self.assertIn("collector:kube-metadata", str(fields["deployment_signals"]))
+                emitted = {r["checker_id"] for r in payload["recommendations"]}
+                self.assertNotIn("maxMemorySettings", emitted)
 
 
 if __name__ == "__main__":

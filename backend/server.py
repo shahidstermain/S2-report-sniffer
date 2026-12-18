@@ -1447,7 +1447,17 @@ async def _parse_report_background(
                 parsed.get("report_root"),
             )
 
-        deployment = await loop.run_in_executor(None, _infer_deployment)
+        # The parser infers deployment from the report tree before scoring. An
+        # archive's scratch tree is gone by now, so re-inferring would drop
+        # tree-only signals such as kube-metadata and disagree with the scores.
+        if parsed.get("deployment_method"):
+            deployment = {
+                "method": parsed.get("deployment_method"),
+                "confidence": parsed.get("deployment_confidence"),
+                "signals": parsed.get("deployment_signals"),
+            }
+        else:
+            deployment = await loop.run_in_executor(None, _infer_deployment)
         deployment_method = deployment.get("method")
         deployment_confidence = deployment.get("confidence")
         deployment_signals = deployment.get("signals")
@@ -2021,6 +2031,7 @@ async def get_report_triage(report_id: str):
             "recommended_action": triage.get("recommended_action", ""),
             "risk_score": rec.get("risk_score", 0),
             **({"historical_advice": True} if rec.get("historical_advice") else {}),
+            **({"historical_note": rec["historical_note"]} if rec.get("historical_note") else {}),
             "cluster_id": triage.get("cluster_id"),
             "nodes": rec.get("nodes", []),
         }

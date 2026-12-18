@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-from finding_presentation import project_saved_findings
+from finding_presentation import historical_advice_text, project_saved_findings
+from parsers import resolve_cluster_overview, resolve_memory_utilization
 
 # ---------------------------------------------------------------------------
 # Finding helpers (canonical finding types for RCA)
@@ -1634,13 +1635,30 @@ def _build_glean_prompt(
     )
 
 
+def _with_resolved_memory(payload: dict[str, Any]) -> dict[str, Any]:
+    """Apply the API's read-time overview and memory resolution to an export copy.
+
+    Findings must be projected first: the projection reads the saved memory
+    values to tell which ones came from host `free`.
+    """
+    resolved = dict(payload)
+    if payload.get("cluster_overview"):
+        resolved["cluster_overview"] = resolve_cluster_overview(payload)
+    memory = resolve_memory_utilization(resolved)
+    if payload.get("memory_utilization") or memory.get("per_node"):
+        resolved["memory_utilization"] = memory
+    return resolved
+
+
 def build_glean_packet(payload: dict[str, Any], report_id: str = "") -> dict[str, str]:
     """
     Build a whole-report Markdown packet for handoff into Glean Chat.
 
     Returns ``{filename, markdown, prompt}``. No network calls; local-only.
     """
-    normalized = normalize_export_json_payload(project_saved_findings(payload or {}))
+    normalized = _with_resolved_memory(
+        normalize_export_json_payload(project_saved_findings(payload or {}))
+    )
     clusters = resolve_incident_clusters(normalized)
     recs = [r for r in (normalized.get("recommendations") or []) if isinstance(r, dict)]
     top_findings = sorted(
@@ -1762,9 +1780,7 @@ def build_glean_packet(payload: dict[str, Any], report_id: str = "") -> dict[str
         elif rec.get("doc_link"):
             lines.append(f"- Doc: {rec.get('doc_link')}")
         if rec.get("historical_advice"):
-            lines.append(
-                "- Historical advice: corrected on read. The stored score was not recomputed."
-            )
+            lines.append(f"- Historical advice: {historical_advice_text(rec)}")
         lines.append("")
 
     lines += ["## Incident clusters", ""]
@@ -1974,7 +1990,9 @@ def build_ai_export_json(payload: dict[str, Any], report_id: str = "") -> dict[s
     active workload contention, log patterns, and system events. Suitable for
     Glean Chat, Claude, ChatGPT, or autonomous diagnostic subagents.
     """
-    normalized = normalize_export_json_payload(project_saved_findings(payload or {}))
+    normalized = _with_resolved_memory(
+        normalize_export_json_payload(project_saved_findings(payload or {}))
+    )
     clusters = resolve_incident_clusters(normalized)
     recs = [r for r in (normalized.get("recommendations") or []) if isinstance(r, dict)]
 
@@ -2102,6 +2120,8 @@ def build_ai_export_json(payload: dict[str, Any], report_id: str = "") -> dict[s
         })
         if r.get("historical_advice"):
             ai_findings[-1]["historical_advice"] = True
+        if r.get("historical_note"):
+            ai_findings[-1]["historical_note"] = r["historical_note"]
 
     detected_patterns = [
         p for p in (normalized.get("detected_log_patterns") or []) if isinstance(p, dict)
