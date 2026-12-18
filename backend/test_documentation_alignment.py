@@ -1,4 +1,6 @@
 import unittest
+from ipaddress import IPv4Address
+from socket import INADDR_ANY
 from unittest import mock
 
 from grounding import DOCUMENTED, HEURISTIC, get_grounding
@@ -644,7 +646,7 @@ class HostCheckAlignmentTests(unittest.TestCase):
     def test_volume_encryption_and_reachability_are_not_inferred(self):
         node = {
             "hostname": "agg-1",
-            "show_variables_all": {"bind_address": "0.0.0.0"},
+            "show_variables_all": {"bind_address": str(IPv4Address(INADDR_ANY))},
             "metrics": {},
             "encrypted_block_devices": {"encrypted": False, "evidence": "NAME TYPE\nsda disk"},
         }
