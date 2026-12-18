@@ -26,22 +26,20 @@ Turn large `sdb-report` bundles into a focused investigation workspace—locally
 
 | Platform | Package | Download |
 |---|---|---|
-| **macOS — Apple Silicon** | M1, M2, M3, M4 (`S2.Report.Sniffer-1.2.18-arm64.dmg`) | **[Download v1.2.18](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.18)** |
+| **macOS — Apple Silicon** | M1, M2, M3, M4 (`S2 Report Sniffer-1.2.20-arm64.dmg`) | **[Download v1.2.20](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.20)** |
 
 > [!NOTE]
 > Current releases target Apple Silicon Macs only and are unsigned community builds. Control-click the app and choose **Open** on first launch. Verify the DMG against the `SHA256SUMS-mac-arm64` file attached to the release.
 
-### What's new in 1.2.18
+### What's new in 1.2.20
 
-- **Dashboard redesign:** grouped sidebar (Triage, Cluster, Workload, Tools), sticky context bar, command palette (Cmd-K), and keyboard navigation on the report list.
-- **Nothing cut off:** every row the parser saves is reachable through pagination ("Showing X–Y of N", page-size selector), expandable text, and range sliders on long charts. The report list loads every saved report.
-- **Anonymisation is opt-in:** "Anonymise cluster report" is off by default for each upload and import.
-- **Duplicate notice:** submitting a SingleStore Cluster Report that matches one already analyzed shows a toast and an inline notice; the earlier analysis is replaced when the new one is ready.
-- **Fixes:** a timezone-less `MV_EVENTS` timestamp on an offline leaf no longer crashes analysis, tracelog sampling no longer drops early nodes, and missing counts show `—` instead of `0`.
+- **Dashboard content restored:** pagination, duplicate replacement, and the anonymization option from 1.2.18 are back in the build.
+- **Safer defaults:** local path imports need `S2RS_IMPORT_ALLOWED_PATHS`, log-search regex is bounded, and the backend listens on `127.0.0.1` unless `BIND` is set.
+- **Anonymization is opt-in:** "Anonymise cluster report" is off by default for each upload and import.
 
-Caveats: parser memory caps are unchanged, so large reports still sample tracelogs. Reports imported before 1.2.18 keep 50 backup-history rows until imported again. A report submitted earlier with replacement turned off has no fingerprint, so a later copy is not detected as a duplicate.
+Caveats: packaged-app imports from a typed local path are refused until `S2RS_IMPORT_ALLOWED_PATHS` lists the folder. Reports imported before 1.2.18 keep 50 backup-history rows until imported again.
 
-See the [v1.2.18 release notes](docs/releases/v1.2.18.md) and [all releases](https://github.com/shahidstermain/S2-report-sniffer/releases) for checksums and previous versions.
+See the [v1.2.20 release notes](docs/releases/v1.2.20.md) and [all releases](https://github.com/shahidstermain/S2-report-sniffer/releases) for checksums and previous versions.
 
 ## Why it exists
 

@@ -12,23 +12,22 @@ S2 Report Sniffer helps Support Engineers investigate SingleStore cluster issues
 
 The application is designed for offline and air-gapped environments. Cluster Report data stays on the machine unless the user explicitly exports or shares it.
 
-## Current version: 1.2.18
+## Current version: 1.2.20
 
-Download `S2.Report.Sniffer-1.2.18-arm64.dmg` (Apple Silicon) from the [v1.2.18 release](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.18) and verify it against `SHA256SUMS-mac-arm64`. To update, quit the app, install the new DMG over the existing copy, and relaunch. Saved reports stay in `S2RS_DATA_DIR`.
+Download `S2 Report Sniffer-1.2.20-arm64.dmg` (Apple Silicon) from the [v1.2.20 release](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.20) and verify it against `SHA256SUMS-mac-arm64`. To update, quit the app, install the new DMG over the existing copy, and relaunch. Saved reports stay in `S2RS_DATA_DIR`.
 
-What changed in 1.2.18:
+What changed in 1.2.20:
 
-1. The dashboard sidebar is grouped into Triage, Cluster, Workload, and Tools, with a sticky context bar and a command palette (Cmd-K). The report list supports keyboard navigation.
-2. Nothing the parser saves is cut off. Tables page through every row ("Showing X–Y of N", page-size selector), long text expands, and long charts have range sliders. The report list loads every saved report.
-3. "Anonymise cluster report" is off by default. Turn it on per upload or import.
-4. Submitting a Cluster Report that matches one already analyzed shows a toast and an inline notice. The earlier analysis is replaced when the new one is ready.
-5. An offline leaf with a timezone-less `MV_EVENTS` timestamp no longer crashes analysis, tracelog sampling no longer drops early nodes, and missing counts show `—` instead of `0`.
+1. The 1.2.18 dashboard content is restored: tables page through every row, the report list loads every saved report, and submitting a duplicate Cluster Report replaces the earlier analysis when the new one is ready.
+2. "Anonymise cluster report" is off by default. Turn it on per upload or import.
+3. Local path imports are refused unless `S2RS_IMPORT_ALLOWED_PATHS` lists the folders that may be imported. Set `S2RS_ALLOW_UNRESTRICTED_IMPORT=1` only on a trusted, single-user machine to restore the previous default.
+4. Log-search regex keywords are limited to 200 characters. A regex search that runs too long returns an error instead of hanging.
 
 Caveats:
 
+- Packaged-app imports from a typed local path are refused until `S2RS_IMPORT_ALLOWED_PATHS` lists the folder.
 - Parser memory caps are unchanged. Large reports still sample tracelogs, and the UI says so.
 - Reports imported before 1.2.18 keep only 50 backup-history rows until they are imported again.
-- A report submitted earlier with replacement turned off has no fingerprint, so a later copy of it is not detected as a duplicate.
 
 ## Generate a Cluster Report
 
