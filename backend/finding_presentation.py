@@ -333,6 +333,13 @@ _HOST_CHECK_RULES = (
         "the Toolbox memoryCommitted bands put 70-90% committed memory at caution. "
         f"{_NOT_RECOMPUTED}",
     ),
+    (
+        "sdbHCSecureFilePriv",
+        lambda f, _saved: str(f.get("title") or "").startswith("secure_file_priv points at a data path")
+        and str(f.get("evidence") or "").upper().startswith("SECURE_FILE_PRIV=NULL "),
+        "this saved finding said secure_file_priv points at a data path, but NULL "
+        f"means unrestricted (no directory is set). {_NOT_RECOMPUTED}",
+    ),
 )
 
 

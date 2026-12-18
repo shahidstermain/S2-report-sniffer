@@ -779,7 +779,10 @@ GROUNDING: dict[str, dict] = {
     ),
     "sdbHCSecureFilePriv": _g(
         TOOLBOX, SDBCHECK,
-        "secure_file_priv must not point at SingleStore data paths.",
+        "secure_file_priv should be set to a directory not used by "
+        "SingleStore. NULL (the default) or empty means unrestricted. When "
+        "local_file_system_access_restricted is ON it takes precedence and "
+        "secure_file_priv is not evaluated.",
     ),
     "sdbHCServiceAccount": _g(
         TOOLBOX, SDBCHECK,

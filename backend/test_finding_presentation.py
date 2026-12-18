@@ -564,6 +564,19 @@ class ProjectHostCheckFindingsTests(unittest.TestCase):
         )
         self._assert_labelled_without_rescoring(payload, {1}, "70-90%")
 
+    def test_saved_secure_file_priv_null_finding_is_labelled(self):
+        def data_path(finding_id, value):
+            return _host_finding(
+                finding_id, "sdbHCSecureFilePriv", "warning",
+                "secure_file_priv points at a data path on agg-1",
+                "secure_file_priv must not target SingleStore data directories.",
+                f"secure_file_priv={value} datadir=/var/lib/memsql/data",
+                "Point secure_file_priv at a dedicated non-data directory (or disable LOAD/SELECT INTO appropriately).",
+            )
+
+        payload = _host_payload(data_path(1, "NULL"), data_path(2, "/var/lib/memsql/data"))
+        self._assert_labelled_without_rescoring(payload, {1}, "NULL means unrestricted")
+
 
 if __name__ == "__main__":
     unittest.main()

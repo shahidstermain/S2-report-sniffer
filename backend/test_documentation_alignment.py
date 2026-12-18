@@ -570,6 +570,43 @@ class HostCheckAlignmentTests(unittest.TestCase):
             "installedPermissions", "cgroupDisabled",
         })
 
+    def _secure_file_priv_findings(self, variables):
+        node = {"hostname": "agg-1", "show_variables_all": variables, "metrics": {}}
+        return [
+            f for f in _findings_for({"nodes": [node]}, "_check_security_checklist")
+            if f["checker_id"] == "sdbHCSecureFilePriv"
+        ]
+
+    def test_restricted_local_file_access_takes_precedence_over_secure_file_priv(self):
+        for alias in ("ON", "1", "on"):
+            with self.subTest(alias=alias):
+                self.assertEqual([], self._secure_file_priv_findings({
+                    "local_file_system_access_restricted": alias,
+                    "secure_file_priv": "",
+                    "datadir": "/var/lib/memsql/data",
+                }))
+
+    def test_secure_file_priv_is_evaluated_when_restriction_is_off(self):
+        for alias in ("OFF", "0"):
+            with self.subTest(alias=alias):
+                findings = self._secure_file_priv_findings({
+                    "local_file_system_access_restricted": alias,
+                    "secure_file_priv": "/var/lib/memsql/data",
+                    "datadir": "/var/lib/memsql/data",
+                })
+                self.assertEqual(["secure_file_priv points at a data path on agg-1"], [f["title"] for f in findings])
+
+    def test_null_secure_file_priv_is_reported_as_unrestricted(self):
+        findings = self._secure_file_priv_findings({
+            "secure_file_priv": "NULL", "datadir": "/var/lib/memsql/data",
+        })
+        self.assertEqual(["secure_file_priv is unrestricted on agg-1"], [f["title"] for f in findings])
+
+    def test_secure_file_priv_grounding_states_local_file_access_precedence(self):
+        g = get_grounding("sdbHCSecureFilePriv")
+        self.assertIn("local_file_system_access_restricted", g["criterion"])
+        self.assertIn("NULL", g["criterion"])
+
     def test_thp_grounding_separates_recommendation_from_toolbox_criterion(self):
         criterion = get_grounding("transparentHugepage")["criterion"]
         self.assertIn("[never] or [madvise]", criterion)

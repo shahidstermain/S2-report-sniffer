@@ -3890,12 +3890,22 @@ class _CheckerState:
                 )
 
             sfp = self._var_first(vars_map, "secure_file_priv")
-            if sfp is not None and str(sfp).strip() != "":
+            # When local_file_system_access_restricted is ON it takes precedence
+            # and secure_file_priv is not evaluated.
+            if self._is_on(self._var_first(vars_map, "local_file_system_access_restricted")):
+                pass
+            elif sfp is not None and str(sfp).strip().upper() == "NULL":
+                _warn(
+                    "sdbHCSecureFilePriv",
+                    "secure_file_priv is unrestricted",
+                    "secure_file_priv=NULL (the default) places no restriction on file import/export paths.",
+                    f"secure_file_priv={sfp}",
+                    "Set secure_file_priv to a dedicated directory outside datadir, or enable local_file_system_access_restricted.",
+                )
+            elif sfp is not None and str(sfp).strip() != "":
                 sfp_norm = os.path.normpath(str(sfp).rstrip("/"))
                 data_norm = os.path.normpath(str(datadir).rstrip("/")) if datadir else ""
-                if str(sfp).strip() in {"", "NULL", "null"} or (
-                    data_norm and (sfp_norm == data_norm or sfp_norm.startswith(data_norm + os.sep))
-                ):
+                if data_norm and (sfp_norm == data_norm or sfp_norm.startswith(data_norm + os.sep)):
                     _warn(
                         "sdbHCSecureFilePriv",
                         "secure_file_priv points at a data path",
