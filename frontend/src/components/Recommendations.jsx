@@ -11,6 +11,9 @@ import InfoHint from "./InfoHint";
 import CopyTextButton from "./CopyTextButton";
 import HistoricalAdviceNote from "./HistoricalAdviceNote";
 import QueryTracerPanel from "./QueryTracerPanel";
+import DataPagination from "./DataPagination";
+import ExpandableText from "./ExpandableText";
+import { usePagination } from "@/hooks/usePagination";
 
 const GROUNDING_BASIS_COLORS = {
   documented: "var(--ss-success)",
@@ -81,6 +84,94 @@ function findingLogSearchTerm(rec) {
     return { keyword: rec.log_search.keyword || "", node: rec.log_search.node || node };
   }
   return { keyword: "", node };
+}
+
+const FINDINGS_PAGE_SIZE = 25;
+const FINDINGS_PAGE_SIZE_OPTIONS = [25, 50, 100, 250];
+
+function FindingsTable({ recs, selectedId, onOpen, resetKey }) {
+  const { page, pageSize, total, pageItems, setPage, setPageSize } = usePagination(recs, {
+    initialPageSize: FINDINGS_PAGE_SIZE,
+    resetKey,
+  });
+  return (
+    <>
+      <div className="flex-1 overflow-auto">
+        <table className="w-full text-left border-collapse">
+          <thead className="bg-zinc-50 sticky top-0 z-10 shadow-sm">
+            <tr>
+              <th className="p-3 text-[10px] uppercase tracking-wider font-bold text-[var(--ss-mid-gray)] border-b border-[var(--ss-divider)]">Severity</th>
+              <th className="p-3 text-[10px] uppercase tracking-wider font-bold text-[var(--ss-mid-gray)] border-b border-[var(--ss-divider)]">Checker</th>
+              <th className="p-3 text-[10px] uppercase tracking-wider font-bold text-[var(--ss-mid-gray)] border-b border-[var(--ss-divider)]">Title</th>
+              <th className="p-3 text-[10px] uppercase tracking-wider font-bold text-[var(--ss-mid-gray)] border-b border-[var(--ss-divider)]">Risk</th>
+              <th className="p-3 text-[10px] uppercase tracking-wider font-bold text-[var(--ss-mid-gray)] border-b border-[var(--ss-divider)]">Nodes</th>
+            </tr>
+          </thead>
+          <tbody>
+            {pageItems.map((rec) => {
+              const riskScore = typeof rec.risk_score === "number" ? rec.risk_score : null;
+              const riskPct = Math.min(100, riskScore ?? 0);
+              const riskColor = riskScore == null ? "var(--ss-divider)" : riskScore >= 80 ? "var(--ss-critical)" : riskScore >= 50 ? "var(--ss-warning)" : "var(--ss-success)";
+              return (
+                <tr
+                  key={rec.id}
+                  className={`border-b border-[var(--ss-divider)] hover:bg-zinc-50 cursor-pointer transition-colors ${selectedId === rec.id ? "bg-purple-50/50" : ""} ${rec.triage?.quick_win ? "bg-amber-50/30" : ""}`}
+                  style={{ contentVisibility: "auto", containIntrinsicSize: "52px" }}
+                  onClick={() => onOpen(rec)}
+                >
+                  <td className="p-3">
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <SeverityBadge severity={rec.severity} />
+                      {rec.triage?.quick_win && (
+                        <span title="Quick Win — low effort fix" className="inline-flex items-center"><Zap size={11} className="text-amber-500" /></span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="p-3 text-xs text-[var(--ss-mid-gray)]" title={rec.checker_id}>{humanizeCheckerId(rec.checker_id)}</td>
+                  <td className="p-3 text-sm font-medium">{normalizeFindingTitle(rec.title, rec.checker_id)}</td>
+                  <td className="p-3">
+                    <div className="flex items-center gap-2">
+                      <div style={{ width: "60px", height: "6px", background: "var(--ss-light-gray)", borderRadius: "3px", overflow: "hidden" }}>
+                        <div className="risk-bar-fill" style={{ "--risk-width": `${riskPct}%`, height: "100%", background: riskColor, borderRadius: "3px" }} />
+                      </div>
+                      <span className="text-xs font-mono font-bold" style={{ color: riskColor }}>{riskScore ?? "—"}</span>
+                    </div>
+                  </td>
+                  <td className="p-3 text-[10px] font-mono text-[var(--ss-mid-gray)] min-w-[120px] max-w-[220px]">
+                    <ExpandableText
+                      text={Array.isArray(rec.nodes) ? rec.nodes.join(", ") : ""}
+                      maxChars={60}
+                      mono
+                      label="node list"
+                      fallback="Global"
+                      className="break-all"
+                      testId={`finding-nodes-cell-${rec.id}`}
+                    />
+                  </td>
+                </tr>
+              );
+            })}
+            {recs.length === 0 && (
+              <tr>
+                <td colSpan="5" className="p-8 text-center text-sm text-[var(--ss-mid-gray)]">No findings match the current filters.</td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+      <DataPagination
+        page={page}
+        pageSize={pageSize}
+        total={total}
+        onPageChange={setPage}
+        onPageSizeChange={setPageSize}
+        pageSizeOptions={FINDINGS_PAGE_SIZE_OPTIONS}
+        itemLabel="findings"
+        label="Findings pages"
+        testIdPrefix="findings"
+      />
+    </>
+  );
 }
 
 export default function Recommendations({ reportId, onNavigateTab }) {
@@ -521,7 +612,8 @@ export default function Recommendations({ reportId, onNavigateTab }) {
         <div className="w-full xl:w-1/4 flex flex-col gap-4 overflow-y-auto pr-0 xl:pr-2">
           <h3 className="text-sm font-bold uppercase tracking-wider text-[var(--ss-mid-gray)] mb-2">Finding categories</h3>
           {Object.entries(byCategory).map(([category, items]) => {
-            const maxRisk = Math.max(...items.map((i) => i.risk_score || 0));
+            const scores = items.map((i) => i.risk_score).filter((s) => typeof s === "number");
+            const maxRisk = scores.length ? Math.max(...scores) : "—";
             return (
               <div
                 key={category}
@@ -532,7 +624,14 @@ export default function Recommendations({ reportId, onNavigateTab }) {
                   <h4 className="font-bold text-sm">{category}</h4>
                   <span className="text-[10px] font-bold px-1.5 py-0.5 bg-zinc-100">{items.length} items</span>
                 </div>
-                <p className="text-xs text-[var(--ss-mid-gray)] mb-3 line-clamp-2">{items[0]?.title} & others.</p>
+                <p className="text-xs text-[var(--ss-mid-gray)] mb-3">
+                  <ExpandableText
+                    text={`Includes: ${normalizeFindingTitle(items[0]?.title, items[0]?.checker_id)}${items.length > 1 ? ` & ${items.length - 1} more` : ""}`}
+                    maxChars={90}
+                    label="category summary"
+                    testId={`finding-category-summary-${category}`}
+                  />
+                </p>
                 <div className="text-[10px] font-mono text-[var(--ss-purple)]">Max Risk: {maxRisk}</div>
               </div>
             );
@@ -576,59 +675,12 @@ export default function Recommendations({ reportId, onNavigateTab }) {
             </div>
           </div>
 
-          <div className="flex-1 overflow-auto">
-            <table className="w-full text-left border-collapse">
-              <thead className="bg-zinc-50 sticky top-0 z-10 shadow-sm">
-                <tr>
-                  <th className="p-3 text-[10px] uppercase tracking-wider font-bold text-[var(--ss-mid-gray)] border-b border-[var(--ss-divider)]">Severity</th>
-                  <th className="p-3 text-[10px] uppercase tracking-wider font-bold text-[var(--ss-mid-gray)] border-b border-[var(--ss-divider)]">Checker</th>
-                  <th className="p-3 text-[10px] uppercase tracking-wider font-bold text-[var(--ss-mid-gray)] border-b border-[var(--ss-divider)]">Title</th>
-                  <th className="p-3 text-[10px] uppercase tracking-wider font-bold text-[var(--ss-mid-gray)] border-b border-[var(--ss-divider)]">Risk</th>
-                  <th className="p-3 text-[10px] uppercase tracking-wider font-bold text-[var(--ss-mid-gray)] border-b border-[var(--ss-divider)]">Nodes</th>
-                </tr>
-              </thead>
-              <tbody>
-                {tableRecs.map((rec) => {
-                  const riskScore = rec.risk_score || 0;
-                  const riskPct = Math.min(100, riskScore);
-                  const riskColor = riskScore >= 80 ? "var(--ss-critical)" : riskScore >= 50 ? "var(--ss-warning)" : riskScore > 0 ? "var(--ss-success)" : "var(--ss-divider)";
-                  return (
-                    <tr
-                      key={rec.id}
-                      className={`border-b border-[var(--ss-divider)] hover:bg-zinc-50 cursor-pointer transition-colors ${selectedFinding?.id === rec.id ? "bg-purple-50/50" : ""} ${rec.triage?.quick_win ? "bg-amber-50/30" : ""}`}
-                      style={{ contentVisibility: "auto", containIntrinsicSize: "52px" }}
-                      onClick={() => openFinding(rec)}
-                    >
-                      <td className="p-3">
-                        <div className="flex items-center gap-1 flex-wrap">
-                          <SeverityBadge severity={rec.severity} />
-                          {rec.triage?.quick_win && (
-                            <span title="Quick Win — low effort fix" className="inline-flex items-center"><Zap size={11} className="text-amber-500" /></span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="p-3 text-xs text-[var(--ss-mid-gray)]" title={rec.checker_id}>{humanizeCheckerId(rec.checker_id)}</td>
-                      <td className="p-3 text-sm font-medium">{normalizeFindingTitle(rec.title, rec.checker_id)}</td>
-                      <td className="p-3">
-                        <div className="flex items-center gap-2">
-                          <div style={{ width: "60px", height: "6px", background: "var(--ss-light-gray)", borderRadius: "3px", overflow: "hidden" }}>
-                            <div className="risk-bar-fill" style={{ "--risk-width": `${riskPct}%`, height: "100%", background: riskColor, borderRadius: "3px" }} />
-                          </div>
-                          <span className="text-xs font-mono font-bold" style={{ color: riskColor }}>{riskScore || "-"}</span>
-                        </div>
-                      </td>
-                      <td className="p-3 text-[10px] font-mono text-[var(--ss-mid-gray)] truncate max-w-[100px]">{rec.nodes?.join(", ") || "Global"}</td>
-                    </tr>
-                  );
-                })}
-                {tableRecs.length === 0 && (
-                  <tr>
-                    <td colSpan="5" className="p-8 text-center text-sm text-[var(--ss-mid-gray)]">No findings match the current filters.</td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+          <FindingsTable
+            recs={tableRecs}
+            selectedId={selectedFinding?.id}
+            onOpen={openFinding}
+            resetKey={`${filter}|${search}|${selectedGroup ?? ""}|${activeTriageBucket ?? ""}`}
+          />
         </div>
       </div>
 
@@ -766,7 +818,7 @@ export default function Recommendations({ reportId, onNavigateTab }) {
                     <svg width="48" height="48" viewBox="0 0 48 48">
                       <circle cx="24" cy="24" r="20" fill="none" stroke="var(--ss-light-gray)" strokeWidth="4" />
                       <circle cx="24" cy="24" r="20" fill="none"
-                        stroke={selectedFinding.risk_score >= 80 ? "var(--ss-critical)" : selectedFinding.risk_score >= 50 ? "var(--ss-warning)" : "var(--ss-success)"}
+                        stroke={typeof selectedFinding.risk_score !== "number" ? "var(--ss-divider)" : selectedFinding.risk_score >= 80 ? "var(--ss-critical)" : selectedFinding.risk_score >= 50 ? "var(--ss-warning)" : "var(--ss-success)"}
                         strokeWidth="4" strokeLinecap="round"
                         strokeDasharray="125.6"
                         strokeDashoffset={125.6 - (125.6 * (selectedFinding.risk_score || 0) / 100)}
@@ -775,7 +827,7 @@ export default function Recommendations({ reportId, onNavigateTab }) {
                         style={{ "--gauge-offset": `${125.6 - (125.6 * (selectedFinding.risk_score || 0) / 100)}` }}
                       />
                     </svg>
-                    <span className="absolute inset-0 flex items-center justify-center text-sm font-mono font-bold">{selectedFinding.risk_score || "N/A"}</span>
+                    <span className="absolute inset-0 flex items-center justify-center text-sm font-mono font-bold">{typeof selectedFinding.risk_score === "number" ? selectedFinding.risk_score : "—"}</span>
                   </div>
                 </div>
               </div>

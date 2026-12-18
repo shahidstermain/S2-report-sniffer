@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import {
-  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend,
+  BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Legend, Brush,
 } from "recharts";
 import { toast } from "sonner";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -13,8 +13,22 @@ import { formatNumber } from "@/lib/utils-sdb";
 import { asRowList } from "@/lib/utils";
 import MvEventsTimeline from "./MvEventsTimeline";
 import SysinfoNetworkPanel from "./SysinfoNetworkPanel";
+import DataPagination from "./DataPagination";
+import ExpandableText from "./ExpandableText";
+import { usePagination } from "@/hooks/usePagination";
 
 const CHART_COLORS = ["#00d992", "#820DDF", "#f59e0b", "#ef4444", "#3b82f6"];
+const SKEW_CHART_PAGE_SIZE = 15;
+const BRUSH_THRESHOLD = 48;
+
+function pageSizeOptionsFor(initial) {
+  return Array.from(new Set([initial, 25, 50, 100])).sort((a, b) => a - b);
+}
+
+function hourBrush(length) {
+  if (length <= BRUSH_THRESHOLD) return null;
+  return <Brush dataKey="hour" height={20} stroke="#820DDF" travellerWidth={8} />;
+}
 
 function Section({ title, hint, children, testId }) {
   return (
@@ -34,26 +48,83 @@ function Empty({ text }) {
   return <p className="text-sm text-muted-foreground italic py-4">{text}</p>;
 }
 
-function MiniTable({ headers, rows, maxRows = 12 }) {
-  if (!rows?.length) return <Empty text="No rows in this report snapshot." />;
+export function MiniTable({ headers, rows, maxRows = 12, testIdPrefix = "mini-table" }) {
+  const list = asRowList(rows);
+  const { page, pageSize, total, startIndex, pageItems, setPage, setPageSize } = usePagination(list, {
+    initialPageSize: maxRows,
+  });
+  if (!list.length) return <Empty text="No rows in this report snapshot." />;
   return (
-    <div className="overflow-x-auto border" style={{ borderColor: "var(--ss-divider)" }}>
-      <table className="w-full dense-table text-xs">
-        <thead>
-          <tr>{headers.map((h) => <th key={h} className="text-left">{h}</th>)}</tr>
-        </thead>
-        <tbody>
-          {rows.slice(0, maxRows).map((row, i) => (
-            <tr key={i}>
-              {headers.map((h) => (
-                <td key={h} className="font-mono max-w-[240px] truncate" title={String(row[h] ?? "")}>
-                  {String(row[h] ?? "—")}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
+    <div className="border" style={{ borderColor: "var(--ss-divider)" }}>
+      <div className="overflow-x-auto">
+        <table className="w-full dense-table text-xs">
+          <thead>
+            <tr>{headers.map((h) => <th key={h} className="text-left">{h}</th>)}</tr>
+          </thead>
+          <tbody>
+            {pageItems.map((row, i) => (
+              <tr key={startIndex + i}>
+                {headers.map((h) => (
+                  <td key={h} className="font-mono max-w-[360px] align-top">
+                    <ExpandableText text={row[h] == null ? "" : String(row[h])} maxChars={80} mono label={h} />
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <DataPagination
+        page={page}
+        pageSize={pageSize}
+        total={total}
+        onPageChange={setPage}
+        onPageSizeChange={setPageSize}
+        pageSizeOptions={pageSizeOptionsFor(maxRows)}
+        testIdPrefix={testIdPrefix}
+      />
+    </div>
+  );
+}
+
+function skewTooltipLabel(label, payload) {
+  return payload?.[0]?.payload?.fullTable ?? label;
+}
+
+export function SkewChart({ tables }) {
+  const data = useMemo(
+    () => asRowList(tables).map((t) => ({
+      table: t.table?.length > 28 ? `${t.table.slice(0, 28)}…` : t.table,
+      fullTable: t.table,
+      rowCv: t.row_skew_cv_pct,
+      memCv: t.memory_skew_cv_pct,
+    })),
+    [tables],
+  );
+  const { page, pageSize, total, pageItems, setPage } = usePagination(data, { initialPageSize: SKEW_CHART_PAGE_SIZE });
+  if (!data.length) return null;
+  return (
+    <div className="mb-3" data-testid="diagnostics-skew-chart">
+      <ResponsiveContainer width="100%" height={220}>
+        <BarChart data={pageItems} layout="vertical" margin={{ left: 80 }}>
+          <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" />
+          <XAxis type="number" tick={{ fontSize: 10 }} />
+          <YAxis type="category" dataKey="table" tick={{ fontSize: 9 }} width={80} />
+          <Tooltip labelFormatter={skewTooltipLabel} contentStyle={{ background: "#111", border: "1px solid #333", fontSize: 11 }} />
+          <Legend />
+          <Bar dataKey="rowCv" name="Row CV %" fill={CHART_COLORS[0]} />
+          <Bar dataKey="memCv" name="Memory CV %" fill={CHART_COLORS[1]} />
+        </BarChart>
+      </ResponsiveContainer>
+      <DataPagination
+        page={page}
+        pageSize={pageSize}
+        total={total}
+        onPageChange={setPage}
+        itemLabel="tables"
+        label="Table skew chart pages"
+        testIdPrefix="diagnostics-skew-chart"
+      />
     </div>
   );
 }
@@ -99,14 +170,6 @@ export default function DiagnosticsDashboard({ overview, reportId, onDiagnostics
     [heartbeat.timeline],
   );
 
-  const skewChart = useMemo(
-    () => asRowList(skew.table_skew).slice(0, 15).map((t) => ({
-      table: t.table?.length > 28 ? `${t.table.slice(0, 28)}…` : t.table,
-      rowCv: t.row_skew_cv_pct,
-      memCv: t.memory_skew_cv_pct,
-    })),
-    [skew.table_skew],
-  );
 
   const hasPrimaryData = (
     (dx.mv_events_timeline?.total_count || 0) > 0
@@ -215,6 +278,7 @@ export default function DiagnosticsDashboard({ overview, reportId, onDiagnostics
                     <Legend />
                     <Bar dataKey="count" name="Compilations/hr" fill={CHART_COLORS[0]} />
                     <Bar dataKey="avgCompiled" name="Avg compiled ms" fill={CHART_COLORS[1]} />
+                    {hourBrush(compilationChart.length)}
                   </BarChart>
                 </ResponsiveContainer>
               )}
@@ -243,6 +307,7 @@ export default function DiagnosticsDashboard({ overview, reportId, onDiagnostics
                   <YAxis tick={{ fontSize: 10 }} />
                   <Tooltip contentStyle={{ background: "#111", border: "1px solid #333", fontSize: 11 }} />
                   <Bar dataKey="total" name="Errors/hr" fill={CHART_COLORS[3]} />
+                  {hourBrush(errorChart.length)}
                 </BarChart>
               </ResponsiveContainer>
             </>
@@ -270,6 +335,7 @@ export default function DiagnosticsDashboard({ overview, reportId, onDiagnostics
                     <YAxis tick={{ fontSize: 10 }} />
                     <Tooltip contentStyle={{ background: "#111", border: "1px solid #333", fontSize: 11 }} />
                     <Bar dataKey="count" fill={CHART_COLORS[4]} />
+                    {hourBrush(heartbeatChart.length)}
                   </BarChart>
                 </ResponsiveContainer>
               )}
@@ -315,7 +381,7 @@ export default function DiagnosticsDashboard({ overview, reportId, onDiagnostics
                   PIPELINE_NAME: r.PIPELINE_NAME || r.pipeline_name,
                   ERROR_TIME: r.ERROR_TIME || r.error_time,
                   ERROR_CODE: r.ERROR_CODE || r.error_code,
-                  ERROR_MESSAGE: (r.ERROR_MESSAGE || r.error_message || "").slice(0, 120),
+                  ERROR_MESSAGE: r.ERROR_MESSAGE || r.error_message || "",
                 }))}
               />
             </>
@@ -341,19 +407,7 @@ export default function DiagnosticsDashboard({ overview, reportId, onDiagnostics
                   </span>
                 )}
               </div>
-              {skewChart.length > 0 && (
-                <ResponsiveContainer width="100%" height={220}>
-                  <BarChart data={skewChart} layout="vertical" margin={{ left: 80 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="rgba(255,255,255,0.06)" />
-                    <XAxis type="number" tick={{ fontSize: 10 }} />
-                    <YAxis type="category" dataKey="table" tick={{ fontSize: 9 }} width={80} />
-                    <Tooltip contentStyle={{ background: "#111", border: "1px solid #333", fontSize: 11 }} />
-                    <Legend />
-                    <Bar dataKey="rowCv" name="Row CV %" fill={CHART_COLORS[0]} />
-                    <Bar dataKey="memCv" name="Memory CV %" fill={CHART_COLORS[1]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              )}
+              <SkewChart tables={skew.table_skew} />
               <MiniTable
                 headers={["table", "row_skew_cv_pct", "memory_skew_cv_pct", "partition_count", "total_rows"]}
                 rows={asRowList(skew.table_skew)}

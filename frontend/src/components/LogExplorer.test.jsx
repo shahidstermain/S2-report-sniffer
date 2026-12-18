@@ -8,13 +8,6 @@ vi.mock("@/lib/api", () => ({
   getReportLogs: vi.fn(),
 }));
 
-vi.mock("sonner", () => ({
-  toast: {
-    error: vi.fn(),
-    message: vi.fn(),
-  },
-}));
-
 const REPORT_ID = "d0000000-0000-0000-0000-000000000001";
 
 function mockLogsPage(page, totalPages = 50) {
@@ -51,7 +44,7 @@ describe("LogExplorer pagination", () => {
     });
     expect(screen.getByTestId("log-first-page")).toBeInTheDocument();
     expect(screen.getByTestId("log-last-page")).toBeInTheDocument();
-    expect(screen.getByText("Page 1 of 50 (5000 total)")).toBeInTheDocument();
+    expect(screen.getByTestId("log-range")).toHaveTextContent("Showing 1–100 of 5,000 entries");
   });
 
   it("jumps to a specific page via go-to input", async () => {
@@ -59,7 +52,7 @@ describe("LogExplorer pagination", () => {
     render(<LogExplorer reportId={REPORT_ID} />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("log-go-to-page-input")).toHaveValue(1);
+      expect(screen.getByTestId("log-go-to-page-input")).toHaveValue("1");
     });
 
     const input = screen.getByTestId("log-go-to-page-input");
@@ -168,4 +161,57 @@ it("offers every node, including colocated engines, when a filter returns no ent
   expect(screen.getAllByRole("option")).toHaveLength(3);
   await user.selectOptions(select, "");
   expect(api.getReportLogs).toHaveBeenLastCalledWith(REPORT_ID, { page: 1, page_size: 100 });
+});
+
+describe("LogExplorer page size and sampling disclosure", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("sends the selected page size and resets to page 1", async () => {
+    const user = userEvent.setup();
+    mockLogsPage(1);
+    render(<LogExplorer reportId={REPORT_ID} />);
+    await user.click(await screen.findByTestId("log-next-page"));
+    await waitFor(() => {
+      expect(api.getReportLogs).toHaveBeenLastCalledWith(REPORT_ID, expect.objectContaining({ page: 2, page_size: 100 }));
+    });
+    await user.selectOptions(await screen.findByTestId("log-page-size"), "500");
+    await waitFor(() => {
+      expect(api.getReportLogs).toHaveBeenLastCalledWith(REPORT_ID, expect.objectContaining({ page: 1, page_size: 500 }));
+    });
+  });
+
+  it("discloses sampling when the legacy index holds fewer entries than were parsed", async () => {
+    api.getReportLogs.mockResolvedValue({
+      data: {
+        logs: [{ timestamp: "2024-01-01 00:00:00", severity: "INFO", hostname: "node-a", role: "LEAF", message: "x" }],
+        total: 5000,
+        timeline_indexed: false,
+        log_summary: { parse_total: 120000, indexed_note: "Re-import to index every entry" },
+      },
+    });
+    render(<LogExplorer reportId={REPORT_ID} />);
+    const notice = await screen.findByTestId("log-sample-notice");
+    expect(notice).toHaveTextContent("Showing 5,000 sampled of 120,000 parsed tracelog entries");
+    expect(notice).toHaveTextContent("Re-import to index every entry");
+    expect(screen.getByTestId("log-range")).toHaveTextContent("sampled of 120,000");
+  });
+
+  it("shows no sampling notice when parse_total is absent", async () => {
+    api.getReportLogs.mockResolvedValue({
+      data: { logs: [{ timestamp: "t", severity: "INFO", hostname: "h", role: "LEAF", message: "x" }], total: 1, timeline_indexed: false, log_summary: {} },
+    });
+    render(<LogExplorer reportId={REPORT_ID} />);
+    await screen.findByText("x");
+    expect(screen.queryByTestId("log-sample-notice")).not.toBeInTheDocument();
+  });
+
+  it("shows the full host:port without truncation", async () => {
+    api.getReportLogs.mockResolvedValue({
+      data: { logs: [{ timestamp: "t", severity: "INFO", hostname: "very-long-hostname.internal.example.com", node_port: 3307, role: "LEAF", message: "x" }], total: 1 },
+    });
+    render(<LogExplorer reportId={REPORT_ID} />);
+    expect(await screen.findByText(/very-long-hostname\.internal\.example\.com:3307/)).toBeInTheDocument();
+  });
 });

@@ -1,4 +1,6 @@
 import { CheckCircle2, AlertTriangle, XCircle, Loader2, Server } from "lucide-react";
+import DataPagination from "@/components/DataPagination";
+import { usePagination } from "@/hooks/usePagination";
 
 function HealthRow({ label, count, total, color, icon: Icon }) {
   const pct = total > 0 ? Math.round((count / total) * 100) : 0;
@@ -54,21 +56,46 @@ export default function ReportsBreakdown({ status, deployments, totalReady }) {
         {deployments.length === 0 ? (
           <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>No data yet</p>
         ) : (
-          <div className="space-y-3">
-            {deployments.slice(0, 5).map((d) => (
-              <div key={d.label}>
-                <div className="flex items-center gap-2">
-                  <Server size={12} style={{ color: "var(--text-muted)" }} />
-                  <span className="text-xs flex-1 truncate" style={{ color: "var(--text-primary)" }}>{d.label}</span>
-                  <span className="text-xs tabular-nums font-semibold" style={{ color: "var(--text-primary)" }}>{d.count}</span>
-                  <span className="text-[10px] tabular-nums w-9 text-right" style={{ color: "var(--text-muted)" }}>{d.pct}%</span>
-                </div>
-                <Bar pct={d.pct} color="var(--ss-purple)" />
-              </div>
-            ))}
-          </div>
+          <DeploymentList deployments={deployments} />
         )}
       </div>
     </div>
+  );
+}
+
+const DEPLOYMENT_PAGE_SIZE = 5;
+
+function DeploymentList({ deployments }) {
+  const pager = usePagination(deployments, { initialPageSize: DEPLOYMENT_PAGE_SIZE });
+  return (
+    <>
+      <div className="space-y-3">
+        {pager.pageItems.map((d) => (
+          <div key={d.label}>
+            <div className="flex items-center gap-2">
+              <Server size={12} style={{ color: "var(--text-muted)" }} />
+              <span className="text-xs flex-1 truncate" style={{ color: "var(--text-primary)" }} title={d.label}>{d.label}</span>
+              <span className="text-xs tabular-nums font-semibold" style={{ color: "var(--text-primary)" }}>{d.count}</span>
+              <span className="text-[10px] tabular-nums w-9 text-right" style={{ color: "var(--text-muted)" }}>{d.pct}%</span>
+            </div>
+            <Bar pct={d.pct} color="var(--ss-purple)" />
+          </div>
+        ))}
+      </div>
+      {pager.total > DEPLOYMENT_PAGE_SIZE && (
+        <DataPagination
+          page={pager.page}
+          pageSize={pager.pageSize}
+          total={pager.total}
+          onPageChange={pager.setPage}
+          onPageSizeChange={pager.setPageSize}
+          pageSizeOptions={[DEPLOYMENT_PAGE_SIZE, 25, 50, 100]}
+          itemLabel="deployments"
+          label="Deployments pagination"
+          testIdPrefix="deployments"
+          className="mt-3 px-0"
+        />
+      )}
+    </>
   );
 }

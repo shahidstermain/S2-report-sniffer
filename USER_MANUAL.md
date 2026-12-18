@@ -12,6 +12,24 @@ S2 Report Sniffer helps Support Engineers investigate SingleStore cluster issues
 
 The application is designed for offline and air-gapped environments. Cluster Report data stays on the machine unless the user explicitly exports or shares it.
 
+## Current version: 1.2.18
+
+Download `S2.Report.Sniffer-1.2.18-arm64.dmg` (Apple Silicon) from the [v1.2.18 release](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.18) and verify it against `SHA256SUMS-mac-arm64`. To update, quit the app, install the new DMG over the existing copy, and relaunch. Saved reports stay in `S2RS_DATA_DIR`.
+
+What changed in 1.2.18:
+
+1. The dashboard sidebar is grouped into Triage, Cluster, Workload, and Tools, with a sticky context bar and a command palette (Cmd-K). The report list supports keyboard navigation.
+2. Nothing the parser saves is cut off. Tables page through every row ("Showing X–Y of N", page-size selector), long text expands, and long charts have range sliders. The report list loads every saved report.
+3. "Anonymise cluster report" is off by default. Turn it on per upload or import.
+4. Submitting a Cluster Report that matches one already analyzed shows a toast and an inline notice. The earlier analysis is replaced when the new one is ready.
+5. An offline leaf with a timezone-less `MV_EVENTS` timestamp no longer crashes analysis, tracelog sampling no longer drops early nodes, and missing counts show `—` instead of `0`.
+
+Caveats:
+
+- Parser memory caps are unchanged. Large reports still sample tracelogs, and the UI says so.
+- Reports imported before 1.2.18 keep only 50 backup-history rows until they are imported again.
+- A report submitted earlier with replacement turned off has no fingerprint, so a later copy of it is not detected as a duplicate.
+
 ## Generate a Cluster Report
 
 For a full cluster, use SingleStore Toolbox:
@@ -32,7 +50,7 @@ Unless an output path is specified, `sdb-report` writes a compressed report arch
 
 1. Launch the desktop application.
 2. Upload a SingleStore Cluster Report (`.zip`, `.tar.gz`, `.tgz`, `.tar`, or `.gz`) or import an extracted report directory.
-3. Keep anonymization enabled unless identifiable values are required for the investigation.
+3. Anonymization is off by default; enable it before upload when the Cluster Report will be shared or must not retain identifiers.
 4. Wait for processing to complete.
 5. Open the Cluster Report dashboard and review:
    - Overview

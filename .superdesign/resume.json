@@ -1,0 +1,56 @@
+{
+  "version": 1,
+  "projectId": "874a66ef-0c2e-4b36-96dc-25ef6e3e33a8",
+  "canvas": "https://superdesign.dev/teams/1ad969f2-c043-4574-bc7e-0fe09d9b727f/projects/874a66ef-0c2e-4b36-96dc-25ef6e3e33a8",
+  "brandAssets": {
+    "logo": {
+      "assetKey": "frontend-public-singlestore-logo-white.svg",
+      "url": "https://vgbujcuwptvheqijyjbe.supabase.co/storage/v1/object/public/hmac-uploads/projects/874a66ef-0c2e-4b36-96dc-25ef6e3e33a8/brand-assets/frontend-public-singlestore-logo-white.svg/singlestore-logo-white.svg"
+    },
+    "appIcon": {
+      "assetKey": "frontend-public-assets-s2rs-logo.svg",
+      "url": "https://vgbujcuwptvheqijyjbe.supabase.co/storage/v1/object/public/hmac-uploads/projects/874a66ef-0c2e-4b36-96dc-25ef6e3e33a8/brand-assets/frontend-public-assets-s2rs-logo.svg/s2rs-logo.svg"
+    }
+  },
+  "targets": {
+    "report-list": {
+      "route": "/",
+      "baselineDraftId": "734c1ec8-4ee7-4d23-85aa-dfb0f7b2e2b5",
+      "activeDraftId": "20087176-45e2-4aeb-9859-c06331236038",
+      "direction": "Compact header + combined 'Analyze a Cluster Report' panel + KPI filter strip + single table card with search/status filter (authored via import-design-draft; generation credits exhausted)",
+      "contextFiles": [
+        ".superdesign/design-system.md",
+        ".superdesign/init/theme.md:1:13",
+        "frontend/src/App.css:1:100",
+        "frontend/src/index.css:200:420",
+        "frontend/src/pages/ReportList.jsx:134:165",
+        "frontend/src/pages/ReportList.jsx:404:902",
+        "frontend/src/components/dashboard/KpiStrip.jsx",
+        "frontend/src/components/ui/card.jsx",
+        "frontend/src/components/ui/button.jsx",
+        "frontend/src/components/ui/badge.jsx",
+        "frontend/src/components/ui/table.jsx"
+      ]
+    },
+    "report-dashboard": {
+      "route": "/report/:reportId/*",
+      "baselineDraftId": "6c06fc48-1fb1-45d7-a291-b4f9ee67cb0c",
+      "activeDraftId": "f7433ed5-b02e-4546-badd-86802d3460c8",
+      "branches": {
+        "f7433ed5-b02e-4546-badd-86802d3460c8": "Direction A — Command-center shell (grouped sidebar, sticky context bar, command palette) — SELECTED (generated, gemini-3-flash)",
+        "645d6551-16b2-4f7b-8711-36cb6c1e3c7c": "Direction B — Top-nav workspace (horizontal grouped tabs, no sidebar) — authored alternative"
+      },
+      "contextFiles": [
+        ".superdesign/design-system.md",
+        ".superdesign/init/theme.md:1:13",
+        "frontend/src/App.css:1:100",
+        "frontend/src/App.css:216:256",
+        "frontend/src/pages/ReportDashboard.jsx:30:45",
+        "frontend/src/pages/ReportDashboard.jsx:249:509",
+        "frontend/src/components/ui/card.jsx",
+        "frontend/src/components/ui/button.jsx",
+        "frontend/src/components/ui/badge.jsx"
+      ]
+    }
+  }
+}

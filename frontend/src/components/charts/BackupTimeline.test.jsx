@@ -60,3 +60,32 @@ describe("BackupTimeline duration robustness", () => {
     expect(screen.getByText(/1 total backups/)).toBeInTheDocument();
   });
 });
+
+describe("BackupTimeline full history", () => {
+  it("keeps every backup (not just the last 50) and explains the slider window", () => {
+    const backupHistory = Array.from({ length: 120 }, (_, i) => {
+      const day = String(1 + Math.floor(i / 24)).padStart(2, "0");
+      const hour = String(i % 24).padStart(2, "0");
+      return {
+        STATUS: i === 0 ? "Failed" : "Success",
+        START_TIMESTAMP: `2024-01-${day} ${hour}:00:00`,
+        END_TIMESTAMP: `2024-01-${day} ${hour}:01:00`,
+      };
+    });
+    render(<BackupTimeline backupHistory={backupHistory} backupSummary={{}} />);
+    expect(screen.getByText(/120 total backups/)).toBeInTheDocument();
+    // The oldest (failed) backup is outside the old last-50 window but still counted.
+    expect(screen.getByText("1 failed")).toBeInTheDocument();
+    expect(screen.getByTestId("backup-timeline-brush-hint")).toHaveTextContent("latest 50 of 120 backups");
+  });
+
+  it("omits the slider hint for 50 or fewer backups", () => {
+    render(
+      <BackupTimeline
+        backupHistory={[{ STATUS: "Success", START_TIMESTAMP: "2024-01-01 10:00:00", END_TIMESTAMP: "2024-01-01 10:01:00" }]}
+        backupSummary={{}}
+      />
+    );
+    expect(screen.queryByTestId("backup-timeline-brush-hint")).not.toBeInTheDocument();
+  });
+});

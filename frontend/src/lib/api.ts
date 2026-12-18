@@ -61,12 +61,16 @@ if (DEBUG) {
 export const uploadReport = (
   file: File,
   onProgress?: (progressEvent: AxiosProgressEvent) => void,
-  options: { anonymize?: boolean } = {}
+  options: { anonymize?: boolean; replaceDuplicates?: boolean } = {}
 ): AxiosPromise<UploadResponse> => {
   const formData = new FormData();
   formData.append("file", file);
   return api.post("/reports/upload", formData, {
-    params: { anonymize: options.anonymize ?? true },
+    params: {
+      anonymize: options.anonymize ?? false,
+      // Only sent when explicitly opting out; the backend default replaces.
+      ...(options.replaceDuplicates === false ? { replace_duplicates: false } : {}),
+    },
     timeout: 0, // no timeout for uploads — file size is bounded server-side at 10 GB
     ...(onProgress ? { onUploadProgress: onProgress } : {}),
   });
@@ -74,11 +78,37 @@ export const uploadReport = (
 
 export const importReport = (
   path: string,
-  options: { anonymize?: boolean } = {}
+  options: { anonymize?: boolean; replaceDuplicates?: boolean } = {}
 ): AxiosPromise<UploadResponse> =>
-  api.post("/reports/import", { path, anonymize: options.anonymize ?? true });
+  api.post("/reports/import", {
+    path,
+    anonymize: options.anonymize ?? false,
+    ...(options.replaceDuplicates === false ? { replace_duplicates: false } : {}),
+  });
 
-export const listReports = () => api.get("/reports");
+/** Lists reports newest first. The server returns `X-Total-Count` with the full report count. */
+export const listReports = (params?: { limit?: number; offset?: number }) =>
+  api.get("/reports", params ? { params } : undefined);
+
+const REPORT_LIST_PAGE = 500;
+const REPORT_LIST_MAX_PAGES = 40;
+
+/**
+ * Loads every saved report by following `X-Total-Count`, so list filters and
+ * KPIs cover the whole store rather than the newest page only.
+ */
+export async function listAllReports(): Promise<unknown[]> {
+  const all: unknown[] = [];
+  for (let page = 0; page < REPORT_LIST_MAX_PAGES; page += 1) {
+    const res = await listReports({ limit: REPORT_LIST_PAGE, offset: page * REPORT_LIST_PAGE });
+    const rows = Array.isArray(res.data) ? res.data : [];
+    all.push(...rows);
+    const total = Number(res.headers?.["x-total-count"]);
+    const done = Number.isFinite(total) ? all.length >= total : rows.length < REPORT_LIST_PAGE;
+    if (done || rows.length === 0) break;
+  }
+  return all;
+}
 export const getExplainers = () => api.get("/explainers");
 export const getReportStatus = (id: string): AxiosPromise<ReportStatusResponse> =>
   api.get(`/reports/${encodeURIComponent(id)}/status`);
@@ -103,6 +133,8 @@ export const searchReportLogs = (
     node?: string;
     case_sensitive?: boolean;
     max_results?: number;
+    /** 0-based offset into all matches, for paging through results. */
+    offset?: number;
     start?: string;
     end?: string;
     context_lines?: number;

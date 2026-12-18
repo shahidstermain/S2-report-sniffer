@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 from functools import partial
 import time
+from typing import Any
 import uuid
 
 # ── Third-party ──
@@ -308,7 +309,7 @@ async def _run_analysis_job(report_id: str, request: dict) -> bool:
         str(request["archive_path"]),
         int(request.get("file_size") or 0),
         remove_source_after_parse=bool(request.get("remove_source_after_parse")),
-        anonymize=bool(request.get("anonymize", True)),
+        anonymize=bool(request.get("anonymize", False)),
         report_name=request.get("report_name"),
         lease_worker_id=request.get("_worker_id"),
         lease_seconds=int(request.get("_lease_seconds") or 300),
@@ -343,6 +344,67 @@ def _sha256_file(path: Path) -> str:
 def _directory_fingerprint(path: Path) -> str:
     # Directory imports are read in place, so the resolved path identifies them.
     return "dir:" + hashlib.sha256(str(path).encode("utf-8")).hexdigest()
+
+
+async def _duplicate_report_notice(
+    lookup_fingerprint: str | None,
+    *,
+    exclude_id: str,
+    replace_duplicates: bool,
+) -> dict[str, Any]:
+    """Describe earlier analyses of the same Cluster Report for the submitter.
+
+    Detection happens at submission time (fingerprint match), so the caller can be
+    told immediately; the actual replacement still only happens once the new
+    analysis is ``ready``. When ``replace_duplicates`` is false the earlier
+    analyses are kept, but the submitter is still told they exist.
+
+    ``replaces_report_ids`` keeps its original meaning: ids that WILL be replaced
+    (always empty when the submitter opted out).
+    """
+    existing_ids = (
+        await store.find_reports_by_fingerprint(lookup_fingerprint, exclude_id=exclude_id)
+        if lookup_fingerprint
+        else []
+    )
+    duplicate_of: list[dict[str, Any]] = []
+    for existing_id in existing_ids:
+        fields = await store.get_report_fields(
+            existing_id, fields=["report_name", "status", "uploaded_at"]
+        )
+        if not fields:
+            continue
+        duplicate_of.append(
+            {
+                "id": existing_id,
+                "report_name": fields.get("report_name"),
+                "status": fields.get("status"),
+                "uploaded_at": fields.get("uploaded_at"),
+            }
+        )
+    matched_ids = [item["id"] for item in duplicate_of]
+    will_replace = bool(matched_ids) and replace_duplicates
+    return {
+        "duplicate_detected": bool(matched_ids),
+        "duplicate_of": duplicate_of,
+        "replace_duplicates": replace_duplicates,
+        "will_replace_duplicates": will_replace,
+        "replaces_report_ids": matched_ids if will_replace else [],
+    }
+
+
+def _duplicate_message(base: str, notice: dict[str, Any]) -> str:
+    if not notice["duplicate_detected"]:
+        return base
+    if notice["will_replace_duplicates"]:
+        return (
+            f"{base}; this Cluster Report was already analyzed and the earlier "
+            "analysis will be replaced when this one is ready"
+        )
+    return (
+        f"{base}; this Cluster Report was already analyzed and the earlier "
+        "analysis is kept (replace_duplicates=false)"
+    )
 
 
 async def _supersede_duplicate_reports(report_id: str) -> None:
@@ -567,10 +629,12 @@ from validators import (
     validate_severity_filter,
     validate_node_filter,
     validate_pagination,
+    validate_offset_limit,
     validate_filename,
     validate_trace_id,
     validate_query_trace_selector,
     MAX_PAGE_SIZE,
+    MAX_LOG_SEARCH_WINDOW,
 )
 from monitoring import (
     get_metrics,
@@ -796,7 +860,7 @@ async def upload_report(
     request: Request,
     file: UploadFile | None = File(None),
     report: UploadFile | None = File(None),
-    anonymize: bool = Query(True),
+    anonymize: bool = Query(False),
     replace_duplicates: bool = Query(True),
 ):
     start_time = time.time()
@@ -1016,14 +1080,12 @@ async def upload_report(
             },
         }
         stored_report_name = "Anonymized Report" if anonymize else sanitized_name
-        content_fingerprint = (
-            f"sha256:{content_digest.hexdigest()}" if replace_duplicates else None
+        upload_fingerprint = f"sha256:{content_digest.hexdigest()}"
+        content_fingerprint = upload_fingerprint if replace_duplicates else None
+        duplicate_notice = await _duplicate_report_notice(
+            upload_fingerprint, exclude_id=report_id, replace_duplicates=replace_duplicates
         )
-        replaces_report_ids = (
-            await store.find_reports_by_fingerprint(content_fingerprint, exclude_id=report_id)
-            if content_fingerprint
-            else []
-        )
+        replaces_report_ids = duplicate_notice["replaces_report_ids"]
         await store.create_report_stub(
             report_id,
             stored_report_name,
@@ -1078,13 +1140,8 @@ async def upload_report(
             "file_size": file_size,
             "detected_format": detected_format,
             "anonymized": anonymize,
-            "replaces_report_ids": replaces_report_ids,
-            "message": (
-                "Report uploaded and queued for processing; it will replace the "
-                "earlier analysis of this Cluster Report when complete"
-                if replaces_report_ids
-                else "Report uploaded and queued for processing"
-            ),
+            **duplicate_notice,
+            "message": _duplicate_message("Report uploaded and queued for processing", duplicate_notice),
         }
 
     except HTTPException:
@@ -1136,13 +1193,13 @@ async def import_report(request: Request):
         body = await request.json()
     except Exception:
         body = {}
-    raw_anonymize = body.get("anonymize", True)
+    raw_anonymize = body.get("anonymize", False)
     if isinstance(raw_anonymize, str):
         anonymize = raw_anonymize.strip().lower() not in {"0", "false", "no", "off", "n"}
     else:
         anonymize = bool(raw_anonymize)
     raw_path = (body.get("path") or "").strip()
-    anonymize = body.get("anonymize", True)
+    anonymize = body.get("anonymize", False)
     if not isinstance(anonymize, bool):
         raise HTTPException(400, {"error": "anonymize must be a boolean"})
         raise HTTPException(
@@ -1218,20 +1275,21 @@ async def import_report(request: Request):
     report_id = str(uuid.uuid4())
     client_ip = request.client.host if request and request.client else "unknown"
 
-    content_fingerprint: str | None = None
-    if replace_duplicates:
-        if detected_format == "directory":
-            content_fingerprint = _directory_fingerprint(resolved)
-        else:
-            try:
-                content_fingerprint = await asyncio.to_thread(_sha256_file, resolved)
-            except OSError:
-                logger.warning("Could not fingerprint import source; duplicates will be kept")
-    replaces_report_ids = (
-        await store.find_reports_by_fingerprint(content_fingerprint, exclude_id=report_id)
-        if content_fingerprint
-        else []
+    # Always fingerprint so a duplicate can be reported even when the caller opts
+    # out of replacement; only persist it when replacement is enabled.
+    lookup_fingerprint: str | None = None
+    if detected_format == "directory":
+        lookup_fingerprint = _directory_fingerprint(resolved)
+    else:
+        try:
+            lookup_fingerprint = await asyncio.to_thread(_sha256_file, resolved)
+        except OSError:
+            logger.warning("Could not fingerprint import source; duplicates will be kept")
+    content_fingerprint = lookup_fingerprint if replace_duplicates else None
+    duplicate_notice = await _duplicate_report_notice(
+        lookup_fingerprint, exclude_id=report_id, replace_duplicates=replace_duplicates
     )
+    replaces_report_ids = duplicate_notice["replaces_report_ids"]
 
     stored_report_name = "Anonymized Report" if anonymize else report_name
     await store.create_report_stub(
@@ -1292,13 +1350,8 @@ async def import_report(request: Request):
         "file_size": file_size,
         "detected_format": detected_format,
         "anonymized": anonymize,
-        "replaces_report_ids": replaces_report_ids,
-        "message": (
-            "Report import queued for processing; it will replace the earlier "
-            "analysis of this Cluster Report when complete"
-            if replaces_report_ids
-            else "Report import queued for processing"
-        ),
+        **duplicate_notice,
+        "message": _duplicate_message("Report import queued for processing", duplicate_notice),
     }
 
 
@@ -1373,7 +1426,7 @@ async def _parse_report_background(
     file_size: int,
     *,
     remove_source_after_parse: bool = False,
-    anonymize: bool = True,
+    anonymize: bool = False,
     report_name: str | None = None,
     lease_worker_id: str | None = None,
     lease_seconds: int = 300,
@@ -1626,7 +1679,7 @@ async def _parse_report_background(
             "workload_management": parsed.get("workload_management", []),
             "replication_status": parsed.get("replication_status", []),
             "config_health": parsed.get("config_health", {}),
-            "backup_history": parsed.get("backup_history", [])[-50:],
+            "backup_history": _as_row_list(parsed.get("backup_history")),
             "resource_pools": parsed.get("resource_pools", []),
             "database_disk_usage": parsed.get("database_disk_usage", []),
             "partitions": parsed.get("partitions", {}),
@@ -1787,8 +1840,19 @@ async def _parse_report_background(
 
 
 @api_router.get("/reports")
-async def list_reports():
-    rows = await store.list_reports(limit=100)
+async def list_reports(
+    response: Response,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    offset, limit = validate_offset_limit(offset, limit, MAX_PAGE_SIZE)
+    rows = await store.list_reports(limit=limit, offset=offset)
+    count_reports = getattr(store, "count_reports", None)
+    try:
+        total = await count_reports() if count_reports else offset + len(rows)
+    except NotImplementedError:
+        total = offset + len(rows)
+    response.headers["X-Total-Count"] = str(total)
     if isinstance(store, LocalReportStore):
         for row in rows:
             if row.get("status") != "ready":
@@ -2394,6 +2458,17 @@ async def get_report_logs(
     }
 
 
+def _log_search_window(context_lines: int) -> int:
+    """Largest ``offset + max_results`` a log search may buffer.
+
+    Raw search keeps up to that many matches per node, each with
+    ``2 * context_lines`` context lines, so wide context shrinks the window
+    (never below the previous 2,000-match ceiling).
+    """
+    per_match_lines = 2 * max(0, context_lines) + 1
+    return max(2000, min(MAX_LOG_SEARCH_WINDOW, MAX_LOG_SEARCH_WINDOW * 5 // per_match_lines))
+
+
 @api_router.get(
     "/reports/{report_id}/logs/search",
     response_model=LogSearchResponse,
@@ -2412,12 +2487,28 @@ async def search_report_logs_raw(
     start: datetime | None = Query(None),
     end: datetime | None = Query(None),
     context_lines: int = Query(2, ge=0, le=20),
+    offset: int = Query(0, ge=0),
 ):
     """
     Ripgrep-style search across ALL parsed tracelogs.
     Searches across all nodes' logs with keyword/regex, severity filter, and context.
+
+    Pages through matches with ``offset``/``max_results``. The scan buffers at
+    most ``offset + max_results`` matches, capped at ``MAX_LOG_SEARCH_WINDOW``;
+    ``total`` always reports the full match count.
     """
     start_time = time.time()
+
+    max_window = _log_search_window(context_lines)
+    if offset >= max_window:
+        raise HTTPException(400, {
+            "error": "offset_out_of_range",
+            "message": f"offset must be less than {max_window}; narrow the search instead",
+            "max_window": max_window,
+        })
+    requested_limit = max_results
+    page_size = min(max_results, max_window - offset)
+    window = offset + page_size
 
     start = _parse_api_timestamp(start)
     end = _parse_api_timestamp(end)
@@ -2454,7 +2545,7 @@ async def search_report_logs_raw(
                     extracted_root, keyword,
                     regex=regex, severity=severity,
                     case_sensitive=case_sensitive,
-                    max_results=max_results,
+                    max_results=window,
                     context_lines=context_lines,
                     node_filter=node,
                     start_time=start,
@@ -2463,13 +2554,15 @@ async def search_report_logs_raw(
             )
         except re.error:
             raise HTTPException(400, {"error": "invalid_regex", "message": "Invalid regex pattern"})
+        raw_total = raw.get("total", 0)
+        page = (raw.get("matches") or [])[offset:offset + page_size]
         duration_ms = (time.time() - start_time) * 1000
         perf.record_request("/reports/{id}/logs/search", duration_ms, 200)
         return {
-            "matches": raw.get("matches", []),
-            "total": raw.get("total", 0),
+            "matches": page,
+            "total": raw_total,
             "nodes_searched": raw.get("nodes_searched", 0),
-            "truncated": raw.get("truncated", False),
+            "truncated": raw_total > offset + len(page),
             "search_mode": "raw",
             "search_params": {
                 "keyword": keyword,
@@ -2477,6 +2570,9 @@ async def search_report_logs_raw(
                 "severity": severity,
                 "case_sensitive": case_sensitive,
             },
+            "offset": offset,
+            "limit": requested_limit,
+            "max_window": max_window,
         }
 
     # Fallback: parsed-log storage search (no context windows).
@@ -2495,7 +2591,7 @@ async def search_report_logs_raw(
             case_sensitive=case_sensitive,
             severities=sev_list,
             node_prefix=node,
-            limit=max_results,
+            limit=window,
             start_time=start,
             end_time=end,
         )
@@ -2503,11 +2599,13 @@ async def search_report_logs_raw(
         if str(exc) == "invalid_regex":
             raise HTTPException(400, {"error": "invalid_regex", "message": "Invalid regex pattern"})
         raise
-
     # nodes_searched = distinct nodes that actually contributed matches, not the
     # total cluster node count.
     nodes_with_matches = {m.get("hostname") for m in matches if m.get("hostname")}
     nodes_searched = len(nodes_with_matches)
+
+    matches = matches[offset:offset + page_size]
+    truncated = total > offset + len(matches)
 
     duration_ms = (time.time() - start_time) * 1000
     perf.record_request("/reports/{id}/logs/search", duration_ms, 200)
@@ -2524,6 +2622,9 @@ async def search_report_logs_raw(
             "severity": severity,
             "case_sensitive": case_sensitive,
         },
+        "offset": offset,
+        "limit": requested_limit,
+        "max_window": max_window,
     }
 
 
@@ -3055,6 +3156,7 @@ app.add_middleware(
     allow_origins=_get_cors_origins(),
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Total-Count"],
 )
 app.add_middleware(_RateLimitMiddleware)
 app.add_middleware(_SecurityHeadersMiddleware)
