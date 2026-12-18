@@ -602,6 +602,34 @@ class ProjectHostCheckFindingsTests(unittest.TestCase):
         payload = _host_payload(encryption, reachability, bind)
         self._assert_labelled_without_rescoring(payload, {1, 2}, "cannot be determined")
 
+    def test_saved_version_findings_with_superseded_criteria_are_labelled(self):
+        mixed = _host_finding(
+            1, "memsqlVersions", "warning",
+            "Mixed SingleStore versions across nodes",
+            "Version skew can create behavior inconsistencies and upgrade risks.",
+            "8.9.3: 2 nodes; 8.9.4: 1 nodes",
+            "Complete rolling upgrade quickly and keep cluster versions aligned.",
+        )
+        substring = _host_finding(
+            2, "versionHashes", "warning",
+            "Non-GA SingleStore version detected",
+            "Preview/RC versions may carry elevated operational risk.",
+            "8.9.3-arcade",
+            "Use GA builds for production clusters.",
+        )
+        real_rc = _host_finding(
+            3, "versionHashes", "warning",
+            "Non-GA SingleStore version detected",
+            "Preview/RC versions may carry elevated operational risk.",
+            "8.9.0-rc1",
+            "Use GA builds for production clusters.",
+        )
+        by_id = self._assert_labelled_without_rescoring(
+            _host_payload(mixed, substring, real_rc), {1, 2}, "this saved finding"
+        )
+        self.assertIn("in progress", by_id[1]["historical_note"])
+        self.assertIn("pre-release tag", by_id[2]["historical_note"])
+
 
 if __name__ == "__main__":
     unittest.main()

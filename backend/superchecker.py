@@ -9,6 +9,7 @@ import units
 from grounding import get_grounding, resolve_doc_link
 from parsers import (
     host_ram_is_memory_capacity,
+    is_pre_release_version,
     min_free_kbytes_floor,
     thp_selected_value,
     thp_status,
@@ -2176,26 +2177,22 @@ class _CheckerState:
                 severity="warning",
                 category="Configuration",
                 title="Mixed SingleStore versions across nodes",
-                description="Version skew can create behavior inconsistencies and upgrade risks.",
+                description="Nodes report different SingleStore versions. SingleStore recommends the same version on all hosts and nodes.",
                 evidence=text,
-                remediation="Complete rolling upgrade quickly and keep cluster versions aligned.",
+                remediation="Run the same SingleStore version on every host and node.",
                 confidence=0.93,
                 nodes=[],
                 related_views=["MV_NODES", "MV_VERSION_HISTORY"],
                 tags={"configuration", "availability"},
             )
-        non_ga = []
-        for v in versions.keys():
-            lv = str(v).lower()
-            if any(x in lv for x in ("preview", "rc", "beta")):
-                non_ga.append(v)
+        non_ga = [v for v in versions.keys() if is_pre_release_version(v)]
         if non_ga:
             self._add(
                 checker_id="versionHashes",
                 severity="warning",
                 category="Configuration",
                 title="Non-GA SingleStore version detected",
-                description="Preview/RC versions may carry elevated operational risk.",
+                description="The version string carries an rc, beta or preview tag, so it is not a General Availability release.",
                 evidence=", ".join(non_ga),
                 remediation="Use GA builds for production clusters.",
                 confidence=0.8,

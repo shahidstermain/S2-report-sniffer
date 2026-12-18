@@ -14,7 +14,7 @@ import copy
 import re
 from typing import Any
 
-from parsers import THP_TOOLBOX_ACCEPTED, thp_selected_value
+from parsers import THP_TOOLBOX_ACCEPTED, is_pre_release_version, thp_selected_value
 
 _TLS_ID = "sdbHCReplicationTlsOnly"
 _AUDIT_ID = "sdbHCAuditlogRetentionPeriod"
@@ -353,6 +353,23 @@ _HOST_CHECK_RULES = (
         "this saved finding inferred network reachability from bind_address; "
         "reachability cannot be determined from a Cluster Report (bind_address "
         f"is covered by sdbHCBindAddress). {_NOT_RECOMPUTED}",
+    ),
+    (
+        "memsqlVersions",
+        lambda f, _saved: _exact(
+            f.get("remediation"), "Complete rolling upgrade quickly and keep cluster versions aligned."
+        ),
+        "this saved finding assumed a rolling upgrade; mixed versions alone do not "
+        "show that an upgrade is in progress. SingleStore recommends the same "
+        f"version on all hosts and nodes. {_NOT_RECOMPUTED}",
+    ),
+    (
+        "versionHashes",
+        lambda f, _saved: not any(
+            is_pre_release_version(v) for v in str(f.get("evidence") or "").split(",")
+        ),
+        "this saved finding matched rc, beta or preview inside a version string "
+        f"that has no pre-release tag. {_NOT_RECOMPUTED}",
     ),
 )
 

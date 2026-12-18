@@ -649,12 +649,18 @@ GROUNDING: dict[str, dict] = {
 
     # ── Versions / license / permissions ────────────────────────────
     "memsqlVersions": _g(
-        DOCUMENTED, SYSREQ,
-        "Engine versions should be consistent across the cluster.",
+        TOOLBOX, SDBCHECK,
+        "Deploying the same version of SingleStore across all hosts and nodes "
+        "is recommended (sdb-report check 'memsqlVersions'). Sniffer reports "
+        "the observed versions; mixed versions alone do not show that an "
+        "upgrade is in progress.",
     ),
     "versionHashes": _g(
-        DOCUMENTED, SYSREQ,
-        "Engine build hashes should be consistent across the cluster.",
+        TOOLBOX, SDBCHECK,
+        "Confirms that a SingleStore version is a General Availability (GA) "
+        "release (sdb-report check 'versionHashes'). Sniffer flags versions "
+        "tagged rc, beta or preview. GA status is not vendor EOL or upgrade "
+        "eligibility.",
     ),
     "validLicense": _g(
         OBSERVED, "",

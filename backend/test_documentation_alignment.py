@@ -621,6 +621,54 @@ class HostCheckAlignmentTests(unittest.TestCase):
         self.assertIn("not assessed", get_grounding("sdbHCNetworkAccess")["criterion"])
         self.assertIn("not assessed", get_grounding("sdbHCEncryptedBlockDevice")["criterion"])
 
+    def _version_findings(self, *versions):
+        report = {"cluster_overview": {"nodes_detail": [
+            {"version": v, "ip_addr": f"10.0.0.{i}"} for i, v in enumerate(versions)
+        ]}}
+        return _findings_for(report, "_check_versions_license_and_max_memory")
+
+    def test_mixed_versions_are_observed_without_inferring_an_upgrade(self):
+        findings = [f for f in self._version_findings("8.9.3", "8.9.4") if f["checker_id"] == "memsqlVersions"]
+        self.assertEqual(1, len(findings))
+        text = _finding_text(findings).lower()
+        self.assertIn("same version", text)
+        self.assertNotIn("rolling upgrade", text)
+        self.assertNotIn("in-progress", text)
+        g = get_grounding("memsqlVersions")
+        self.assertIn("same version of SingleStore across all hosts and nodes", g["criterion"])
+        self.assertIn("sdb-report-commands/check", g["source"])
+
+    def test_non_ga_detection_matches_release_tokens_only(self):
+        def flagged(version):
+            return [f for f in self._version_findings(version) if f["checker_id"] == "versionHashes"]
+
+        for version in ("8.9.0-rc1", "9.0.0-beta", "8.5.2-preview", "9.1.0 RC2"):
+            with self.subTest(version=version):
+                self.assertEqual(1, len(flagged(version)))
+        for version in ("8.9.3", "8.9.3-0f3b2c1a", "8.9.3-arcade"):
+            with self.subTest(version=version):
+                self.assertEqual([], flagged(version))
+
+    def test_version_grounding_keeps_ga_status_apart_from_eol_and_upgrade_eligibility(self):
+        g = get_grounding("versionHashes")
+        self.assertIn("General Availability", g["criterion"])
+        self.assertIn("not vendor EOL or upgrade eligibility", g["criterion"])
+        self.assertIn("sdb-report-commands/check", g["source"])
+
+    def test_fallback_mixed_version_rule_does_not_assume_an_upgrade(self):
+        report = {
+            "nodes": [], "config_health": {"os_checks": []},
+            "cluster_overview": {"nodes_detail": [{"version": "8.9.3"}, {"version": "8.9.4"}]},
+        }
+        with mock.patch("superchecker.run_superchecker", side_effect=RuntimeError("boom")):
+            recs = generate_recommendations(report)
+        mixed = [r for r in recs if r["title"] == "Mixed node versions detected"]
+        self.assertEqual(1, len(mixed))
+        text = f"{mixed[0]['description']} {mixed[0]['remediation']}".lower()
+        self.assertNotIn("in-progress upgrade", text)
+        self.assertNotIn("1 hour", text)
+        self.assertNotIn("/v9.0/", mixed[0]["doc_link"])
+
     def test_thp_grounding_separates_recommendation_from_toolbox_criterion(self):
         criterion = get_grounding("transparentHugepage")["criterion"]
         self.assertIn("[never] or [madvise]", criterion)

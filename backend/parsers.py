@@ -30,6 +30,7 @@ from archive_security import (
     validate_member_size,
     validate_zip_info,
 )
+from grounding import SDBCHECK as SDB_REPORT_CHECK_URL
 from grounding import SYSREQ as SYSTEM_REQUIREMENTS_URL
 from storage_retention import max_timeline_rows
 
@@ -1880,6 +1881,14 @@ def parse_top(node_path: str) -> dict:
 
 # Toolbox `transparentHugepage`: enabled and defrag must each read [never] or
 # [madvise]. The documented recommendation is still to disable THP ([never]).
+_PRE_RELEASE_TOKEN = re.compile(r"(?<![a-z])(rc|beta|preview)(?![a-z])", re.IGNORECASE)
+
+
+def is_pre_release_version(version) -> bool:
+    """True when a version string carries an rc/beta/preview release tag."""
+    return bool(_PRE_RELEASE_TOKEN.search(str(version or "")))
+
+
 THP_TOOLBOX_ACCEPTED = ("never", "madvise")
 
 
@@ -6354,10 +6363,10 @@ def generate_recommendations(report: dict) -> list:
         add_rec(
             severity="warning", category="Configuration",
             title="Mixed node versions detected",
-            description=f"Versions: {', '.join(sorted(versions))}. Do not leave the cluster in mixed-version state for >1 hour.",
+            description=f"Versions: {', '.join(sorted(versions))}. SingleStore recommends the same version on all hosts and nodes.",
             evidence="MV_NODES VERSION column",
-            remediation="Complete or rollback the in-progress upgrade. Do not leave the cluster in mixed-version state for >1 hour.",
-            doc_link="https://docs.singlestore.com/db/v9.0/user-and-cluster-administration/cluster-management/upgrade/",
+            remediation="Run the same SingleStore version on every host and node.",
+            doc_link=SDB_REPORT_CHECK_URL,
             related_views=["MV_NODES", "MV_VERSION_HISTORY"], nodes=[],
         )
 
