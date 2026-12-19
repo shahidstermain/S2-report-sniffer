@@ -36,6 +36,76 @@ _MD_BULLET_META_RE = re.compile(r"^\s*-\s+([A-Za-z][A-Za-z0-9 _-]{0,30}):\s*(.+?
 _MD_LINK_RE = re.compile(r"^\[[^\]]*\]\(([^)]+)\)$")
 _SNIPPET_LIMIT = 500
 _KV_KEYS = ("title", "url", "snippet", "timestamp", "source_type", "priority", "status")
+_TERM_RE = re.compile(r"[a-z0-9]{3,}")
+_STOP_TERMS = frozenset(
+    {
+        "this",
+        "that",
+        "with",
+        "from",
+        "have",
+        "been",
+        "were",
+        "when",
+        "your",
+        "about",
+        "above",
+        "across",
+        "active",
+        "activity",
+        "after",
+        "alert",
+        "alerts",
+        "also",
+        "before",
+        "below",
+        "between",
+        "check",
+        "checks",
+        "cluster",
+        "clusters",
+        "count",
+        "critical",
+        "database",
+        "databases",
+        "detected",
+        "during",
+        "error",
+        "errors",
+        "failed",
+        "failure",
+        "found",
+        "high",
+        "host",
+        "hosts",
+        "info",
+        "issue",
+        "issues",
+        "limit",
+        "limits",
+        "low",
+        "memsql",
+        "node",
+        "nodes",
+        "problem",
+        "problems",
+        "report",
+        "reports",
+        "server",
+        "servers",
+        "single",
+        "singlestore",
+        "state",
+        "status",
+        "store",
+        "system",
+        "total",
+        "under",
+        "usage",
+        "warning",
+        "warnings",
+    }
+)
 
 
 @dataclass
@@ -399,21 +469,71 @@ def _is_critical(item: dict[str, str], when: datetime | None, now: datetime) -> 
     return timedelta(0) <= age <= CRITICAL_WINDOW
 
 
+def _symptom_terms(fingerprint: dict[str, Any] | None) -> list[str]:
+    """Distinctive words from the report findings and pattern titles."""
+    if not isinstance(fingerprint, dict):
+        return []
+    texts: list[str] = []
+    for finding in fingerprint.get("findings") or []:
+        if isinstance(finding, dict):
+            texts.append(str(finding.get("title") or ""))
+    for pattern in fingerprint.get("patterns") or []:
+        if isinstance(pattern, dict):
+            texts.append(str(pattern.get("title") or ""))
+            texts.append(str(pattern.get("category") or ""))
+    seen: set[str] = set()
+    terms: list[str] = []
+    for text in texts:
+        for term in _TERM_RE.findall(text.lower()):
+            if term in _STOP_TERMS or term in seen:
+                continue
+            seen.add(term)
+            terms.append(term)
+    return terms[:24]
+
+
+def _match_score(item: dict[str, str], terms: list[str], case_id: str | None) -> int:
+    if case_id:
+        case_blob = f"{item.get('title') or ''} {item.get('snippet') or ''} {item.get('url') or ''}"
+        if re.search(rf"(?<!\d){re.escape(case_id)}(?!\d)", case_blob):
+            return 100
+    blob = f"{item.get('title') or ''} {item.get('snippet') or ''}".lower()
+    score = 0
+    for term in terms:
+        if re.search(rf"\b{re.escape(term)}\b", blob):
+            score += 2 if len(term) >= 4 else 1
+    return score
+
+
+def _is_closely_related(score: int) -> bool:
+    """A case-id hit, one distinctive symptom word, or two short symptom words."""
+    return score >= 2
+
+
 def correlate(
     items: list[dict[str, str]],
     *,
     raw_text: str = "",
     now: datetime | None = None,
+    fingerprint: dict[str, Any] | None = None,
+    case_id: str | None = None,
 ) -> dict[str, Any]:
-    """Group items and flag open P0/P1 from the last 14 days. Duplicate URLs collapse."""
+    """Group items and flag open P0/P1 from the last 14 days. Duplicate URLs collapse.
+
+    When ``fingerprint`` is set, only items that share the report's finding
+    terms (or the case id) are kept.
+    """
     moment = now or datetime.now(timezone.utc)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
+    terms = _symptom_terms(fingerprint)
+    filter_related = bool(terms or case_id)
     zendesk: list[dict[str, str]] = []
     slack: list[dict[str, str]] = []
     critical_flags: list[dict[str, str]] = []
     workaround_flags: list[dict[str, str]] = []
     seen_urls: set[str] = set()
+    considered = 0
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -428,6 +548,10 @@ def correlate(
         when = _parse_time(item.get("timestamp") or "")
         if not _inside_source_window(source, when, moment):
             continue
+        considered += 1
+        score = _match_score(item, terms, case_id)
+        if filter_related and not _is_closely_related(score):
+            continue
         text = _blob(item)
         view = {
             "title": item.get("title") or "Untitled",
@@ -435,6 +559,7 @@ def correlate(
             "snippet": item.get("snippet") or "",
             "timestamp": item.get("timestamp") or "",
             "source_type": source,
+            "relevance": "high" if filter_related else "unscored",
         }
         if source == "slack":
             slack.append(view)
@@ -461,7 +586,29 @@ def correlate(
                     "source_type": source,
                 }
             )
-    if critical_flags:
+    report_findings = []
+    if isinstance(fingerprint, dict):
+        for finding in fingerprint.get("findings") or []:
+            if isinstance(finding, dict) and finding.get("title"):
+                report_findings.append(
+                    {"title": str(finding["title"])[:160], "severity": str(finding.get("severity") or "")}
+                )
+    finding_labels = [row["title"] for row in report_findings[:3]]
+    if finding_labels:
+        lead = "Report findings: " + "; ".join(finding_labels) + ". "
+        if zendesk or slack:
+            summary = (
+                f"{lead}{len(zendesk)} closely related Zendesk "
+                f"{'item' if len(zendesk) == 1 else 'items'} and {len(slack)} Slack "
+                f"{'item' if len(slack) == 1 else 'items'} matched those symptoms."
+            )
+        elif considered:
+            summary = (
+                f"{lead}Glean returned {considered} items, and none closely matched those symptoms."
+            )
+        else:
+            summary = f"{lead}No Zendesk or Slack items were returned."
+    elif critical_flags:
         summary = "Active P0 or P1 items from the last 14 days were returned."
     elif workaround_flags:
         summary = "A workaround is mentioned in the returned items."
@@ -473,6 +620,7 @@ def correlate(
         "critical_flags": critical_flags,
         "workaround_flags": workaround_flags,
         "summary": summary,
+        "report_findings": report_findings,
         "zendesk": zendesk,
         "slack": slack,
         "raw_text": raw_text,

@@ -3356,7 +3356,12 @@ async def enrich_report_with_glean(report_id: str, request: Request):
         logger.info("Glean enrich unavailable (%s)", exc.code)
         return _glean_envelope(report_id, status="unavailable", error=exc.message)
     parsed = parse_mcp_output(result)
-    grouped = correlate(parsed["items"], raw_text=parsed["raw_text"])
+    grouped = correlate(
+        parsed["items"],
+        raw_text=parsed["raw_text"],
+        fingerprint=fingerprint,
+        case_id=case_id,
+    )
     status = "partial" if result.get("isError") else "ok"
     envelope = _glean_envelope(
         report_id,

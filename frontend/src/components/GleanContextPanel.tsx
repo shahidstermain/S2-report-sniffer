@@ -29,10 +29,16 @@ interface GleanFlag {
   priority?: string;
 }
 
+interface GleanFinding {
+  title?: string;
+  severity?: string;
+}
+
 interface GleanEnrichData {
   status?: string;
   summary?: string;
   critical_flags?: GleanFlag[];
+  report_findings?: GleanFinding[];
   zendesk?: GleanItem[];
   slack?: GleanItem[];
   parsed?: boolean;
@@ -275,6 +281,23 @@ export default function GleanContextPanel({ reportId }: GleanContextPanelProps) 
         <p className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm" data-testid="glean-critical">
           Active P0 or P1 in the last 14 days.
         </p>
+      ) : null}
+      {(result?.report_findings ?? []).length > 0 ? (
+        <section data-testid="glean-report-findings">
+          <h3 className="text-xs font-bold uppercase tracking-widest text-muted-foreground">
+            Cluster Report findings used
+          </h3>
+          <ul className="mt-1 space-y-1">
+            {(result?.report_findings ?? []).map((finding, index) => (
+              <li key={`${finding.title || "finding"}-${index}`} className="text-sm">
+                {finding.severity ? (
+                  <span className="mr-2 text-[10px] font-bold uppercase text-muted-foreground">{finding.severity}</span>
+                ) : null}
+                {finding.title}
+              </li>
+            ))}
+          </ul>
+        </section>
       ) : null}
       {result?.summary ? <p data-testid="glean-summary">{result.summary}</p> : null}
       {result ? (
