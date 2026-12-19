@@ -26,21 +26,20 @@ Turn large `sdb-report` bundles into a focused investigation workspace—locally
 
 | Platform | Package | Download |
 |---|---|---|
-| **macOS — Apple Silicon** | M1, M2, M3, M4 (`S2 Report Sniffer-1.2.22-arm64.dmg`) | **[Download v1.2.22](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.22)** |
+| **macOS - Apple Silicon** | M1, M2, M3, M4 (`S2 Report Sniffer-1.2.23-arm64.dmg`) | **[Download v1.2.23](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.23)** |
 
 > [!NOTE]
 > Current releases target Apple Silicon Macs only and are unsigned community builds. Control-click the app and choose **Open** on first launch. Verify the DMG against the `SHA256SUMS-mac-arm64` file attached to the release.
 
-### What's new in 1.2.22
+### What's new in 1.2.23
 
-- **Packaged Glean auth:** Save a MCP bearer token to macOS Keychain from Settings, or use Browser OAuth (`mcp-remote`) when static tokens are not allowed. Includes Test Connection.
-- **Clearer Glean actions:** **Export Glean Packet (.md)** vs **Check Zendesk & Slack via Glean**, with Issues/Overview discoverability and optional auto-check (off by default).
-- **Duplicate-replacement fix:** Re-uploading the open Cluster Report switches you to the newer analysis instead of stranding tabs on 404.
-- **Carries forward 1.2.20–1.2.21:** restored dashboard content, anonymize-off default, scoped folder imports, and opt-in local Glean MCP enrichment.
+- **Symptom-scoped Glean matching:** Glean searches now use the Cluster Report's top displayed findings and filter Zendesk and Slack results by distinctive symptom terms (or explicit Case ID) so unrelated tickets are dropped.
+- **Finding-title sanitization:** Embedded hostnames, FQDNs, IPv4/IPv6 addresses, Unix file paths, and database identifiers are stripped from finding titles before building the outbound Glean query.
+- **Stricter relevance hygiene:** Generic filler words (`error`, `warning`, `cluster`, `node`, `critical`, `alert`, `status`, `detected`, etc.) are excluded from symptom matching while explicit Case ID hits are always kept.
 
 Caveats: packaged-app folder imports work from Downloads, Desktop, and Documents. Other folders need `S2RS_IMPORT_ALLOWED_PATHS`. Glean enrichment is off by default.
 
-See the [v1.2.22 release notes](docs/releases/v1.2.22.md) and [all releases](https://github.com/shahidstermain/S2-report-sniffer/releases) for checksums and previous versions.
+See the [v1.2.23 release notes](docs/releases/v1.2.23.md) and [all releases](https://github.com/shahidstermain/S2-report-sniffer/releases) for checksums and previous versions.
 
 ## Why it exists
 

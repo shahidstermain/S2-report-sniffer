@@ -2,6 +2,14 @@
 
 All notable user-facing changes are documented here. Release packages, checksums, and generated notes are available on the [GitHub Releases page](https://github.com/shahidstermain/S2-report-sniffer/releases).
 
+## [1.2.23](docs/releases/v1.2.23.md) - 2026-12-19
+
+### Symptom-scoped Glean matching and finding-title sanitization
+- Uses the Cluster Report's top displayed findings (recommendations and detected tracelog patterns) to build focused outbound Glean queries instead of broad signal dumps.
+- Strips embedded hostnames, FQDNs, IPv4/IPv6 addresses, Unix file paths, and database identifiers from finding titles before building the outbound Glean query.
+- Tightens Glean relevance filtering by excluding generic filler words (`detected`, `error`, `warning`, `issue`, `cluster`, `node`, `critical`, `alert`, `status`, etc.) from symptom matching so unrelated Zendesk tickets and Slack threads are filtered out.
+- Preserves explicit Case ID matches (in title, snippet, or URL) even when symptom words do not overlap, and surfaces matched report findings directly in the Glean Context panel.
+
 ## [1.2.22](docs/releases/v1.2.22.md) — 2026-12-19
 
 ### Packaged Glean auth, discoverability, and duplicate-replacement fixes

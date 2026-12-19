@@ -74,6 +74,22 @@ describe("GleanContextPanel", () => {
     expect(screen.getByTestId("glean-critical")).toBeInTheDocument();
   });
 
+  test("shows the cluster report findings used for the search", async () => {
+    enrich.mockResolvedValue({
+      data: {
+        status: "ok",
+        summary: "Report findings: Swap activity detected. 1 closely related Zendesk item and 0 Slack items matched those symptoms.",
+        report_findings: [{ title: "Swap activity detected", severity: "critical" }],
+        zendesk: [{ title: "Swap on a leaf", url: "https://example.com/item/9", snippet: "swap", timestamp: "2026-12-10T00:00:00Z" }],
+        slack: [],
+      },
+    } as never);
+    render(<GleanContextPanel reportId="report-1" />);
+    fireEvent.click(screen.getByRole("button", { name: "Check Zendesk & Slack via Glean" }));
+    expect(await screen.findByTestId("glean-report-findings")).toHaveTextContent("Swap activity detected");
+    expect(screen.getByTestId("glean-summary")).toHaveTextContent("closely related");
+  });
+
   test("cancels an in-flight check", async () => {
     enrich.mockImplementation((_id, options) => new Promise((_resolve, reject) => {
       options?.signal?.addEventListener("abort", () => {

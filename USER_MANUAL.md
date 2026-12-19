@@ -12,16 +12,15 @@ S2 Report Sniffer helps Support Engineers investigate SingleStore cluster issues
 
 The application is designed for offline and air-gapped environments. Cluster Report data stays on the machine unless the user explicitly exports or shares it.
 
-## Current version: 1.2.22
+## Current version: 1.2.23
 
-Download `S2 Report Sniffer-1.2.22-arm64.dmg` (Apple Silicon) from the [v1.2.22 release](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.22) and verify it against `SHA256SUMS-mac-arm64`. To update, quit the app, install the new DMG over the existing copy, and relaunch. Saved reports stay in `S2RS_DATA_DIR`.
+Download `S2 Report Sniffer-1.2.23-arm64.dmg` (Apple Silicon) from the [v1.2.23 release](https://github.com/shahidstermain/S2-report-sniffer/releases/tag/v1.2.23) and verify it against `SHA256SUMS-mac-arm64`. To update, quit the app, install the new DMG over the existing copy, and relaunch. Saved reports stay in `S2RS_DATA_DIR`.
 
-What changed in 1.2.22:
+What changed in 1.2.23:
 
-1. Packaged GUI Glean auth: Save/Clear Keychain token, Browser OAuth (`mcp-remote@0.19.0`) with Finder-safe `npx` resolution, and Test Connection.
-2. Clearer Glean actions (**Export Glean Packet (.md)** vs **Check Zendesk & Slack via Glean**), Issues/Overview discoverability, optional auto-check (off by default).
-3. Duplicate replacement while viewing a report auto-switches to the newer analysis instead of 404 tabs.
-4. Carries forward 1.2.20–1.2.21: restored dashboard content, anonymize-off default, scoped folder imports, and opt-in local Glean MCP enrichment.
+1. Symptom-scoped Glean matching: searches use the Cluster Report's top displayed findings and filter Zendesk and Slack results to items matching those symptoms (or an explicit Case ID).
+2. Finding-title sanitization: strips embedded hostnames, FQDNs, IPv4/IPv6 addresses, Unix file paths, and database names before building outbound Glean queries.
+3. Stricter relevance filtering: generic filler words alone no longer match unrelated tickets, while explicit Case ID matches are always retained.
 
 Caveats:
 

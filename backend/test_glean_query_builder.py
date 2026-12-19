@@ -44,6 +44,7 @@ def test_fingerprint_excludes_hostname_database_and_report_name():
     assert fingerprint["version"] == "8.9.1"
     assert fingerprint["checker_ids"] == ["oomKill"]
     assert fingerprint["patterns"] == [{"category": "oom", "title": "OOM Kill Detected"}]
+    assert fingerprint["findings"] == [{"title": "OOM Kill Detected", "severity": "observed"}]
 
 
 def test_case_id_normalizes_one_leading_hash_and_rejects_non_digits():
@@ -142,3 +143,50 @@ def test_checker_ids_supply_query_when_version_and_patterns_are_absent():
     args = build_tool_arguments(schema, fp, None)
     assert args["query"] == "vmOvercommit"
     assert args["_user_goal"]
+
+
+def test_finding_titles_strip_embedded_hosts_fqdns_ips_paths_and_db_names():
+    report = {
+        "version": "9.0.27",
+        "nodes": [{"hostname": "listed-agg-01.internal"}],
+        "database_disk_usage": {"rows": [{"database": "billing_prod"}]},
+        "recommendations": [
+            {
+                "checker_id": "oomKill",
+                "severity": "critical",
+                "title": "OOM kill detected on prod-leaf-01.internal (2001:db8::1) for billing_prod",
+            },
+            {
+                "checker_id": "diskSpace",
+                "severity": "warning",
+                "title": "High disk usage on 10.0.1.24 at /var/lib/memsql and prod-leaf-02",
+            },
+            {
+                "checker_id": "netErrors",
+                "severity": "warning",
+                "title": "Socket timeout reaching [fe80::1]:3306 from listed-agg-01.internal",
+            },
+        ],
+    }
+    schema = {"type": "object", "properties": {"query": {"type": "string"}, "_user_goal": {"type": "string"}}}
+    fingerprint = build_fingerprint(report)
+    args = build_tool_arguments(schema, fingerprint, None)
+
+    combined = json.dumps(fingerprint["findings"]) + " " + args["query"]
+    for secret in (
+        "prod-leaf-01.internal",
+        "prod-leaf-01",
+        "prod-leaf-02",
+        "listed-agg-01.internal",
+        "10.0.1.24",
+        "2001:db8::1",
+        "fe80::1",
+        "/var/lib/memsql",
+        "billing_prod",
+    ):
+        assert secret not in combined
+
+    assert fingerprint["version"] == "9.0.27"
+    assert "9.0.27" in args["query"]
+    assert "OOM kill" in combined
+    assert "High disk usage" in combined

@@ -161,3 +161,91 @@ def test_multi_block_content_combines_zendesk_and_slack():
     result = correlate(parsed["items"], raw_text=parsed["raw_text"], now=NOW)
     assert len(result["zendesk"]) == 1
     assert len(result["slack"]) == 1
+
+
+def test_fingerprint_keeps_only_items_that_match_report_findings():
+    fingerprint = {
+        "version": "9.0.27",
+        "findings": [{"title": "Swap activity detected", "severity": "critical"}],
+        "patterns": [{"category": "swap", "title": "Swap activity detected"}],
+    }
+    related = _item(
+        title="Swap activity on a leaf caused OOM",
+        url="https://example.com/t/swap",
+        snippet="swap grew until the leaf was killed",
+        priority="",
+        status="",
+    )
+    unrelated = _item(
+        title="Production clusters upgrade to 9.0.49",
+        url="https://example.com/t/upgrade",
+        snippet="all nodes are now on 9.0.49",
+        priority="",
+        status="",
+    )
+    result = correlate([related, unrelated], fingerprint=fingerprint, now=NOW)
+    assert [row["title"] for row in result["zendesk"]] == ["Swap activity on a leaf caused OOM"]
+    assert "Swap activity detected" in result["summary"]
+    assert "closely related" in result["summary"]
+    assert result["report_findings"][0]["severity"] == "critical"
+
+
+def test_generic_filler_words_alone_do_not_match_unrelated_ticket():
+    fingerprint = {
+        "version": "9.0.27",
+        "findings": [
+            {
+                "title": "Critical error warning alert detected: high status check issue found on active SingleStore cluster nodes",
+                "severity": "critical",
+            },
+            {
+                "title": "Columnstore blob cache eviction pressure",
+                "severity": "warning",
+            },
+        ],
+        "patterns": [],
+    }
+    unrelated = _item(
+        title="Critical SingleStore cluster node warning alert status check",
+        url="https://example.com/t/generic",
+        snippet="High error issue detected and found on active nodes with low status",
+        priority="",
+        status="",
+    )
+    result = correlate([unrelated], fingerprint=fingerprint, now=NOW)
+    assert result["zendesk"] == []
+    assert result["slack"] == []
+
+
+def test_explicit_case_id_keeps_ticket_without_symptom_overlap():
+    fingerprint = {
+        "version": "9.0.27",
+        "findings": [{"title": "Columnstore blob cache eviction pressure", "severity": "critical"}],
+        "patterns": [],
+    }
+    by_title = _item(
+        title="Ticket #987654 customer maintenance window",
+        url="https://example.com/t/maint",
+        snippet="Scheduled maintenance completed",
+        priority="",
+        status="",
+    )
+    by_url = _item(
+        title="Follow-up notes",
+        url="https://support.example.com/agent/tickets/987654",
+        snippet="Customer confirmed upgrade schedule",
+        priority="",
+        status="",
+    )
+    other = _item(
+        title="Unrelated customer maintenance window",
+        url="https://example.com/t/other",
+        snippet="Ticket 19876540 is a different case",
+        priority="",
+        status="",
+    )
+    result = correlate([by_title, by_url, other], fingerprint=fingerprint, case_id="987654", now=NOW)
+    assert [row["url"] for row in result["zendesk"]] == [
+        "https://example.com/t/maint",
+        "https://support.example.com/agent/tickets/987654",
+    ]
